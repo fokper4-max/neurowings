@@ -15,7 +15,7 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLabel, QPushButton, QHeaderView, QScrollArea, QFileDialog, QMessageBox,
-    QApplication, QFrame, QLineEdit
+    QApplication, QFrame, QLineEdit, QComboBox
 )
 from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
@@ -23,7 +23,13 @@ from PyQt5.QtGui import QColor, QFont
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.calculations import ci_to_alpatov
 from ..core.data_models import ImageData
-from ..core.colony_analysis import ColonyAnalysisService, analyze_colony
+from ..core.colony_analysis import (
+    BREED_SCORE_MODE_EXCEL,
+    BREED_SCORE_MODE_THRESHOLD_90,
+    normalize_breed_score_mode,
+    ColonyAnalysisService,
+    analyze_colony,
+)
 from ..core.pdf_passport import generate_pdf_passport
 
 
@@ -247,6 +253,7 @@ class AnalysisWidget(QWidget):
     goto_wing_signal = pyqtSignal(int)
     goto_source_wing_signal = pyqtSignal(str, int)
     merged_name_changed = pyqtSignal(str)
+    breed_score_mode_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -258,6 +265,7 @@ class AnalysisWidget(QWidget):
         self.save_tps_callback = None
         self.target_breed = "auto"
         self.mating_mode = "purebred"
+        self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self.last_result = None
         self._setup_ui()
 
@@ -297,6 +305,34 @@ class AnalysisWidget(QWidget):
         header.addWidget(self.btn_best_bees)
 
         main_layout.addLayout(header)
+
+        # Переключатель правила начисления баллов в п.6 (Excel Карташова 100% vs 5 б. от 90%)
+        score_mode_row = QHBoxLayout()
+        score_mode_row.setSpacing(8)
+        lbl_score_mode = QLabel("Шкала баллов п.6 (совпадение с породой):")
+        lbl_score_mode.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px;")
+        score_mode_row.addWidget(lbl_score_mode)
+
+        self.score_mode_combo = QComboBox()
+        self.score_mode_combo.setMinimumWidth(310)
+        self.score_mode_combo.setMaximumWidth(390)
+        self.score_mode_combo.addItem(
+            "По Excel Карташова (5 б. только за 100%)",
+            BREED_SCORE_MODE_EXCEL,
+        )
+        self.score_mode_combo.addItem(
+            "Исправленный порог (5 б. от 90%)",
+            BREED_SCORE_MODE_THRESHOLD_90,
+        )
+        self.score_mode_combo.setToolTip(
+            "По Excel Карташова (по умолчанию): строгая формула Excel в. 2.5 - 5 баллов только за 100.0%, "
+            "90.0-99.9% = 4 б., 80.0-89.9% = 3 б.\n"
+            "Исправленный порог: 90.0-100.0% = 5 б., 80.0-89.9% = 4 б., 70.0-79.9% = 3 б., ..., 0% = -5 б."
+        )
+        self.score_mode_combo.currentIndexChanged.connect(self._on_score_mode_combo_changed)
+        score_mode_row.addWidget(self.score_mode_combo)
+        score_mode_row.addStretch()
+        main_layout.addLayout(score_mode_row)
 
         # Информационный баннер объединённой семьи (над analysis_table, не сдвигает её строки!)
         self.aggregate_banner = QFrame()
@@ -842,22 +878,59 @@ class AnalysisWidget(QWidget):
             return None
         return ColonyAnalysisService.analyze_image(image_data, target_breed=target_breed, reanalyze_wings=True)
 
+    def _on_score_mode_combo_changed(self, _index: int):
+        mode = normalize_breed_score_mode(self.score_mode_combo.currentData())
+        if mode == self.breed_score_mode:
+            return
+        self.breed_score_mode = mode
+        self.breed_score_mode_changed.emit(mode)
+        if self.current_data is not None:
+            self.update_statistics(
+                self.current_data,
+                target_breed=self.target_breed,
+                aggregate_meta=self.aggregate_meta,
+                mating_mode=self.mating_mode,
+                breed_score_mode=self.breed_score_mode,
+            )
+
+    def set_breed_score_mode(self, mode: str, refresh: bool = False):
+        norm = normalize_breed_score_mode(mode)
+        self.breed_score_mode = norm
+        if hasattr(self, "score_mode_combo"):
+            idx = self.score_mode_combo.findData(norm)
+            if idx >= 0 and idx != self.score_mode_combo.currentIndex():
+                self.score_mode_combo.blockSignals(True)
+                self.score_mode_combo.setCurrentIndex(idx)
+                self.score_mode_combo.blockSignals(False)
+        if refresh and self.current_data is not None:
+            self.update_statistics(
+                self.current_data,
+                target_breed=self.target_breed,
+                aggregate_meta=self.aggregate_meta,
+                mating_mode=self.mating_mode,
+                breed_score_mode=self.breed_score_mode,
+            )
+
     def update_statistics(
         self,
         image_data,
         target_breed: str = None,
         aggregate_meta: Optional[dict] = None,
         mating_mode: Optional[str] = None,
+        breed_score_mode: Optional[str] = None,
     ):
         """Обновить статистику для изображения или списка крыльев."""
         if target_breed is not None:
             self.target_breed = target_breed
         if mating_mode is not None:
             self.mating_mode = mating_mode
+        if breed_score_mode is not None:
+            self.set_breed_score_mode(breed_score_mode, refresh=False)
         effective_mating_mode = self.mating_mode
         if mating_mode is None and isinstance(aggregate_meta, dict) and aggregate_meta.get("mating_mode"):
             effective_mating_mode = str(aggregate_meta.get("mating_mode"))
         is_free_mated = (effective_mating_mode == "free_mated")
+        effective_score_mode = normalize_breed_score_mode(self.breed_score_mode)
 
         self.current_data = image_data
         self.aggregate_mode = isinstance(image_data, list)
@@ -897,6 +970,7 @@ class AnalysisWidget(QWidget):
             target_breed=self.target_breed,
             reanalyze_wings=False,
             mating_mode=effective_mating_mode,
+            breed_score_mode=effective_score_mode,
         )
         self.last_result = res
         if hasattr(image_data_obj, "analysis_results") and isinstance(image_data_obj.analysis_results, dict):
@@ -1010,21 +1084,35 @@ class AnalysisWidget(QWidget):
         id_pct_display = round(res.breed_match_pct, 1)
         max_score_hint = getattr(res, "max_possible_score", 18)
         has_90_pct_hint = (90.0 <= res.breed_match_pct < 100.0 and id_pct_display < 100.0)
-        hint_90_text = (
-            f"В Excel Карташова 5 баллов дают только за ровно 100%; "
-            f"при учёте >90% как 5 б. будет +5 (итого {res.total_score + 1} из {max_score_hint})"
-        )
-        breed_match_rule = "+5 за 100%, -1 за каждые 10% вниз"
-        if has_90_pct_hint:
-            breed_match_rule = f"{breed_match_rule} ({hint_90_text})"
-        breed_match_tooltip = (
-            "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
-            "попадает внутрь стандарта оцениваемой породы.\n"
-            "Формула Карташова в. 2.5: 100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., "
-            "70-79.9% = +2 б., 60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
-        )
-        if has_90_pct_hint:
-            breed_match_tooltip += f"\n\n{hint_90_text}."
+        if effective_score_mode == BREED_SCORE_MODE_THRESHOLD_90:
+            breed_match_rule = "+5 от 90%, +4 от 80%, -1 за каждые 10% вниз (испр. порог)"
+            breed_match_tooltip = (
+                "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
+                "попадает внутрь стандарта оцениваемой породы.\n"
+                "Включён исправленный порог п.6: 90.0-100.0% = +5 б., 80.0-89.9% = +4 б., "
+                "70.0-79.9% = +3 б., 60.0-69.9% = +2 б., 50.0-59.9% = +1 б., 40.0-49.9% = 0 б., 0% = -5 б."
+            )
+            if has_90_pct_hint:
+                breed_match_tooltip += (
+                    f"\n\nДля справки: по строгому Excel Карташова за {id_pct_display:.1f}% "
+                    f"ставится +4 б. (итого {res.total_score - 1} из {max_score_hint})."
+                )
+        else:
+            hint_90_text = (
+                f"В Excel Карташова 5 баллов дают только за ровно 100%; "
+                f"при учёте >90% как 5 б. будет +5 (итого {res.total_score + 1} из {max_score_hint})"
+            )
+            breed_match_rule = "+5 за 100%, -1 за каждые 10% вниз"
+            if has_90_pct_hint:
+                breed_match_rule = f"{breed_match_rule} ({hint_90_text})"
+            breed_match_tooltip = (
+                "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
+                "попадает внутрь стандарта оцениваемой породы.\n"
+                "Формула Карташова в. 2.5: 100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., "
+                "70-79.9% = +2 б., 60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
+            )
+            if has_90_pct_hint:
+                breed_match_tooltip += f"\n\n{hint_90_text}."
         self._add_row(
             6,
             "Совпадение с породой (вероятность)",
@@ -1355,6 +1443,7 @@ class AnalysisWidget(QWidget):
                     target_breed=self.target_breed,
                     reanalyze_wings=False,
                     mating_mode=mating_mode,
+                    breed_score_mode=self.breed_score_mode,
                 )
             else:
                 analysis_res = analyze_colony(
@@ -1362,6 +1451,7 @@ class AnalysisWidget(QWidget):
                     target_breed=self.target_breed,
                     reanalyze_wings=False,
                     mating_mode=mating_mode,
+                    breed_score_mode=self.breed_score_mode,
                 )
 
         try:

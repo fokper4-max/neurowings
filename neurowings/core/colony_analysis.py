@@ -84,6 +84,7 @@ class ColonyAnalysisResult:
     breed_match_pct: float = 0.0
     penalty_not_id: int = 0
     breed_score: int = 0
+    breed_score_mode: str = "excel_strict"
     ci_integrity: str = "большой разброс (неоднородна)"
     ci_score: int = 0
     dsa_integrity: str = "не оценивается (среднее около 0°)"
@@ -131,6 +132,7 @@ class ColonyAnalysisResult:
             "eval_breed": self.eval_breed or "-",
             "eval_breed_ru": self.eval_breed_ru,
             "score": self.total_score,
+            "breed_score_mode": self.breed_score_mode,
             "verdict_title": self.verdict_title,
             "verdict_recommendation": self.verdict_recommendation,
         }
@@ -159,6 +161,17 @@ def _compute_index_stats(values: List[float], abs_mean_for_cv: bool = True) -> I
     )
 
 
+BREED_SCORE_MODE_EXCEL = "excel_strict"
+BREED_SCORE_MODE_THRESHOLD_90 = "threshold_90"
+
+
+def normalize_breed_score_mode(mode: Optional[str]) -> str:
+    """Нормализовать режим расчёта п.6 ('excel_strict' по умолчанию или 'threshold_90')."""
+    if str(mode or "").strip().lower() == BREED_SCORE_MODE_THRESHOLD_90:
+        return BREED_SCORE_MODE_THRESHOLD_90
+    return BREED_SCORE_MODE_EXCEL
+
+
 def _excel_roundup_score(id_pct: float) -> int:
     """Баллы за вероятность соответствия породе 1:1 по формуле Excel (Анализ!D15): 5 + ROUNDUP((ROUND(P,3) - 100%)/10%, 0)."""
     # В Excel Анализ!C15: ROUND(P, 3) в долях (т.е. до 0.1% в процентах)
@@ -172,6 +185,24 @@ def _excel_roundup_score(id_pct: float) -> int:
     else:
         roundup_value = -int(math.ceil(abs(diff) - 1e-12))
     return 5 + roundup_value
+
+
+def _threshold_90_breed_score(id_pct: float) -> int:
+    """Исправленный монотонный порог п.6: 90.0-100.0% = +5, 80.0-89.9% = +4, ..., 0.1-9.9% = -4, 0.0% = -5."""
+    pct_rounded = round(max(0.0, min(100.0, float(id_pct))), 1)
+    if pct_rounded <= 0.0:
+        return -5
+    return min(5, int(math.floor((pct_rounded + 1e-9) / 10.0)) - 4)
+
+
+def calculate_breed_match_score(
+    id_pct: float,
+    breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
+) -> int:
+    """Вычислить баллы п.6 в выбранном режиме ('excel_strict' или 'threshold_90')."""
+    if normalize_breed_score_mode(breed_score_mode) == BREED_SCORE_MODE_THRESHOLD_90:
+        return _threshold_90_breed_score(id_pct)
+    return _excel_roundup_score(id_pct)
 
 
 def _build_verdict(
@@ -237,8 +268,10 @@ class ColonyAnalysisService:
         wings: List[Wing],
         target_breed: Optional[str] = None,
         mating_mode: str = "purebred",
+        breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
     ) -> ColonyAnalysisResult:
-        res = ColonyAnalysisResult()
+        score_mode = normalize_breed_score_mode(breed_score_mode)
+        res = ColonyAnalysisResult(breed_score_mode=score_mode)
         if not wings:
             return res
 
@@ -396,10 +429,11 @@ class ColonyAnalysisService:
         # В Excel Карташева (лист «Анализ» строка 4): «За каждые 5% (после округления) начисляется "-1"»
         res.penalty_not_id = -int(math.floor(res.not_id_pct / 5.0 + 0.5)) if res.total > 0 else 0
 
-        # 2. Вероятностная оценка и баллы (0..5)
+        # 2. Вероятностная оценка и баллы (-5..5)
+        res.breed_score_mode = score_mode
         if res.eval_breed and res.eval_breed in breed_probabilities:
             res.breed_match_pct = breed_probabilities[res.eval_breed] * 100.0
-            res.breed_score = _excel_roundup_score(res.breed_match_pct)
+            res.breed_score = calculate_breed_match_score(res.breed_match_pct, score_mode)
         else:
             res.breed_match_pct = 0.0
             res.breed_score = 0
@@ -483,13 +517,18 @@ class ColonyAnalysisService:
         target_breed: Optional[str] = None,
         reanalyze_wings: bool = True,
         mating_mode: str = "purebred",
+        breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
     ) -> ColonyAnalysisResult:
+        score_mode = normalize_breed_score_mode(breed_score_mode)
         if not image_data or not image_data.wings:
-            return ColonyAnalysisResult()
+            return ColonyAnalysisResult(breed_score_mode=score_mode)
         if reanalyze_wings and hasattr(image_data, "analyze_all_wings"):
             image_data.analyze_all_wings()
         result = ColonyAnalysisService.analyze_wings(
-            image_data.wings, target_breed=target_breed, mating_mode=mating_mode
+            image_data.wings,
+            target_breed=target_breed,
+            mating_mode=mating_mode,
+            breed_score_mode=score_mode,
         )
         if hasattr(image_data, "analysis_results") and isinstance(image_data.analysis_results, dict):
             image_data.analysis_results.update(result.to_summary_dict())
@@ -501,17 +540,22 @@ def analyze_colony(
     target_breed: Optional[str] = None,
     reanalyze_wings: bool = True,
     mating_mode: str = "purebred",
+    breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
 ) -> ColonyAnalysisResult:
     """Удобная функция-фасад для расчёта статистики семьи по ImageData или списку Wing."""
     if isinstance(wings_or_image, list):
         return ColonyAnalysisService.analyze_wings(
-            wings_or_image, target_breed=target_breed, mating_mode=mating_mode
+            wings_or_image,
+            target_breed=target_breed,
+            mating_mode=mating_mode,
+            breed_score_mode=breed_score_mode,
         )
     return ColonyAnalysisService.analyze_image(
         wings_or_image,
         target_breed=target_breed,
         reanalyze_wings=reanalyze_wings,
         mating_mode=mating_mode,
+        breed_score_mode=breed_score_mode,
     )
 
 

@@ -122,7 +122,9 @@ def generate_pdf_passport(
 
     title_str = sample_name or default_title
     res = analysis_result or analyze_colony(
-        data, target_breed=target_breed, reanalyze_wings=not isinstance(data, list)
+        data,
+        target_breed=target_breed,
+        reanalyze_wings=not isinstance(data, list),
     )
 
     plt.style.use("default")
@@ -616,10 +618,16 @@ def generate_pdf_passport(
         ax_h.grid(True, linestyle="--", alpha=0.3)
 
     # 5. ПОДВАЛ
+    score_mode_note = (
+        "  |  Порог п.6: 5 б. от 90%"
+        if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90"
+        else ""
+    )
     fig.text(
         0.5, 0.028,
-        "Шкала Карташова v2.5 (макс. 18): 17-18 Элита (родоначальница)  |  15-16 Репродуктор  |  10-14 Селекция  |  5-9 Пользовательная  |  <5 Не пригодна",
-        ha="center", va="bottom", fontsize=7.3, color="#555555",
+        "Шкала Карташова v2.5 (макс. 18): 17-18 Элита (родоначальница)  |  15-16 Репродуктор  |  10-14 Селекция  |  5-9 Пользовательная  |  <5 Не пригодна"
+        + score_mode_note,
+        ha="center", va="bottom", fontsize=7.1 if score_mode_note else 7.3, color="#555555",
     )
     fig.text(
         0.5, 0.010,

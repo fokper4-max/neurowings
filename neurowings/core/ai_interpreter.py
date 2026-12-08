@@ -39,7 +39,7 @@ DEFAULT_AI_BASE_URL = "https://freshapplestudio.ru/uf-api/v1"
 DEFAULT_AI_PRIMARY_MODEL = "neurowings-morpho"
 DEFAULT_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"
 
-_AI_USER_AGENT = "NeuroWings-AI/2.6.0"
+_AI_USER_AGENT = "NeuroWings-AI/2.6.1"
 _AI_CACHE_MAX_SIZE = 64
 
 _AI_RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -75,7 +75,7 @@ SYSTEM_PROMPT_COLONY = """Ты - опытный пчеловод-селекци�
 
 Экспертные правила (строго по цифрам из JSON):
 1. Шкала Карташова (макс. 18 баллов): 17-18 Элита (родоначальница линии), 15-16 Репродуктор (вывод маток), 10-14 Селекция (хорошая семья с небольшим разбросом), 5-9 Пользовательная (на мёд себе и друзьям, но не на маток), <5 Не пригодна (сильная помесь или Бакфаст). При mating_mode=free_mated порог мягче (>=11 б. при средних в +-15%).
-2. Правило 90-99.9%: если 90.0 <= breed_match_pct < 100.0 и breed_score == 4 (или note_90_rule=true), кратко поясни: по строгой формуле Excel Карташова 5 баллов дают только за ровно 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат.
+2. Правило 90-99.9% (поле breed_score_mode): при breed_score_mode="excel_strict" и 90.0 <= breed_match_pct < 100.0 (или note_90_rule=true) поясни, что по строгой формуле Excel Карташова 5 баллов дают только за ровно 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат. При breed_score_mode="threshold_90" поясни, что включён исправленный порог (5 баллов уже от 90.0%, шаг -1 за каждые полные 10% вниз).
 3. Три промера простыми словами: CI (пропорция ячейки крыла, обратен "% Алпатова"), DsA ("компас Север/Юг": минус = Среднерусская, около 0 = Кавказская, плюс = Карника/Карпатка/Итальянка), HI (гантельный индекс - строгий контрольный замок примесей, порог 0.923).
 4. Пересечения пород: если в Карнике видны Итальянка, Степная или Карпатка (и наоборот), поясни, что их стандарты крыла пересекаются до 75-88% - смотреть нужно на главный пик и окрас брюшка пчёл.
 5. "Ловушка одного крыла": если в пробе около 30 крыльев гибридизация стала "ГИБРИД (0 б.)" при хороших остальных цифрах, напомни, что 1 залётная пчела или съехавшая точка за красной линией (>2%) обнуляет балл - сначала перепроверить проблемные крылья.
@@ -701,7 +701,12 @@ def build_colony_ai_payload(
     hi_dict["score"] = _safe_int(getattr(res, "hi_score", 0))
 
     is_merged, merged_files_count = _extract_merged_info(aggregate_meta)
-    note_90_rule = bool(90.0 <= breed_match_pct < 100.0 and breed_score == 4)
+    breed_score_mode = str(getattr(res, "breed_score_mode", "excel_strict") or "excel_strict")
+    note_90_rule = bool(
+        breed_score_mode == "excel_strict"
+        and 90.0 <= breed_match_pct < 100.0
+        and breed_score == 4
+    )
 
     return {
         "sample_name": str(sample_name or "").strip(),
@@ -715,6 +720,7 @@ def build_colony_ai_payload(
         "dominant_breed": str(dominant_breed),
         "dominant_breed_ru": str(getattr(res, "dominant_breed_ru", "") or _format_breed_ru(dominant_breed)),
         "mating_mode": str(mating_mode or "purebred"),
+        "breed_score_mode": breed_score_mode,
         "total_score": total_score,
         "max_possible_score": max_possible_score,
         "penalty_not_id": penalty_not_id,
@@ -1418,11 +1424,32 @@ def build_offline_human_explanation(
             "<b>Без штрафов за выбросы (0 б.):</b> почти все или все крылья уложились в породные рамки."
         )
 
-    if 90.0 <= breed_match_pct < 100.0 and breed_score == 4:
+    breed_score_mode = str(getattr(res, "breed_score_mode", "excel_strict") or "excel_strict")
+    if breed_score_mode == "threshold_90":
+        if breed_score >= 5:
+            if breed_match_pct < 100.0:
+                score_reasons.append(
+                    f"<b>Вероятность соответствия породе {breed_match_pct:.1f}% (5 из 5 б., режим «5 б. от 90%»):</b> "
+                    "максимальный балл по исправленному порогу (90-100% = +5 б.). "
+                    "Для справки: по строгому Excel Карташова за 90-99.9% ставится 4 балла."
+                )
+            else:
+                score_reasons.append(
+                    f"<b>Вероятность соответствия породе {breed_match_pct:.1f}% (5 из 5 б.):</b> "
+                    "максимальный балл, вся проба идеально попадает в стандарт."
+                )
+        else:
+            lost_b = max(0, 5 - breed_score)
+            score_reasons.append(
+                f"<b>Вероятность соответствия породе {breed_match_pct:.1f}% ({breed_score} из 5 б., потеряно {lost_b} б., режим «5 б. от 90%»):</b> "
+                "часть крыльев выходит за границы целевой породы."
+            )
+    elif 90.0 <= breed_match_pct < 100.0 and breed_score == 4:
         score_reasons.append(
             f"<b>Вероятность соответствия породе {breed_match_pct:.1f}% ({breed_score} из 5 б.):</b> "
             "это отличный результат, а не брак. По строгой формуле Excel Карташова максимум 5 баллов дают только за ровно 100.0%, "
-            "поэтому любой результат от 90.0% до 99.9% честно получает 4 балла."
+            "поэтому любой результат от 90.0% до 99.9% честно получает 4 балла "
+            "(при желании можно включить режим «5 б. от 90%» в переключателе шкалы сверху)."
         )
     elif breed_score >= 5:
         score_reasons.append(

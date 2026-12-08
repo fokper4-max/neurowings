@@ -42,7 +42,12 @@ from ..core.ai_interpreter import (
     render_ai_markdown_to_html,
     request_ai_interpretation,
 )
-from ..core.colony_analysis import analyze_colony
+from ..core.colony_analysis import (
+    BREED_SCORE_MODE_EXCEL,
+    BREED_SCORE_MODE_THRESHOLD_90,
+    normalize_breed_score_mode,
+    analyze_colony,
+)
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.data_models import ImageData
 from ..core.pdf_passport import generate_pdf_passport
@@ -764,6 +769,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
     """Виджет экспертной интерпретации данных (поддерживает все породы справочника)."""
 
     target_breed_changed = pyqtSignal(str)
+    breed_score_mode_changed = pyqtSignal(str)
 
     def __init__(self, parent=None, title: str = "🐝 Интерпретация данных и вердикт по семье"):
         super().__init__(parent)
@@ -775,6 +781,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         self.aggregate_meta = None
         self.target_breed = "auto"
         self.mating_mode = "purebred"
+        self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self._init_ai_state(kind="colony", button_default_text="🔄 Расшифровать с ИИ")
         self._setup_ui()
 
@@ -841,10 +848,29 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         header_row2.addStretch()
         header.addLayout(header_row2)
 
-        # Строка 3: статус-бейдж ИИ и кнопка «Расшифровать с ИИ»
+        # Строка 3: статус-бейдж ИИ, шкала п.6 и кнопка «Расшифровать с ИИ»
         header_row3 = QHBoxLayout()
         header_row3.setSpacing(8)
         header_row3.addWidget(self.lbl_ai_status)
+
+        lbl_score_scale = QLabel("Шкала п.6:")
+        lbl_score_scale.setStyleSheet("font-weight: bold; color: #334e68; margin-left: 8px;")
+        header_row3.addWidget(lbl_score_scale)
+
+        self.score_mode_combo = QComboBox()
+        self.score_mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.score_mode_combo.setMinimumContentsLength(18)
+        self.score_mode_combo.setMaximumWidth(270)
+        self.score_mode_combo.addItem("По Excel (5 б. за 100%)", BREED_SCORE_MODE_EXCEL)
+        self.score_mode_combo.addItem("Испр. порог (5 б. от 90%)", BREED_SCORE_MODE_THRESHOLD_90)
+        self.score_mode_combo.setToolTip(
+            "Переключатель правила начисления баллов в п.6 (синхронизирован со всеми вкладками):\n"
+            "- По Excel: 5 б. только за 100.0%, 90.0-99.9% = 4 б.\n"
+            "- Испр. порог: 90.0-100.0% = 5 б., 80.0-89.9% = 4 б., шаг -1 за каждые 10%."
+        )
+        self.score_mode_combo.currentIndexChanged.connect(self._on_score_mode_changed)
+        header_row3.addWidget(self.score_mode_combo)
+
         header_row3.addStretch()
         header_row3.addWidget(self._gpt_button)
         header.addLayout(header_row3)
@@ -878,6 +904,26 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         self.mating_mode = self.mating_combo.currentData() or "purebred"
         if self._current_data is not None:
             self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+
+    def _on_score_mode_changed(self, _index: int):
+        """Переключение шкалы баллов п.6 (Excel 100% vs 5 б. от 90%)."""
+        mode = normalize_breed_score_mode(self.score_mode_combo.currentData())
+        if mode == self.breed_score_mode:
+            return
+        self.breed_score_mode = mode
+        self.breed_score_mode_changed.emit(mode)
+        if self._current_data is not None:
+            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+
+    def set_breed_score_mode(self, mode: str):
+        norm = normalize_breed_score_mode(mode)
+        self.breed_score_mode = norm
+        if hasattr(self, "score_mode_combo"):
+            idx = self.score_mode_combo.findData(norm)
+            if idx >= 0 and idx != self.score_mode_combo.currentIndex():
+                self.score_mode_combo.blockSignals(True)
+                self.score_mode_combo.setCurrentIndex(idx)
+                self.score_mode_combo.blockSignals(False)
 
     def get_mating_mode(self) -> str:
         """Вернуть текущий режим: 'purebred' или 'free_mated'."""
@@ -959,10 +1005,13 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         image_data,
         target_breed: str = None,
         aggregate_meta: Optional[dict] = None,
+        breed_score_mode: Optional[str] = None,
     ):
         """Обновить интерпретацию для изображения или списка крыльев."""
         if target_breed is not None:
             self.set_target_breed(target_breed)
+        if breed_score_mode is not None:
+            self.set_breed_score_mode(breed_score_mode)
         self._current_data = image_data
         self.aggregate_meta = aggregate_meta if isinstance(image_data, list) else None
 
@@ -990,6 +1039,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             target_breed=self.target_breed,
             reanalyze_wings=False,
             mating_mode=self.mating_mode,
+            breed_score_mode=self.breed_score_mode,
         )
         self._last_result = res
 
@@ -1136,7 +1186,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
   <li><b>В стандарте породы ({html.escape(format_breed_ru(res.eval_breed, short=True))}):</b> {in_cnt} из {res.total} ({in_pct:.1f}%)</li>
   <li><b>Крылья с отклонением от стандарта:</b> {out_str}</li>
   <li><b>На какие породы похожи крылья пробы:</b> {breeds_breakdown_html}</li>
-  <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}% (+{res.breed_score} балл.)</li>
+  <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}% (+{res.breed_score} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''})</li>
 </ul>
 
 <h4>🔬 Разбор трёх главных промеров крыла:</h4>
@@ -1238,8 +1288,12 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
     def __init__(self, parent=None, title: str = "🌐 Общая интерпретация по пасеке"):
         super().__init__(parent)
         self.title_text = title
+        self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self._init_ai_state(kind="apiary", button_default_text="🔄 Разбор пасеки с ИИ")
         self._setup_ui()
+
+    def set_breed_score_mode(self, mode: str):
+        self.breed_score_mode = normalize_breed_score_mode(mode)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -1312,7 +1366,14 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             issues.append("очень узкий разброс (семья ровная и однородная)")
         return issues
 
-    def update_global(self, images: dict, single_mode: bool = False):
+    def update_global(
+        self,
+        images: dict,
+        single_mode: bool = False,
+        breed_score_mode: Optional[str] = None,
+    ):
+        if breed_score_mode is not None:
+            self.set_breed_score_mode(breed_score_mode)
         if single_mode:
             self.set_message(
                 "Включён режим «🔗 Объединить в 1 семью»: сейчас все выбранные файлы анализируются вместе как одна семья.\n\n"
@@ -1328,7 +1389,11 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         for path_str, img in images.items():
             if not img or not img.wings:
                 continue
-            res = analyze_colony(img, reanalyze_wings=True)
+            res = analyze_colony(
+                img,
+                reanalyze_wings=True,
+                breed_score_mode=self.breed_score_mode,
+            )
             if not res.ci.values:
                 continue
             issues = []
@@ -1385,6 +1450,11 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 f"в стандарте {s['id_pct']:.1f}%, график: {html.escape(probs)}"
             )
 
+        mode_caption = (
+            " | <b>Шкала п.6:</b> 5 б. от 90%"
+            if self.breed_score_mode == BREED_SCORE_MODE_THRESHOLD_90
+            else ""
+        )
         lines = [
             '<table width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8f9fa; border:1px solid #ced4da; margin-bottom:10px;">',
             '<tr><td style="padding:10px 12px;">',
@@ -1393,7 +1463,7 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 f'<p style="margin:0; font-size:13px;">'
                 f'Племенные и чистые (15-18 баллов): <b>{elite_cnt}</b> | '
                 f'Хорошие для отбора (10-14 баллов): <b>{mid_cnt}</b> | '
-                f'С примесью (меньше 10 баллов): <b>{admix_cnt}</b></p>'
+                f'С примесью (меньше 10 баллов): <b>{admix_cnt}</b>{mode_caption}</p>'
             ),
             "</td></tr></table>",
         ]

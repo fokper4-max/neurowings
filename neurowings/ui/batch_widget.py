@@ -26,7 +26,12 @@ from ..core.constants import (
     BREEDS, BREED_COLORS_HEX, format_breed_ru,
 )
 from ..core.data_models import ImageData
-from ..core.colony_analysis import ColonyAnalysisService
+from ..core.colony_analysis import (
+    BREED_SCORE_MODE_EXCEL,
+    BREED_SCORE_MODE_THRESHOLD_90,
+    normalize_breed_score_mode,
+    ColonyAnalysisService,
+)
 
 
 SUITABILITY_CATEGORIES: Tuple[str, ...] = (
@@ -88,7 +93,11 @@ class BatchResultsWidget(QWidget):
         self._sort_col: Optional[int] = None
         self._sort_order: Qt.SortOrder = Qt.AscendingOrder
         self._refresh_callback = None
+        self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self._setup_ui()
+
+    def set_breed_score_mode(self, mode: str):
+        self.breed_score_mode = normalize_breed_score_mode(mode)
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -550,31 +559,44 @@ class BatchResultsWidget(QWidget):
         self._update_apiary_summary(len(filtered_rows))
 
         filter_active = self._is_filter_active()
+        mode_suffix = (
+            " | Шкала п.6: 5 б. от 90%"
+            if self.breed_score_mode == BREED_SCORE_MODE_THRESHOLD_90
+            else ""
+        )
         if has_merged and self._merged_row is not None:
             m_files = int(self._merged_row.get("files_count", len(self._raw_rows)))
             m_total = int(self._merged_row.get("total", 0))
             if filter_active:
                 self.info_label.setText(
                     f"Объединённая семья: {m_files} ф. ({m_total} кр.) | "
-                    f"Показано семей: {len(filtered_rows)} из {len(self._raw_rows)}"
+                    f"Показано семей: {len(filtered_rows)} из {len(self._raw_rows)}{mode_suffix}"
                 )
             else:
                 self.info_label.setText(
                     f"Объединённая семья: {m_files} ф. ({m_total} кр.) | "
-                    f"Отдельных сканов: {len(self._raw_rows)}"
+                    f"Отдельных сканов: {len(self._raw_rows)}{mode_suffix}"
                 )
         else:
             if filter_active:
                 self.info_label.setText(
-                    f"Показано проб (семей): {len(filtered_rows)} из {len(self._raw_rows)}"
+                    f"Показано проб (семей): {len(filtered_rows)} из {len(self._raw_rows)}{mode_suffix}"
                 )
             else:
-                self.info_label.setText(f"Проб (семей): {len(self._raw_rows)}")
+                self.info_label.setText(f"Проб (семей): {len(self._raw_rows)}{mode_suffix}")
 
         self._adjust_file_column_width()
 
-    def update_batch_results(self, images: Dict[str, ImageData], merged_entry: Optional[dict] = None):
+    def update_batch_results(
+        self,
+        images: Dict[str, ImageData],
+        merged_entry: Optional[dict] = None,
+        breed_score_mode: Optional[str] = None,
+    ):
         """Обновить результаты по всем изображениям через единый ColonyAnalysisService."""
+        if breed_score_mode is not None:
+            self.set_breed_score_mode(breed_score_mode)
+        score_mode = normalize_breed_score_mode(self.breed_score_mode)
         self.batch_results = {}
         self._raw_rows = []
         self._merged_row = None
@@ -593,7 +615,11 @@ class BatchResultsWidget(QWidget):
                 if getattr(w, "analysis", None) is None and hasattr(w, "analyze"):
                     w.analyze()
             m_target_breed = merged_entry.get("target_breed")
-            m_res = ColonyAnalysisService.analyze_wings(m_wings, target_breed=m_target_breed)
+            m_res = ColonyAnalysisService.analyze_wings(
+                m_wings,
+                target_breed=m_target_breed,
+                breed_score_mode=score_mode,
+            )
 
             m_name = (merged_entry.get("name") or "Сводная проба").strip()
             m_files = int(merged_entry.get("files_count") or len(with_wings) or 0)
@@ -626,7 +652,11 @@ class BatchResultsWidget(QWidget):
             self.batch_results["__merged__"] = merged_data
 
         for path, img_data in with_wings:
-            res = ColonyAnalysisService.analyze_image(img_data, reanalyze_wings=True)
+            res = ColonyAnalysisService.analyze_image(
+                img_data,
+                reanalyze_wings=True,
+                breed_score_mode=score_mode,
+            )
             analysis_results = img_data.analysis_results
 
             total = int(analysis_results.get("total", res.total))

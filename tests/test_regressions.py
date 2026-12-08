@@ -3278,5 +3278,123 @@ class Regression(unittest.TestCase):
     finally:
      win.close()
 
+ def test_breed_score_mode_toggle_excel_vs_threshold_90(self):
+  """Переключатель шкалы п.6 (Excel Карташова 100% vs испр. порог 5 б. от 90%): математика, ИИ, PDF, синхронизация вкладок и сохранение."""
+  from unittest.mock import patch
+  from neurowings.core import (
+   BREED_SCORE_MODE_EXCEL,
+   BREED_SCORE_MODE_THRESHOLD_90,
+   calculate_breed_match_score,
+   analyze_colony,
+   ai_interpreter as ai,
+  )
+  from neurowings.core.pdf_passport import generate_pdf_passport
+  from neurowings.ui.main_window import MainWindow
+
+  # 1. Полная таблица границ (монотонность без дыр в оценках)
+  excel_cases = [
+   (100.0, 5), (99.9, 4), (92.8, 4), (90.0, 4),
+   (89.9, 3), (80.0, 3), (79.9, 2), (70.0, 2),
+   (60.0, 1), (50.0, 0), (0.0, -5),
+  ]
+  for pct, expected in excel_cases:
+   self.assertEqual(calculate_breed_match_score(pct, BREED_SCORE_MODE_EXCEL), expected)
+
+  thresh90_cases = [
+   (100.0, 5), (99.9, 5), (96.7, 5), (92.8, 5), (90.0, 5),
+   (89.9, 4), (80.0, 4), (79.9, 3), (70.0, 3),
+   (69.9, 2), (60.0, 2), (59.9, 1), (50.0, 1),
+   (49.9, 0), (40.0, 0), (10.0, -3), (9.9, -4), (0.1, -4), (0.0, -5),
+  ]
+  for pct, expected in thresh90_cases:
+   self.assertEqual(calculate_breed_match_score(pct, BREED_SCORE_MODE_THRESHOLD_90), expected)
+
+  # 2. Семья Карники с вероятностью в диапазоне 90.0..99.9%
+  wings_95 = [
+   self._make_geometric_wing(
+    2.75 + (i % 5 - 2) * 0.03,
+    5.5 + (i % 5 - 2) * 0.15,
+    0.960 + ((i % 6) - 2.5) * 0.012,
+   )
+   for i in range(30)
+  ]
+
+  res_excel = analyze_colony(wings_95, reanalyze_wings=False)
+  self.assertEqual(res_excel.breed_score_mode, BREED_SCORE_MODE_EXCEL)
+  self.assertTrue(90.0 <= res_excel.breed_match_pct < 100.0, f"got {res_excel.breed_match_pct}")
+  self.assertEqual(res_excel.breed_score, 4)
+
+  res_90 = analyze_colony(wings_95, reanalyze_wings=False, breed_score_mode=BREED_SCORE_MODE_THRESHOLD_90)
+  self.assertEqual(res_90.breed_score_mode, BREED_SCORE_MODE_THRESHOLD_90)
+  self.assertEqual(res_90.breed_score, 5)
+  self.assertEqual(res_90.total_score, res_excel.total_score + 1)
+
+  # 3. Payload и офлайн-разбор отражают оба режима
+  pl_excel = ai.build_colony_ai_payload(res_excel, wings_95, sample_name="Test95")
+  pl_90 = ai.build_colony_ai_payload(res_90, wings_95, sample_name="Test95")
+  self.assertEqual(pl_excel["breed_score_mode"], BREED_SCORE_MODE_EXCEL)
+  self.assertTrue(pl_excel["note_90_rule"])
+  self.assertEqual(pl_90["breed_score_mode"], BREED_SCORE_MODE_THRESHOLD_90)
+  self.assertFalse(pl_90["note_90_rule"])
+
+  off_90 = ai.build_offline_human_explanation(res_90, wings=wings_95)
+  self.assertIn("5 б. от 90%", off_90)
+
+  # 4. PDF-паспорт в режиме threshold_90 генерируется корректно
+  with tempfile.TemporaryDirectory() as t:
+   tmp_home = Path(t)
+   pdf_out = tmp_home / "passport_90.pdf"
+   generate_pdf_passport(wings_95, pdf_out, sample_name="Test95", analysis_result=res_90)
+   self.assertTrue(pdf_out.exists() and pdf_out.stat().st_size > 1000)
+
+   # 5. Синхронизация переключателя в MainWindow между всеми вкладками и сохранение между запусками
+   img = ImageData(path=tmp_home / "colony_95.jpg")
+   img.wings = wings_95
+   img.analyze_all_wings = lambda: None
+   with patch.object(Path, "home", return_value=tmp_home), patch.object(MainWindow, "_load_models"):
+    win = MainWindow()
+    try:
+     self.assertEqual(win.breed_score_mode, BREED_SCORE_MODE_EXCEL)
+     win.images = {str(img.path): img}
+     win.current_image = img
+     win._update_analysis_widget()
+     win._update_batch_widget()
+     win._update_interpretation_widgets()
+     self.assertEqual(win.analysis_widget.last_result.breed_score, 4)
+     self.assertEqual(win.batch_widget.batch_results[str(img.path)]["score"], res_excel.total_score)
+
+     # Переключаем на «5 б. от 90%» во вкладке анализа
+     idx_90 = win.analysis_widget.score_mode_combo.findData(BREED_SCORE_MODE_THRESHOLD_90)
+     self.assertGreaterEqual(idx_90, 0)
+     win.analysis_widget.score_mode_combo.setCurrentIndex(idx_90)
+     app.processEvents()
+
+     self.assertEqual(win.breed_score_mode, BREED_SCORE_MODE_THRESHOLD_90)
+     self.assertEqual(win.analysis_widget.last_result.breed_score, 5)
+     self.assertEqual(win.analysis_widget.last_result.total_score, res_90.total_score)
+     self.assertEqual(win.interpretation_widget.score_mode_combo.currentData(), BREED_SCORE_MODE_THRESHOLD_90)
+     self.assertEqual(win.interpretation_widget._last_result.total_score, res_90.total_score)
+     self.assertEqual(win.batch_widget.batch_results[str(img.path)]["score"], res_90.total_score)
+     self.assertIn("5 б. от 90%", win.batch_widget.info_label.text())
+     self.assertTrue((tmp_home / ".neurowings_calc_prefs.json").exists())
+    finally:
+     win.close()
+
+    # Повторный запуск MainWindow подхватывает сохранённый выбор
+    win2 = MainWindow()
+    try:
+     self.assertEqual(win2.breed_score_mode, BREED_SCORE_MODE_THRESHOLD_90)
+     self.assertEqual(win2.analysis_widget.score_mode_combo.currentData(), BREED_SCORE_MODE_THRESHOLD_90)
+     self.assertEqual(win2.interpretation_widget.score_mode_combo.currentData(), BREED_SCORE_MODE_THRESHOLD_90)
+
+     # Обратное переключение из вкладки интерпретации возвращает Excel
+     idx_ex = win2.interpretation_widget.score_mode_combo.findData(BREED_SCORE_MODE_EXCEL)
+     win2.interpretation_widget.score_mode_combo.setCurrentIndex(idx_ex)
+     app.processEvents()
+     self.assertEqual(win2.breed_score_mode, BREED_SCORE_MODE_EXCEL)
+     self.assertEqual(win2.analysis_widget.score_mode_combo.currentData(), BREED_SCORE_MODE_EXCEL)
+    finally:
+     win2.close()
+
 if __name__=='__main__':
  unittest.main()

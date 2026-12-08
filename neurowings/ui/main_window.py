@@ -65,6 +65,11 @@ from ..core.aek_io import (
     save_aek_from_wings,
 )
 from ..core.pdf_passport import generate_pdf_passport
+from ..core.colony_analysis import (
+    BREED_SCORE_MODE_EXCEL,
+    BREED_SCORE_MODE_THRESHOLD_90,
+    normalize_breed_score_mode,
+)
 from ..core.hardware_profiler import HardwareProfiler, POWER_MODES
 try:
     from ..core import ai_interpreter as _ai_interpreter_mod
@@ -457,6 +462,8 @@ class MainWindow(QMainWindow):
         self.current_image: Optional[ImageData] = None
         self.current_folder: Optional[Path] = None
         self.target_breed: str = "auto"
+        self._calc_prefs_path = Path.home() / ".neurowings_calc_prefs.json"
+        self.breed_score_mode: str = self._load_breed_score_mode()
 
         # Модели и вычислительный профиль железа
         self.compute_profile = HardwareProfiler.apply_profile("auto")
@@ -778,6 +785,9 @@ class MainWindow(QMainWindow):
             self.analysis_widget.goto_source_wing_signal.connect(self._goto_source_wing)
         if hasattr(self.analysis_widget, "merged_name_changed"):
             self.analysis_widget.merged_name_changed.connect(self._on_merged_name_changed)
+        if hasattr(self.analysis_widget, "breed_score_mode_changed"):
+            self.analysis_widget.breed_score_mode_changed.connect(self._on_breed_score_mode_changed)
+        self.analysis_widget.set_breed_score_mode(self.breed_score_mode, refresh=False)
         self.analysis_widget.save_tps_callback = self._save_tps
         self.tab_widget.addTab(self.analysis_widget, "📊 Анализ результатов")
 
@@ -787,16 +797,21 @@ class MainWindow(QMainWindow):
 
         # Вкладка сводной таблицы
         self.batch_widget = BatchResultsWidget()
+        self.batch_widget.set_breed_score_mode(self.breed_score_mode)
         self.batch_widget.set_refresh_callback(self._refresh_batch_table)
         self.tab_widget.addTab(self.batch_widget, "📋 Сводная таблица")
 
         # Вкладка интерпретации
         self.interpretation_widget = InterpretationWidget()
+        self.interpretation_widget.set_breed_score_mode(self.breed_score_mode)
         self.interpretation_widget.target_breed_changed.connect(self._on_target_breed_changed)
+        if hasattr(self.interpretation_widget, "breed_score_mode_changed"):
+            self.interpretation_widget.breed_score_mode_changed.connect(self._on_breed_score_mode_changed)
         self.tab_widget.addTab(self.interpretation_widget, "🐝 Интерпретация")
 
         # Вкладка общей интерпретации (агрегат по всем фото)
         self.global_interpretation_widget = GlobalInterpretationWidget(title="🌐 Общая интерпретация")
+        self.global_interpretation_widget.set_breed_score_mode(self.breed_score_mode)
         self.tab_widget.addTab(self.global_interpretation_widget, "🌐 Общая интерпретация")
 
         # Постоянная вкладка обновления программы (GitHub Releases)
@@ -1408,6 +1423,47 @@ class MainWindow(QMainWindow):
             self.graphs_widget.flush_pending()
         elif current_w is self.global_interpretation_widget:
             self._update_global_interpretation(force=True)
+
+    def _load_breed_score_mode(self) -> str:
+        try:
+            if self._calc_prefs_path.exists():
+                data = json.loads(self._calc_prefs_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return normalize_breed_score_mode(data.get("breed_score_mode"))
+        except Exception:
+            pass
+        return BREED_SCORE_MODE_EXCEL
+
+    def _save_breed_score_mode(self) -> None:
+        try:
+            self._calc_prefs_path.write_text(
+                json.dumps({"breed_score_mode": self.breed_score_mode}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _on_breed_score_mode_changed(self, mode: str):
+        norm = normalize_breed_score_mode(mode)
+        self.breed_score_mode = norm
+        self._save_breed_score_mode()
+        if hasattr(self, "analysis_widget"):
+            self.analysis_widget.set_breed_score_mode(norm, refresh=False)
+        if hasattr(self, "interpretation_widget"):
+            self.interpretation_widget.set_breed_score_mode(norm)
+        if hasattr(self, "global_interpretation_widget"):
+            self.global_interpretation_widget.set_breed_score_mode(norm)
+        if hasattr(self, "batch_widget"):
+            self.batch_widget.set_breed_score_mode(norm)
+        self._update_analysis_widget()
+        self._update_batch_widget()
+        self._update_interpretation_widgets()
+        label = (
+            "Исправленный порог (5 б. от 90%)"
+            if norm == BREED_SCORE_MODE_THRESHOLD_90
+            else "По Excel Карташова (5 б. только за 100%)"
+        )
+        self.statusBar().showMessage(f"Шкала п.6 переключена: {label}", 4000)
 
     def _on_target_breed_changed(self, breed_key: str):
         self.target_breed = breed_key or "auto"
@@ -4594,7 +4650,11 @@ class MainWindow(QMainWindow):
                     "target_breed": self.target_breed,
                 }
         try:
-            self.batch_widget.update_batch_results(self.images, merged_entry=merged_entry)
+            self.batch_widget.update_batch_results(
+                self.images,
+                merged_entry=merged_entry,
+                breed_score_mode=self.breed_score_mode,
+            )
         except TypeError:
             self.batch_widget.update_batch_results(self.images)
 
@@ -4608,6 +4668,7 @@ class MainWindow(QMainWindow):
                     agg_wings if agg_wings else [],
                     target_breed=self.target_breed,
                     aggregate_meta=meta,
+                    breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
                 self.analysis_widget.update_statistics(
@@ -4621,6 +4682,7 @@ class MainWindow(QMainWindow):
                     self.current_image,
                     target_breed=self.target_breed,
                     aggregate_meta=None,
+                    breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
                 self.analysis_widget.update_statistics(
@@ -4637,6 +4699,7 @@ class MainWindow(QMainWindow):
                     agg_wings if agg_wings else [],
                     target_breed=self.target_breed,
                     aggregate_meta=meta,
+                    breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
                 self.interpretation_widget.update_interpretation(
@@ -4649,6 +4712,7 @@ class MainWindow(QMainWindow):
                     self.current_image,
                     target_breed=self.target_breed,
                     aggregate_meta=None,
+                    breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
                 self.interpretation_widget.update_interpretation(
@@ -4674,7 +4738,14 @@ class MainWindow(QMainWindow):
             return
         if not force and self.tab_widget.currentWidget() is not self.global_interpretation_widget:
             return
-        self.global_interpretation_widget.update_global(self.images, self.single_wing_mode)
+        try:
+            self.global_interpretation_widget.update_global(
+                self.images,
+                self.single_wing_mode,
+                breed_score_mode=self.breed_score_mode,
+            )
+        except TypeError:
+            self.global_interpretation_widget.update_global(self.images, self.single_wing_mode)
 
     def _save_current(self):
         """Сохранить текущий TPS с защитой от неполных крыльев (NaN)"""

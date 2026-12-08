@@ -44,7 +44,13 @@ from .aek_io import (
 )
 
 from .colony_analysis import (
-    ColonyAnalysisService, ColonyAnalysisResult, analyze_colony
+    BREED_SCORE_MODE_EXCEL,
+    BREED_SCORE_MODE_THRESHOLD_90,
+    normalize_breed_score_mode,
+    calculate_breed_match_score,
+    ColonyAnalysisService,
+    ColonyAnalysisResult,
+    analyze_colony,
 )
 
 from .hardware_profiler import (
@@ -104,6 +110,8 @@ __all__ = [
     # aek_io
     'parse_aek_file', 'load_aek_into_image', 'save_aek_from_image', 'save_aek_from_wings',
     # colony_analysis
+    'BREED_SCORE_MODE_EXCEL', 'BREED_SCORE_MODE_THRESHOLD_90',
+    'normalize_breed_score_mode', 'calculate_breed_match_score',
     'ColonyAnalysisService', 'ColonyAnalysisResult', 'analyze_colony',
     # hardware_profiler
     'HardwareProfiler', 'HardwareSpecs', 'ComputeProfile', 'POWER_MODES',
