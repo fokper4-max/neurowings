@@ -102,6 +102,7 @@ hiddenimports = [
     'httpcore',
     'anyio._backends._asyncio',
     'neurowings.batch_cli',
+    'neurowings.core.aek_io',
     # PyTorch зависимости
     'torch.nn',
     'torch.nn.functional',

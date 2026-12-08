@@ -97,13 +97,18 @@ class Wing:
                 result.append((0, 0))
         return result
     
-    def analyze(self, image_height: Optional[int] = None, image_width: Optional[int] = None):
+    def analyze(self, image_height: Optional[int] = None, image_width: Optional[int] = None,
+                round_coords: bool = True, invert_y: Optional[bool] = None):
         """
         Выполнить анализ крыла
         
         Args:
             image_height: Высота изображения для преобразования координат из экранной системы (Y сверху)
-                         в систему WingsDig (Y снизу). Если None, используются координаты как есть.
+                         в систему WingsDig (Y снизу). Если None, используются координаты как есть
+                         (или инвертируется Y, если invert_y=True).
+            image_width: Ширина изображения для проверки границ.
+            round_coords: Округлять ли координаты до целых пикселей (True для сканов/TPS, False для .aek).
+            invert_y: Принудительно инвертировать Y -> -Y при image_height=None (для .aek без картинки).
         """
         points = self.get_active_points()
         reason = ""
@@ -124,9 +129,12 @@ class Wing:
         # Преобразование координат из экранной системы в WingsDig формат для правильных расчетов
         # В WingsDig/tpsDig2/Excel: Y отсчитывается снизу, а координаты на холсте привязаны к целым пикселям
         if image_height is not None and image_height > 0:
-            # Конвертируем экранные координаты (Y сверху) в целочисленные пиксели WingsDig/tpsDig2 (Y снизу)
-            points_wingsdig = [(float(round(px)), float(round(image_height - py))) for px, py in points]
-            points = points_wingsdig
+            if round_coords:
+                points = [(float(round(px)), float(round(image_height - py))) for px, py in points]
+            else:
+                points = [(float(px), float(image_height) - float(py)) for px, py in points]
+        elif invert_y:
+            points = [(float(px), -float(py)) for px, py in points]
         
         indices = calculate_indices(points)
         breeds, index_valid = identify_breed(indices['CI'], indices['DsA'], indices['HI'])
@@ -157,13 +165,20 @@ class ImageData:
     height: int = 0
     is_processed: bool = False
     is_modified: bool = False
+    source_format: str = ""
     analysis_results: Dict = field(default_factory=dict)
     
     def analyze_all_wings(self):
         """Анализировать все крылья"""
         self.analysis_results = {}
+        is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
         for wing in self.wings:
-            wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
+            if is_aek:
+                if not self.is_modified and wing.analysis is not None:
+                    continue
+                wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
+            else:
+                wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
 
 
 class EditMode(Enum):

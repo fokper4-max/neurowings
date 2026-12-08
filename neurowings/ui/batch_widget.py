@@ -1,36 +1,100 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NeuroWings - Виджет сводной таблицы по пасеке (v2.2.0)
+NeuroWings - Виджет сводной таблицы по пасеке (v2.5.0)
 """
 
+import os
+import tempfile
+from collections import Counter
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
+
 import numpy as np
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QLabel, QPushButton, QHeaderView, QFileDialog, QMessageBox
+    QLabel, QPushButton, QHeaderView, QFileDialog, QMessageBox,
+    QFrame, QComboBox, QSpinBox,
 )
 from PyQt5.QtGui import QColor, QFont
 
-from ..core.constants import BREEDS, format_breed_ru
+from ..core.constants import (
+    APP_NAME, APP_TELEGRAM_LABEL, APP_VERSION,
+    BREEDS, BREED_COLORS_HEX, format_breed_ru,
+)
 from ..core.data_models import ImageData
 from ..core.colony_analysis import ColonyAnalysisService
 
 
+SUITABILITY_CATEGORIES: Tuple[str, ...] = (
+    "Элита",
+    "Репродуктор",
+    "Селекция",
+    "Себе и друзьям",
+    "Не пригодна",
+)
+
+_SUITABILITY_COLORS_HEX: Dict[str, Tuple[str, str]] = {
+    # категория: (цвет фона ячейки/бейджа, цвет текста/столбца)
+    "Элита": ("#d3f9d8", "#1b7a3d"),
+    "Репродуктор": ("#e8f5e9", "#2f9e44"),
+    "Селекция": ("#f4fce3", "#5c940d"),
+    "Себе и друзьям": ("#fff3bf", "#d97706"),
+    "Не пригодна": ("#ffe3e3", "#c92a2a"),
+}
+
+_ALL_BREEDS_LABEL = "Все породы"
+_HYBRID_BREED_LABEL = "Помесь / вне стандарта"
+_MAX_PNG_ROWS = 60
+
+
+def _score_to_suitability(score: int, identified: int) -> str:
+    """Классифицировать пригодность семьи по 18-балльной шкале Карташова (5 категорий)."""
+    if int(identified) <= 0:
+        return "Не пригодна"
+    s = int(score)
+    if s >= 17:
+        return "Элита"
+    if s >= 15:
+        return "Репродуктор"
+    if s >= 10:
+        return "Селекция"
+    if s >= 5:
+        return "Себе и друзьям"
+    return "Не пригодна"
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    """Аккуратно сократить длинную строку с многоточием."""
+    s = str(text or "")
+    if len(s) <= max_len:
+        return s
+    return s[: max(1, max_len - 3)].rstrip() + "..."
+
+
 class BatchResultsWidget(QWidget):
-    """Виджет сводной таблицы по всем файлам"""
+    """Виджет сводной таблицы по всем файлам (пасеке)."""
+
+    _score_to_suitability = staticmethod(_score_to_suitability)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._setup_ui()
-        self.batch_results = {}
+        self.batch_results: Dict[str, Dict[str, Any]] = {}
+        self._raw_rows: List[Dict[str, Any]] = []
+        self._merged_row: Optional[Dict[str, Any]] = None
+        self._sort_col: Optional[int] = None
+        self._sort_order: Qt.SortOrder = Qt.AscendingOrder
         self._refresh_callback = None
+        self._setup_ui()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
+        layout.setSpacing(6)
 
+        # Заголовок и кнопки действий
         header = QHBoxLayout()
         title = QLabel("📋 Сводная таблица по пасеке")
         title.setStyleSheet("font-size: 16px; font-weight: bold; color: #2c5aa0;")
@@ -42,23 +106,118 @@ class BatchResultsWidget(QWidget):
         header.addWidget(self.btn_refresh)
 
         self.btn_export_all = QPushButton("💾 Экспорт в Excel")
-        self.btn_export_all.clicked.connect(self._export_batch_to_excel)
+        self.btn_export_all.clicked.connect(self._export_batch_excel)
         header.addWidget(self.btn_export_all)
+
+        self.btn_export_png = QPushButton("📸 Сохранить сводку (PNG)")
+        self.btn_export_png.clicked.connect(self._on_export_png_clicked)
+        header.addWidget(self.btn_export_png)
 
         layout.addLayout(header)
 
+        # 1. Сводная шапка по всей пасеке (скрыта, когда нет отдельных семей)
+        self.apiary_summary_frame = QFrame()
+        self.apiary_summary_frame.setObjectName("apiarySummaryFrame")
+        self.apiary_summary_frame.setStyleSheet(
+            "QFrame#apiarySummaryFrame {"
+            "  background-color: #f0f6fc;"
+            "  border: 1px solid #bcd4eb;"
+            "  border-radius: 6px;"
+            "}"
+        )
+        summary_layout = QVBoxLayout(self.apiary_summary_frame)
+        summary_layout.setContentsMargins(10, 7, 10, 7)
+        summary_layout.setSpacing(3)
+
+        self.apiary_kpi_label = QLabel("")
+        self.apiary_kpi_label.setWordWrap(True)
+        self.apiary_kpi_label.setStyleSheet(
+            "font-size: 12px; font-weight: bold; color: #1a3a5c; background: transparent; border: none;"
+        )
+        summary_layout.addWidget(self.apiary_kpi_label)
+
+        self.apiary_metrics_label = QLabel("")
+        self.apiary_metrics_label.setWordWrap(True)
+        self.apiary_metrics_label.setStyleSheet(
+            "font-size: 12px; color: #23394d; background: transparent; border: none;"
+        )
+        summary_layout.addWidget(self.apiary_metrics_label)
+
+        self.apiary_suitability_label = QLabel("")
+        self.apiary_suitability_label.setWordWrap(True)
+        self.apiary_suitability_label.setStyleSheet(
+            "font-size: 12px; color: #2b3e50; background: transparent; border: none;"
+        )
+        summary_layout.addWidget(self.apiary_suitability_label)
+
+        self.apiary_summary_frame.setVisible(False)
+        layout.addWidget(self.apiary_summary_frame)
+
+        # 2. Компактная панель фильтров над таблицей
+        filter_bar = QHBoxLayout()
+        filter_bar.setContentsMargins(0, 0, 0, 0)
+        filter_bar.setSpacing(8)
+
+        lbl_filter = QLabel("Фильтр:")
+        lbl_filter.setStyleSheet("font-weight: bold; color: #334e68;")
+        filter_bar.addWidget(lbl_filter)
+
+        self.combo_breed_filter = QComboBox()
+        self.combo_breed_filter.setMinimumWidth(180)
+        self.combo_breed_filter.addItems([_ALL_BREEDS_LABEL, _HYBRID_BREED_LABEL])
+        self.combo_breed_filter.currentIndexChanged.connect(self._render_batch_table)
+        filter_bar.addWidget(self.combo_breed_filter)
+
+        self.spin_min_score = QSpinBox()
+        self.spin_min_score.setRange(-20, 18)
+        self.spin_min_score.setValue(-20)
+        self.spin_min_score.setSpecialValueText("Любой балл")
+        self.spin_min_score.setPrefix("Балл >= ")
+        self.spin_min_score.setMinimumWidth(120)
+        self.spin_min_score.valueChanged.connect(self._render_batch_table)
+        filter_bar.addWidget(self.spin_min_score)
+
+        self.btn_reset_filters = QPushButton("✖ Сбросить")
+        self.btn_reset_filters.clicked.connect(self._reset_filters)
+        filter_bar.addWidget(self.btn_reset_filters)
+
+        filter_bar.addStretch()
+        layout.addLayout(filter_bar)
+
+        # 3. Таблица семей (setSortingEnabled строго False - ручная сортировка в _render_batch_table)
         self.batch_table = QTableWidget()
+        self.batch_table.setSortingEnabled(False)
         self.batch_table.setColumnCount(10)
         self.batch_table.setHorizontalHeaderLabels([
-            "Файл", "Крыльев", "Идент.", "% соответствия",
-            "Кубит. (CI)", "% Алпатова", "Диск. (DsA)", "Гантел. (HI)",
-            "Породность", "Баллы (из 18)"
+            "Файл", "Кр.", "Ид.", "% соотв.",
+            "CI", "% Алп.", "DsA", "HI",
+            "Порода", "Баллы (из 18)"
         ])
+        col_tips = [
+            "Имя файла или семьи",
+            "Количество крыльев в расчёте",
+            "Идентифицировано крыльев",
+            "Вероятностная оценка соответствия породе (%)",
+            "Кубитальный индекс (CI)",
+            "Кубитальный индекс по Алпатову (%)",
+            "Дискоидальное смещение (DsA, град.)",
+            "Гантельный индекс (HI)",
+            "Превалирующая порода",
+            "Итоговые баллы по методике Карташова (из 18)",
+        ]
+        for idx, tip in enumerate(col_tips):
+            hdr_item = self.batch_table.horizontalHeaderItem(idx)
+            if hdr_item is not None:
+                hdr_item.setToolTip(tip)
         table_header = self.batch_table.horizontalHeader()
-        table_header.setMinimumSectionSize(55)
-        table_header.setDefaultSectionSize(220)
+        table_header.setMinimumSectionSize(38)
+        table_header.setDefaultSectionSize(180)
         table_header.setSectionResizeMode(QHeaderView.ResizeToContents)
         table_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        table_header.setSectionsClickable(True)
+        table_header.setSortIndicatorShown(True)
+        table_header.setSortIndicator(-1, Qt.AscendingOrder)
+        table_header.sectionClicked.connect(self._on_header_clicked)
         self.batch_table.setAlternatingRowColors(True)
         layout.addWidget(self.batch_table)
 
@@ -67,7 +226,7 @@ class BatchResultsWidget(QWidget):
         layout.addWidget(self.info_label)
 
     def _adjust_file_column_width(self):
-        """Гарантировать минимальную ширину колонки «Файл» (>= 220 px), сохраняя Stretch на широком экране."""
+        """Гарантировать читаемую ширину колонки «Файл» без выталкивания «Баллы (из 18)» на 1280x720/1366x768."""
         if not self.isVisible():
             return
         table_header = self.batch_table.horizontalHeader()
@@ -78,8 +237,10 @@ class BatchResultsWidget(QWidget):
             max(self.batch_table.columnWidth(c), self.batch_table.sizeHintForColumn(c))
             for c in range(1, self.batch_table.columnCount())
         )
-        min_file_w = min(max(220, self.batch_table.sizeHintForColumn(0) + 12), 340)
-        if vp_w - other_w >= min_file_w:
+        base_min = 145 if vp_w < 1200 else 200
+        min_file_w = min(max(base_min, self.batch_table.sizeHintForColumn(0) + 10), 280 if vp_w < 1200 else 340)
+        free_w = vp_w - other_w
+        if free_w >= base_min:
             if table_header.sectionResizeMode(0) != QHeaderView.Stretch:
                 table_header.setSectionResizeMode(0, QHeaderView.Stretch)
         else:
@@ -104,22 +265,328 @@ class BatchResultsWidget(QWidget):
         if self._refresh_callback:
             self._refresh_callback()
 
+    def _reset_filters(self):
+        """Сбросить фильтр по породе и минимальному баллу."""
+        self.combo_breed_filter.blockSignals(True)
+        self.spin_min_score.blockSignals(True)
+        self.combo_breed_filter.setCurrentIndex(0)
+        self.spin_min_score.setValue(self.spin_min_score.minimum())
+        self.combo_breed_filter.blockSignals(False)
+        self.spin_min_score.blockSignals(False)
+        self._render_batch_table()
+
+    def _on_header_clicked(self, col: int):
+        """Обработчик клика по заголовку колонки: переключить сортировку без встроенного Qt-sorting."""
+        if col < 0 or col >= self.batch_table.columnCount():
+            return
+        if self._sort_col == col:
+            self._sort_order = (
+                Qt.DescendingOrder
+                if self._sort_order == Qt.AscendingOrder
+                else Qt.AscendingOrder
+            )
+        else:
+            self._sort_col = col
+            if col in (0, 8):
+                self._sort_order = Qt.AscendingOrder
+            else:
+                self._sort_order = Qt.DescendingOrder
+        self.batch_table.horizontalHeader().setSortIndicator(self._sort_col, self._sort_order)
+        self._render_batch_table()
+
+    def _populate_breed_filter_options(self):
+        """Обновить список доступных пород в выпадающем фильтре, сохраняя текущий выбор."""
+        prev_choice = self.combo_breed_filter.currentText()
+        unique_breeds = sorted({
+            str(r["breed"])
+            for r in self._raw_rows
+            if r.get("breed") and r["breed"] != _HYBRID_BREED_LABEL
+        })
+        items = [_ALL_BREEDS_LABEL] + unique_breeds + [_HYBRID_BREED_LABEL]
+
+        self.combo_breed_filter.blockSignals(True)
+        self.combo_breed_filter.clear()
+        self.combo_breed_filter.addItems(items)
+        idx = self.combo_breed_filter.findText(prev_choice)
+        self.combo_breed_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        self.combo_breed_filter.blockSignals(False)
+
+    def _is_filter_active(self) -> bool:
+        breed_choice = self.combo_breed_filter.currentText()
+        min_score = self.spin_min_score.value()
+        return (
+            (bool(breed_choice) and breed_choice != _ALL_BREEDS_LABEL)
+            or (min_score > self.spin_min_score.minimum())
+        )
+
+    def _get_filtered_sorted_rows(self) -> List[Dict[str, Any]]:
+        """Отфильтровать и отсортировать self._raw_rows строго по числовым/текстовым ключам."""
+        breed_choice = self.combo_breed_filter.currentText()
+        min_score = self.spin_min_score.value()
+        score_filter_on = min_score > self.spin_min_score.minimum()
+
+        filtered: List[Dict[str, Any]] = []
+        for r in self._raw_rows:
+            if breed_choice and breed_choice != _ALL_BREEDS_LABEL:
+                if breed_choice == _HYBRID_BREED_LABEL:
+                    if r.get("breed") != _HYBRID_BREED_LABEL:
+                        continue
+                else:
+                    if (
+                        r.get("breed") != breed_choice
+                        and r.get("breed_short") != breed_choice
+                        and r.get("breed_key") != breed_choice
+                    ):
+                        continue
+            if score_filter_on and int(r.get("score", 0)) < min_score:
+                continue
+            filtered.append(r)
+
+        return self._sort_rows(filtered)
+
+    def _sort_rows(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Отсортировать список строк по текущему столбцу (числа для 1..7, 9; текст для 0, 8)."""
+        if self._sort_col is None or not rows:
+            return list(rows)
+
+        col = self._sort_col
+        reverse = (self._sort_order == Qt.DescendingOrder)
+
+        def _key(r: Dict[str, Any]):
+            if col == 0:
+                return str(r.get("filename", "")).casefold()
+            if col == 1:
+                return int(r.get("total", 0))
+            if col == 2:
+                return int(r.get("identified", 0))
+            if col == 3:
+                return float(r.get("breed_match_pct", 0.0))
+            if col == 4:
+                return float(r.get("mean_ci", 0.0))
+            if col == 5:
+                return float(r.get("alpatov_pct", 0.0))
+            if col == 6:
+                return float(r.get("mean_dsa", 0.0))
+            if col == 7:
+                return float(r.get("mean_hi", 0.0))
+            if col == 8:
+                return str(r.get("breed", "")).casefold()
+            if col == 9:
+                return int(r.get("score", 0))
+            return str(r.get("filename", "")).casefold()
+
+        return sorted(rows, key=_key, reverse=reverse)
+
+    @staticmethod
+    def _compute_apiary_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Рассчитать сводную статистику по списку отдельных семей (без __merged__)."""
+        n = len(rows)
+        if n == 0:
+            return {
+                "count": 0,
+                "total_wings": 0,
+                "breed_counts": [],
+                "match_mean": 0.0,
+                "match_min": 0.0,
+                "match_max": 0.0,
+                "score_mean": 0.0,
+                "score_min": 0,
+                "score_max": 0,
+                "suitability_counts": {cat: 0 for cat in SUITABILITY_CATEGORIES},
+            }
+
+        total_wings = sum(int(r.get("total", 0)) for r in rows)
+        match_vals = [float(r.get("breed_match_pct", 0.0)) for r in rows]
+        score_vals = [int(r.get("score", 0)) for r in rows]
+
+        breed_counter: Counter = Counter()
+        suit_counter: Counter = Counter()
+        for r in rows:
+            b_short = r.get("breed_short")
+            if not b_short:
+                b_key = r.get("breed_key")
+                if b_key in BREEDS:
+                    b_short = format_breed_ru(b_key, short=True)
+                else:
+                    b_short = _HYBRID_BREED_LABEL
+            breed_counter[b_short] += 1
+
+            suit = r.get("suitability") or _score_to_suitability(
+                int(r.get("score", 0)), int(r.get("identified", 0))
+            )
+            suit_counter[suit] += 1
+
+        breed_counts = sorted(breed_counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        suitability_counts = {cat: int(suit_counter.get(cat, 0)) for cat in SUITABILITY_CATEGORIES}
+
+        return {
+            "count": n,
+            "total_wings": total_wings,
+            "breed_counts": breed_counts,
+            "match_mean": float(np.mean(match_vals)),
+            "match_min": float(np.min(match_vals)),
+            "match_max": float(np.max(match_vals)),
+            "score_mean": float(np.mean(score_vals)),
+            "score_min": int(np.min(score_vals)),
+            "score_max": int(np.max(score_vals)),
+            "suitability_counts": suitability_counts,
+        }
+
+    def _update_apiary_summary(self, shown_count: int):
+        """Обновить сводную KPI-шапку по всей пасеке (строго по self._raw_rows, без __merged__)."""
+        n_total = len(self._raw_rows)
+        if n_total == 0:
+            self.apiary_summary_frame.setVisible(False)
+            self.apiary_kpi_label.setText("")
+            self.apiary_metrics_label.setText("")
+            self.apiary_suitability_label.setText("")
+            return
+
+        stats = self._compute_apiary_stats(self._raw_rows)
+        filter_active = self._is_filter_active()
+
+        if filter_active:
+            families_part = f"Семей: {n_total} (показано {shown_count} из {n_total})"
+        else:
+            families_part = f"Семей: {n_total}"
+
+        breed_parts = []
+        for b_name, cnt in stats["breed_counts"]:
+            pct = round(100.0 * cnt / n_total)
+            breed_parts.append(f"{b_name}: {cnt} ({pct}%)")
+        breeds_str = ", ".join(breed_parts) if breed_parts else "-"
+
+        self.apiary_kpi_label.setText(
+            f"📊 Пасека - {families_part} | Крыльев: {stats['total_wings']} | Породы: {breeds_str}"
+        )
+        self.apiary_metrics_label.setText(
+            f"% соответствия: ср. {stats['match_mean']:.1f}% "
+            f"(мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%) | "
+            f"Баллы (из 18): ср. {stats['score_mean']:.1f} "
+            f"(мин {stats['score_min']} .. макс {stats['score_max']})"
+        )
+
+        sc = stats["suitability_counts"]
+        self.apiary_suitability_label.setText(
+            "Пригодность: "
+            f"<span style='color:#1b7a3d; font-weight:bold;'>Элита: {sc['Элита']}</span> | "
+            f"<span style='color:#2f9e44; font-weight:bold;'>Репродуктор: {sc['Репродуктор']}</span> | "
+            f"<span style='color:#5c940d; font-weight:bold;'>Селекция: {sc['Селекция']}</span> | "
+            f"<span style='color:#b35c00; font-weight:bold;'>Себе: {sc['Себе и друзьям']}</span> | "
+            f"<span style='color:#c92a2a; font-weight:bold;'>Не приг.: {sc['Не пригодна']}</span>"
+        )
+        self.apiary_summary_frame.setVisible(True)
+
+    @staticmethod
+    def _row_bg_color(score: int, identified: int) -> QColor:
+        suit = _score_to_suitability(score, identified)
+        if suit == "Элита":
+            return QColor("#d3f9d8")
+        if suit in ("Репродуктор", "Селекция"):
+            return QColor("#e8f5e9")
+        if suit == "Себе и друзьям":
+            return QColor("#fff8e1")
+        return QColor("#ffebee")
+
+    def _write_table_row(self, table_row: int, data: Dict[str, Any], is_merged: bool = False):
+        """Записать одну строку в batch_table с форматированием и подсветкой."""
+        values = [
+            str(data["filename"]),
+            str(int(data["total"])),
+            str(int(data["identified"])),
+            f"{float(data['breed_match_pct']):.1f}%",
+            f"{float(data['mean_ci']):.3f}",
+            f"{float(data['alpatov_pct']):.1f}%",
+            f"{float(data['mean_dsa']):.2f}",
+            f"{float(data['mean_hi']):.3f}",
+            str(data["breed"]),
+            str(int(data["score"])),
+        ]
+
+        if is_merged:
+            bg_color = QColor("#e7f5ff")
+            fg_color = QColor("#1a1a1a")
+            row_font = QFont()
+            row_font.setBold(True)
+        else:
+            bg_color = self._row_bg_color(int(data["score"]), int(data["identified"]))
+            fg_color = QColor("#1a1a1a")
+            row_font = None
+
+        for col, text in enumerate(values):
+            item = QTableWidgetItem(text)
+            item.setBackground(bg_color)
+            item.setForeground(fg_color)
+            if row_font is not None:
+                item.setFont(row_font)
+            if col in (0, 8):
+                item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            else:
+                item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+            self.batch_table.setItem(table_row, col, item)
+
+    def _render_batch_table(self, *_args):
+        """Единый рендер таблицы: фильтры, сортировка, закрепление __merged__ в строке 0, KPI-шапка."""
+        has_merged = self._merged_row is not None
+        filtered_rows = self._get_filtered_sorted_rows()
+
+        if not self._raw_rows and not has_merged:
+            self.batch_table.setRowCount(0)
+            self._update_apiary_summary(0)
+            self.info_label.setText("Нет данных")
+            return
+
+        total_rows = (1 if has_merged else 0) + len(filtered_rows)
+        self.batch_table.setRowCount(total_rows)
+
+        row_offset = 0
+        if has_merged and self._merged_row is not None:
+            self._write_table_row(0, self._merged_row, is_merged=True)
+            row_offset = 1
+
+        for idx, row_data in enumerate(filtered_rows):
+            self._write_table_row(row_offset + idx, row_data, is_merged=False)
+
+        self._update_apiary_summary(len(filtered_rows))
+
+        filter_active = self._is_filter_active()
+        if has_merged and self._merged_row is not None:
+            m_files = int(self._merged_row.get("files_count", len(self._raw_rows)))
+            m_total = int(self._merged_row.get("total", 0))
+            if filter_active:
+                self.info_label.setText(
+                    f"Объединённая семья: {m_files} ф. ({m_total} кр.) | "
+                    f"Показано семей: {len(filtered_rows)} из {len(self._raw_rows)}"
+                )
+            else:
+                self.info_label.setText(
+                    f"Объединённая семья: {m_files} ф. ({m_total} кр.) | "
+                    f"Отдельных сканов: {len(self._raw_rows)}"
+                )
+        else:
+            if filter_active:
+                self.info_label.setText(
+                    f"Показано проб (семей): {len(filtered_rows)} из {len(self._raw_rows)}"
+                )
+            else:
+                self.info_label.setText(f"Проб (семей): {len(self._raw_rows)}")
+
+        self._adjust_file_column_width()
+
     def update_batch_results(self, images: Dict[str, ImageData], merged_entry: Optional[dict] = None):
         """Обновить результаты по всем изображениям через единый ColonyAnalysisService."""
         self.batch_results = {}
+        self._raw_rows = []
+        self._merged_row = None
 
         with_wings = [(path, img) for path, img in (images or {}).items() if img and img.wings]
         has_merged = bool(isinstance(merged_entry, dict) and merged_entry.get("wings"))
 
         if not with_wings and not has_merged:
-            self.batch_table.setRowCount(0)
-            self.info_label.setText("Нет данных")
+            self._populate_breed_filter_options()
+            self._render_batch_table()
             return
 
-        total_rows = (1 if has_merged else 0) + len(with_wings)
-        self.batch_table.setRowCount(total_rows)
-
-        row_offset = 0
         if has_merged:
             m_wings = list(merged_entry.get("wings") or [])
             for w in m_wings:
@@ -131,115 +598,77 @@ class BatchResultsWidget(QWidget):
             m_name = (merged_entry.get("name") or "Сводная проба").strip()
             m_files = int(merged_entry.get("files_count") or len(with_wings) or 0)
             merged_title = f"🔗 ИТОГО: {m_name} ({m_files} ф.)"
-            m_breed_display = (
-                format_breed_ru(m_res.dominant_breed)
-                if m_res.dominant_breed
-                else "Помесь / вне стандарта"
-            )
+            if m_res.dominant_breed:
+                m_breed_display = format_breed_ru(m_res.dominant_breed)
+                m_breed_short = format_breed_ru(m_res.dominant_breed, short=True)
+            else:
+                m_breed_display = _HYBRID_BREED_LABEL
+                m_breed_short = _HYBRID_BREED_LABEL
 
-            self.batch_table.setItem(0, 0, QTableWidgetItem(merged_title))
-            self.batch_table.setItem(0, 1, QTableWidgetItem(str(m_res.total)))
-            self.batch_table.setItem(0, 2, QTableWidgetItem(str(m_res.identified)))
-            self.batch_table.setItem(0, 3, QTableWidgetItem(f"{m_res.breed_match_pct:.1f}%"))
-            self.batch_table.setItem(0, 4, QTableWidgetItem(f"{m_res.ci.mean:.3f}"))
-            self.batch_table.setItem(0, 5, QTableWidgetItem(f"{m_res.alpatov_pct:.1f}%"))
-            self.batch_table.setItem(0, 6, QTableWidgetItem(f"{m_res.dsa.mean:.2f}"))
-            self.batch_table.setItem(0, 7, QTableWidgetItem(f"{m_res.hi.mean:.3f}"))
-            self.batch_table.setItem(0, 8, QTableWidgetItem(m_breed_display))
-            self.batch_table.setItem(0, 9, QTableWidgetItem(str(m_res.total_score)))
-
-            merged_bg = QColor("#e7f5ff")
-            merged_fg = QColor("#1a1a1a")
-            bold_font = QFont()
-            bold_font.setBold(True)
-            for col in range(10):
-                item = self.batch_table.item(0, col)
-                if item:
-                    item.setBackground(merged_bg)
-                    item.setForeground(merged_fg)
-                    item.setFont(bold_font)
-
-            self.batch_results["__merged__"] = {
-                'filename': merged_title,
-                'total': m_res.total,
-                'identified': m_res.identified,
-                'breed_match_pct': m_res.breed_match_pct,
-                'mean_ci': m_res.ci.mean,
-                'alpatov_pct': m_res.alpatov_pct,
-                'mean_dsa': m_res.dsa.mean,
-                'mean_hi': m_res.hi.mean,
-                'breed': m_breed_display,
-                'breed_key': m_res.dominant_breed_str,
-                'score': m_res.total_score,
+            merged_data = {
+                "path": "__merged__",
+                "filename": merged_title,
+                "files_count": m_files,
+                "total": int(m_res.total),
+                "identified": int(m_res.identified),
+                "breed_match_pct": float(m_res.breed_match_pct),
+                "mean_ci": float(m_res.ci.mean),
+                "alpatov_pct": float(m_res.alpatov_pct),
+                "mean_dsa": float(m_res.dsa.mean),
+                "mean_hi": float(m_res.hi.mean),
+                "breed": m_breed_display,
+                "breed_short": m_breed_short,
+                "breed_key": m_res.dominant_breed_str,
+                "score": int(m_res.total_score),
+                "suitability": _score_to_suitability(int(m_res.total_score), int(m_res.identified)),
             }
-            self.info_label.setText(
-                f"Объединённая семья: {m_files} ф. ({m_res.total} кр.) | Отдельных сканов: {len(with_wings)}"
-            )
-            row_offset = 1
-        else:
-            self.info_label.setText(f"Проб (семей): {len(with_wings)}")
+            self._merged_row = merged_data
+            self.batch_results["__merged__"] = merged_data
 
-        for idx, (path, img_data) in enumerate(with_wings):
-            row = row_offset + idx
+        for path, img_data in with_wings:
             res = ColonyAnalysisService.analyze_image(img_data, reanalyze_wings=True)
             analysis_results = img_data.analysis_results
 
-            total = analysis_results.get('total', res.total)
-            identified = analysis_results.get('identified', res.identified)
-            breed_match_pct = analysis_results.get('breed_match_pct', res.breed_match_pct)
-            mean_ci = analysis_results.get('mean_ci', res.ci.mean)
-            alpatov_pct = analysis_results.get('alpatov_pct', res.alpatov_pct)
-            mean_dsa = analysis_results.get('mean_dsa', res.dsa.mean)
-            mean_hi = analysis_results.get('mean_hi', res.hi.mean)
-            breed_key = analysis_results.get('breed', res.dominant_breed_str)
+            total = int(analysis_results.get("total", res.total))
+            identified = int(analysis_results.get("identified", res.identified))
+            breed_match_pct = float(analysis_results.get("breed_match_pct", res.breed_match_pct))
+            mean_ci = float(analysis_results.get("mean_ci", res.ci.mean))
+            alpatov_pct = float(analysis_results.get("alpatov_pct", res.alpatov_pct))
+            mean_dsa = float(analysis_results.get("mean_dsa", res.dsa.mean))
+            mean_hi = float(analysis_results.get("mean_hi", res.hi.mean))
+            breed_key = analysis_results.get("breed", res.dominant_breed_str)
             if res.dominant_breed:
                 breed_display = format_breed_ru(res.dominant_breed)
+                breed_short = format_breed_ru(res.dominant_breed, short=True)
             elif breed_key in BREEDS:
                 breed_display = format_breed_ru(breed_key)
+                breed_short = format_breed_ru(breed_key, short=True)
             else:
-                breed_display = "Помесь / вне стандарта"
-            score = analysis_results.get('score', res.total_score)
+                breed_display = _HYBRID_BREED_LABEL
+                breed_short = _HYBRID_BREED_LABEL
+            score = int(analysis_results.get("score", res.total_score))
 
-            self.batch_table.setItem(row, 0, QTableWidgetItem(Path(path).name))
-            self.batch_table.setItem(row, 1, QTableWidgetItem(str(total)))
-            self.batch_table.setItem(row, 2, QTableWidgetItem(str(identified)))
-            self.batch_table.setItem(row, 3, QTableWidgetItem(f"{breed_match_pct:.1f}%"))
-            self.batch_table.setItem(row, 4, QTableWidgetItem(f"{mean_ci:.3f}"))
-            self.batch_table.setItem(row, 5, QTableWidgetItem(f"{alpatov_pct:.1f}%"))
-            self.batch_table.setItem(row, 6, QTableWidgetItem(f"{mean_dsa:.2f}"))
-            self.batch_table.setItem(row, 7, QTableWidgetItem(f"{mean_hi:.3f}"))
-            self.batch_table.setItem(row, 8, QTableWidgetItem(breed_display))
-            self.batch_table.setItem(row, 9, QTableWidgetItem(str(score)))
-
-            if score >= 10:
-                bg_color = QColor("#e8f5e9")
-            elif score >= 5:
-                bg_color = QColor("#fff8e1")
-            else:
-                bg_color = QColor("#ffebee")
-            text_color = QColor("#1a1a1a")
-
-            for col in range(10):
-                item = self.batch_table.item(row, col)
-                if item:
-                    item.setBackground(bg_color)
-                    item.setForeground(text_color)
-
-            self.batch_results[path] = {
-                'filename': Path(path).name,
-                'total': total,
-                'identified': identified,
-                'breed_match_pct': breed_match_pct,
-                'mean_ci': mean_ci,
-                'alpatov_pct': alpatov_pct,
-                'mean_dsa': mean_dsa,
-                'mean_hi': mean_hi,
-                'breed': breed_display,
-                'breed_key': breed_key,
-                'score': score,
+            row_data = {
+                "path": str(path),
+                "filename": Path(path).name,
+                "total": total,
+                "identified": identified,
+                "breed_match_pct": breed_match_pct,
+                "mean_ci": mean_ci,
+                "alpatov_pct": alpatov_pct,
+                "mean_dsa": mean_dsa,
+                "mean_hi": mean_hi,
+                "breed": breed_display,
+                "breed_short": breed_short,
+                "breed_key": breed_key,
+                "score": score,
+                "suitability": _score_to_suitability(score, identified),
             }
+            self._raw_rows.append(row_data)
+            self.batch_results[path] = row_data
 
-        self._adjust_file_column_width()
+        self._populate_breed_filter_options()
+        self._render_batch_table()
 
     def _calc_score(self, total, identified, mean_ci, mean_dsa, mean_hi, cv_ci, cv_hi):
         """
@@ -296,57 +725,823 @@ class BatchResultsWidget(QWidget):
 
         return score
 
-    def _export_batch_to_excel(self):
-        """Экспорт сводной таблицы в Excel"""
-        if not self.batch_results:
+    def _default_export_dir(self) -> Path:
+        """Вернуть папку первого загруженного скана (или текущий каталог)."""
+        for row in self._raw_rows:
+            p_str = row.get("path")
+            if p_str and p_str != "__merged__":
+                parent = Path(p_str).parent
+                if str(parent) and str(parent) != ".":
+                    return parent
+        for key in self.batch_results:
+            if key != "__merged__":
+                parent = Path(key).parent
+                if str(parent) and str(parent) != ".":
+                    return parent
+        return Path.cwd()
+
+    def _collect_export_rows(self) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Собрать строки для экспорта (merged_row, individual_rows) с резервом на batch_results."""
+        merged_row = self._merged_row
+        indiv_rows = list(self._raw_rows)
+
+        if not indiv_rows and merged_row is None and self.batch_results:
+            for key, raw in self.batch_results.items():
+                entry = dict(raw)
+                entry.setdefault("path", str(key))
+                b_key = entry.get("breed_key")
+                if "breed_short" not in entry:
+                    if b_key in BREEDS:
+                        entry["breed_short"] = format_breed_ru(b_key, short=True)
+                    else:
+                        entry["breed_short"] = _HYBRID_BREED_LABEL
+                entry["suitability"] = entry.get("suitability") or _score_to_suitability(
+                    int(entry.get("score", 0)), int(entry.get("identified", 0))
+                )
+                if key == "__merged__":
+                    merged_row = entry
+                else:
+                    indiv_rows.append(entry)
+
+        if self._sort_col is not None and indiv_rows:
+            indiv_rows = self._sort_rows(indiv_rows)
+
+        return merged_row, indiv_rows
+
+    def export_batch_to_excel(self, path: Union[str, Path]) -> Path:
+        """
+        Экспортировать сводную таблицу пасеки в Excel (.xlsx) с селекционными колонками
+        (ММ п%, ММ Б (из 18), Пригодность) и 3 итоговыми строками Ср. / Мин. / Макс.
+        """
+        merged_row, indiv_rows = self._collect_export_rows()
+        if not indiv_rows and merged_row is None:
+            raise ValueError("Нет данных для экспорта")
+
+        import openpyxl
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Сводная таблица"
+
+        headers = [
+            "Файл",
+            "Крыльев",
+            "Идент.",
+            "% соответствия",
+            "Кубитальный индекс",
+            "% Алпатова",
+            "Дискоид. смещение",
+            "Гантельный индекс",
+            "Породность",
+            "Баллы (из 18)",
+            "ММ п%",
+            "ММ Б (из 18)",
+            "Пригодность",
+        ]
+
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="1a5276", end_color="1a5276", fill_type="solid")
+        thin_side = Side(style="thin", color="d0d7de")
+        med_top = Side(style="medium", color="2c5aa0")
+        cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+        summary_top_border = Border(left=thin_side, right=thin_side, top=med_top, bottom=thin_side)
+
+        for col, h in enumerate(headers, 1):
+            cell = ws.cell(1, col, h)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = cell_border
+        ws.row_dimensions[1].height = 24
+        ws.freeze_panes = "A2"
+
+        num_formats = {
+            2: "0",
+            3: "0",
+            4: "0.0",
+            5: "0.000",
+            6: "0.0",
+            7: "0.00",
+            8: "0.000",
+            10: "0",
+            11: "0.00",
+            12: "0",
+        }
+
+        def _write_excel_data_row(row_idx: int, data: Dict[str, Any], is_merged: bool = False):
+            total = int(data.get("total", 0))
+            identified = int(data.get("identified", 0))
+            match_pct = round(float(data.get("breed_match_pct", 0.0)), 2)
+            mean_ci = round(float(data.get("mean_ci", 0.0)), 3)
+            alpatov_pct = round(float(data.get("alpatov_pct", 0.0)), 2)
+            mean_dsa = round(float(data.get("mean_dsa", 0.0)), 2)
+            mean_hi = round(float(data.get("mean_hi", 0.0)), 3)
+            score = int(data.get("score", 0))
+            suitability = _score_to_suitability(score, identified)
+
+            row_vals = [
+                str(data.get("filename", "")),
+                total,
+                identified,
+                match_pct,
+                mean_ci,
+                alpatov_pct,
+                mean_dsa,
+                mean_hi,
+                str(data.get("breed", "")),
+                score,
+                match_pct,
+                score,
+                suitability,
+            ]
+
+            merged_fill = PatternFill(start_color="e7f5ff", end_color="e7f5ff", fill_type="solid")
+            suit_bg_hex, suit_fg_hex = _SUITABILITY_COLORS_HEX.get(suitability, ("#ffffff", "#1a1a1a"))
+            suit_fill = PatternFill(
+                start_color=suit_bg_hex.lstrip("#"),
+                end_color=suit_bg_hex.lstrip("#"),
+                fill_type="solid",
+            )
+
+            for col_idx, val in enumerate(row_vals, 1):
+                c = ws.cell(row_idx, col_idx, val)
+                c.border = cell_border
+                if col_idx in num_formats:
+                    c.number_format = num_formats[col_idx]
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                elif col_idx == 13:
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                else:
+                    c.alignment = Alignment(horizontal="left", vertical="center")
+
+                if is_merged:
+                    c.fill = merged_fill
+                    c.font = Font(bold=True, color="1a1a1a")
+                elif col_idx in (10, 12, 13):
+                    c.fill = suit_fill
+                    c.font = Font(bold=True, color=suit_fg_hex.lstrip("#"))
+
+        current_row = 2
+        if merged_row is not None:
+            _write_excel_data_row(current_row, merged_row, is_merged=True)
+            current_row += 1
+
+        for row_data in indiv_rows:
+            _write_excel_data_row(current_row, row_data, is_merged=False)
+            current_row += 1
+
+        # 3 итоговые строки: Ср., Мин., Макс. строго по отдельным семьям (без дублирования __merged__)
+        stats_rows = indiv_rows if indiv_rows else ([merged_row] if merged_row is not None else [])
+        if stats_rows:
+            summary_fill = PatternFill(start_color="e7f5ff", end_color="e7f5ff", fill_type="solid")
+            summary_font = Font(bold=True, color="1a1a1a")
+
+            cols_data = {
+                2: [int(r.get("total", 0)) for r in stats_rows],
+                3: [int(r.get("identified", 0)) for r in stats_rows],
+                4: [float(r.get("breed_match_pct", 0.0)) for r in stats_rows],
+                5: [float(r.get("mean_ci", 0.0)) for r in stats_rows],
+                6: [float(r.get("alpatov_pct", 0.0)) for r in stats_rows],
+                7: [float(r.get("mean_dsa", 0.0)) for r in stats_rows],
+                8: [float(r.get("mean_hi", 0.0)) for r in stats_rows],
+                10: [int(r.get("score", 0)) for r in stats_rows],
+                11: [float(r.get("breed_match_pct", 0.0)) for r in stats_rows],
+                12: [int(r.get("score", 0)) for r in stats_rows],
+            }
+            summary_specs = [
+                ("Ср.", lambda vals, c_idx: round(float(np.mean(vals)), 3 if c_idx in (5, 8) else (1 if c_idx in (2, 3) else 2))),
+                ("Мин.", lambda vals, c_idx: int(np.min(vals)) if c_idx in (2, 3, 10, 12) else round(float(np.min(vals)), 3 if c_idx in (5, 8) else 2)),
+                ("Макс.", lambda vals, c_idx: int(np.max(vals)) if c_idx in (2, 3, 10, 12) else round(float(np.max(vals)), 3 if c_idx in (5, 8) else 2)),
+            ]
+
+            for s_idx, (label, agg_fn) in enumerate(summary_specs):
+                r_idx = current_row + s_idx
+                border_to_use = summary_top_border if s_idx == 0 else cell_border
+                for c_idx in range(1, 14):
+                    if c_idx == 1:
+                        val: Any = label
+                    elif c_idx in cols_data:
+                        val = agg_fn(cols_data[c_idx], c_idx)
+                    else:
+                        val = ""
+                    cell = ws.cell(r_idx, c_idx, val)
+                    cell.fill = summary_fill
+                    cell.font = summary_font
+                    cell.border = border_to_use
+                    if c_idx == 1:
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                    elif c_idx in cols_data:
+                        cell.alignment = Alignment(horizontal="right", vertical="center")
+                        if label == "Ср." and c_idx in (2, 3, 10, 12):
+                            cell.number_format = "0.0" if c_idx in (2, 3) else "0.00"
+                        elif c_idx in num_formats:
+                            cell.number_format = num_formats[c_idx]
+                    else:
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        for col_cells in ws.columns:
+            max_length = max(len(str(cell.value if cell.value is not None else "")) for cell in col_cells)
+            col_letter = col_cells[0].column_letter
+            ws.column_dimensions[col_letter].width = min(max(max_length + 3, 10), 42)
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=target.stem + "_", suffix=".xlsx")
+        os.close(fd)
+        try:
+            wb.save(temporary)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+        return target
+
+    def _export_batch_excel(self):
+        """Диалог сохранения сводной таблицы в Excel."""
+        if not self._raw_rows and self._merged_row is None and not self.batch_results:
             QMessageBox.warning(self, "Ошибка", "Нет данных для экспорта")
             return
 
+        default_path = str(self._default_export_dir() / "сводная_таблица.xlsx")
         path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить сводную таблицу",
-            "сводная_таблица.xlsx",
-            "Excel Files (*.xlsx)"
+            self,
+            "Сохранить сводную таблицу",
+            default_path,
+            "Excel Files (*.xlsx)",
         )
-
         if not path:
             return
+        if not path.lower().endswith(".xlsx"):
+            path = f"{path}.xlsx"
 
         try:
-            import openpyxl
-            from openpyxl.styles import Font, PatternFill
-
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "Сводная таблица"
-
-            headers = [
-                "Файл", "Крыльев", "Идент.", "% соответствия",
-                "Кубитальный индекс", "% Алпатова", "Дискоид. смещение", "Гантельный индекс",
-                "Породность", "Баллы (из 18)"
-            ]
-            for col, h in enumerate(headers, 1):
-                cell = ws.cell(1, col, h)
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = PatternFill(start_color="1a5276", end_color="1a5276", fill_type="solid")
-
-            for row, (_, data) in enumerate(self.batch_results.items(), 2):
-                ws.cell(row, 1, data['filename'])
-                ws.cell(row, 2, data['total'])
-                ws.cell(row, 3, data['identified'])
-                ws.cell(row, 4, f"{data['breed_match_pct']:.1f}%")
-                ws.cell(row, 5, round(data['mean_ci'], 3))
-                ws.cell(row, 6, f"{data['alpatov_pct']:.1f}%")
-                ws.cell(row, 7, f"{round(data['mean_dsa'], 2)}")
-                ws.cell(row, 8, round(data['mean_hi'], 3))
-                ws.cell(row, 9, data['breed'])
-                ws.cell(row, 10, data['score'])
-
-            for col in ws.columns:
-                max_length = max(len(str(cell.value or "")) for cell in col)
-                ws.column_dimensions[col[0].column_letter].width = max_length + 2
-
-            wb.save(path)
-            QMessageBox.information(self, "Успех", f"Сохранено:\n{path}")
-
+            saved = self.export_batch_to_excel(Path(path))
+            QMessageBox.information(self, "Успех", f"Сохранено:\n{saved}")
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Ошибка: {str(e)}")
+
+    def _export_batch_to_excel(self):
+        """Обратная совместимость со старым именем слота экспорта Excel."""
+        self._export_batch_excel()
+
+    def export_summary_to_png(self, path: Union[str, Path], dpi: int = 200) -> Path:
+        """
+        Сгенерировать чистую PNG-инфографику сводной таблицы морфометрии пасеки
+        для публикации в MAX/Telegram (matplotlib Agg, без обрезки скроллом).
+        """
+        merged_row, indiv_rows = self._collect_export_rows()
+        rows = indiv_rows if indiv_rows else ([merged_row] if merged_row is not None else [])
+        if not rows:
+            raise ValueError("Нет данных для экспорта")
+
+        import matplotlib
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        from matplotlib.patches import FancyBboxPatch
+        from matplotlib.ticker import MaxNLocator
+
+        stats = self._compute_apiary_stats(rows)
+        n_all = len(rows)
+
+        # Защитный лимит: если семей > 60, выводим топ-60 по баллу и % соответствия
+        if n_all > _MAX_PNG_ROWS:
+            display_rows = sorted(
+                rows,
+                key=lambda r: (
+                    -int(r.get("score", 0)),
+                    -float(r.get("breed_match_pct", 0.0)),
+                    str(r.get("filename", "")).casefold(),
+                ),
+            )[:_MAX_PNG_ROWS]
+            hidden_count = n_all - _MAX_PNG_ROWS
+        else:
+            display_rows = list(rows)
+            hidden_count = 0
+
+        show_charts = n_all >= 2
+
+        # Геометрия листа в дюймах (динамическая высота без сжатия и наложений)
+        fig_w = 13.0
+        pad_top = 0.28
+        header_h = 1.62
+        gap_header = 0.24
+        charts_h = 2.20 if show_charts else 0.0
+        gap_charts = 0.24 if show_charts else 0.0
+
+        table_row_h = 0.31
+        header_row_h = 0.38
+        summary_row_h = 0.33
+        table_h = header_row_h + len(display_rows) * table_row_h + 3 * summary_row_h
+        note_h = 0.32 if hidden_count > 0 else 0.0
+        gap_footer = 0.20
+        footer_h = 0.56
+        pad_bottom = 0.18
+
+        fig_h = (
+            pad_top
+            + header_h
+            + gap_header
+            + charts_h
+            + gap_charts
+            + table_h
+            + note_h
+            + gap_footer
+            + footer_h
+            + pad_bottom
+        )
+
+        def _y_norm(y_in: float) -> float:
+            return y_in / fig_h
+
+        def _h_norm(h_in: float) -> float:
+            return h_in / fig_h
+
+        rc_overrides = {
+            "font.family": "DejaVu Sans",
+            "axes.unicode_minus": False,
+        }
+
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_png = tempfile.mkstemp(dir=target.parent, prefix=target.stem + "_", suffix=".png")
+        os.close(fd)
+
+        try:
+            with matplotlib.rc_context(rc_overrides):
+                fig = Figure(figsize=(fig_w, fig_h), dpi=dpi, facecolor="#ffffff")
+                FigureCanvasAgg(fig)
+
+                left_m = 0.032
+                full_w = 1.0 - 2 * left_m
+
+                # Расчёт вертикальных координат сверху вниз
+                cursor_top = fig_h - pad_top
+
+                # --- 1. ШАПКА + 4 KPI-КАРТОЧКИ ---
+                header_bottom = cursor_top - header_h
+                ax_hdr = fig.add_axes([left_m, _y_norm(header_bottom), full_w, _h_norm(header_h)])
+                ax_hdr.set_xlim(0.0, 1.0)
+                ax_hdr.set_ylim(0.0, 1.0)
+                ax_hdr.axis("off")
+
+                # Верхняя тёмно-синяя полоса заголовка
+                banner = FancyBboxPatch(
+                    (0.0, 0.59), 1.0, 0.40,
+                    boxstyle="round,pad=0.0,rounding_size=0.012",
+                    facecolor="#1a5276",
+                    edgecolor="none",
+                    transform=ax_hdr.transAxes,
+                )
+                ax_hdr.add_patch(banner)
+                ax_hdr.text(
+                    0.02, 0.79,
+                    "СВОДНАЯ ТАБЛИЦА МОРФОМЕТРИИ ПАСЕКИ",
+                    color="#ffffff",
+                    fontsize=14.5,
+                    fontweight="bold",
+                    va="center",
+                    ha="left",
+                    transform=ax_hdr.transAxes,
+                )
+                date_str = datetime.now().strftime("%d.%m.%Y")
+                ax_hdr.text(
+                    0.98, 0.79,
+                    f"Дата: {date_str}",
+                    color="#dceefb",
+                    fontsize=10.5,
+                    fontweight="bold",
+                    va="center",
+                    ha="right",
+                    transform=ax_hdr.transAxes,
+                )
+
+                # 4 KPI-карточки под синей полосой
+                sc = stats["suitability_counts"]
+                plem_cnt = sc["Элита"] + sc["Репродуктор"]
+                plem_pct = (100.0 * plem_cnt / n_all) if n_all > 0 else 0.0
+
+                kpi_cards = [
+                    (
+                        "Обследовано",
+                        f"{n_all} сем. / {stats['total_wings']} кр.",
+                        f"Ср. {stats['total_wings'] / n_all:.1f} крыльев на семью",
+                        "#1a5276",
+                    ),
+                    (
+                        "% соответствия породе",
+                        f"ср. {stats['match_mean']:.1f}%",
+                        f"мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%",
+                        "#1971c2",
+                    ),
+                    (
+                        "Баллы Карташова (из 18)",
+                        f"ср. {stats['score_mean']:.1f} из 18",
+                        f"мин {stats['score_min']} .. макс {stats['score_max']}",
+                        "#2b8a3e" if stats["score_mean"] >= 10 else ("#d97706" if stats["score_mean"] >= 5 else "#c92a2a"),
+                    ),
+                    (
+                        "Племенное ядро (15-18 б.)",
+                        f"{plem_cnt} из {n_all} ({plem_pct:.0f}%)",
+                        f"Элита: {sc['Элита']} | Репр.: {sc['Репродуктор']} | Сел.: {sc['Селекция']}",
+                        "#1b7a3d",
+                    ),
+                ]
+
+                card_gap = 0.014
+                card_w = (1.0 - 3 * card_gap) / 4.0
+                for idx, (k_title, k_val, k_sub, accent) in enumerate(kpi_cards):
+                    cx = idx * (card_w + card_gap)
+                    box = FancyBboxPatch(
+                        (cx, 0.02), card_w, 0.50,
+                        boxstyle="round,pad=0.0,rounding_size=0.010",
+                        facecolor="#f4f8fc",
+                        edgecolor="#c5d9ed",
+                        linewidth=1.0,
+                        transform=ax_hdr.transAxes,
+                    )
+                    ax_hdr.add_patch(box)
+                    ax_hdr.text(
+                        cx + 0.014, 0.41,
+                        k_title,
+                        color="#495057",
+                        fontsize=8.3,
+                        fontweight="bold",
+                        va="center",
+                        ha="left",
+                        transform=ax_hdr.transAxes,
+                    )
+                    ax_hdr.text(
+                        cx + 0.014, 0.23,
+                        k_val,
+                        color=accent,
+                        fontsize=12.5,
+                        fontweight="bold",
+                        va="center",
+                        ha="left",
+                        transform=ax_hdr.transAxes,
+                    )
+                    ax_hdr.text(
+                        cx + 0.014, 0.09,
+                        k_sub,
+                        color="#5c6b7a",
+                        fontsize=7.7,
+                        va="center",
+                        ha="left",
+                        transform=ax_hdr.transAxes,
+                    )
+
+                cursor_top = header_bottom - gap_header
+
+                # --- 2. ВЕРХНЯЯ ПОЛОСА 1x2 МИНИ-ДИАГРАММ (если >= 2 семей) ---
+                if show_charts:
+                    charts_bottom = cursor_top - charts_h
+                    # Внутренние отступы для подписей осей Y и заголовков
+                    ch_pad_y = 0.24
+                    ch_inner_h = charts_h - ch_pad_y - 0.16
+                    ch_y = charts_bottom + 0.16
+
+                    # Левая диаграмма: Распределение пород
+                    ax_b = fig.add_axes([
+                        left_m + 0.14,
+                        _y_norm(ch_y),
+                        full_w * 0.47 - 0.15,
+                        _h_norm(ch_inner_h),
+                    ])
+                    breed_items = stats["breed_counts"]
+                    b_labels = [_truncate_text(name, 22) for name, _ in breed_items][::-1]
+                    b_counts = [cnt for _, cnt in breed_items][::-1]
+                    short_to_hex = {
+                        format_breed_ru(k, short=True): col_hex
+                        for k, col_hex in BREED_COLORS_HEX.items()
+                    }
+                    b_colors = [
+                        short_to_hex.get(name, "#868e96")
+                        for name, _ in breed_items
+                    ][::-1]
+
+                    y_pos_b = np.arange(len(b_labels))
+                    bars_b = ax_b.barh(y_pos_b, b_counts, height=0.58, color=b_colors, edgecolor="none")
+                    ax_b.set_yticks(y_pos_b)
+                    ax_b.set_yticklabels(b_labels, fontsize=8.5, color="#1a1a1a")
+                    max_b = max(b_counts) if b_counts else 1
+                    ax_b.set_xlim(0, max_b * 1.38)
+                    ax_b.xaxis.set_major_locator(MaxNLocator(integer=True))
+                    ax_b.xaxis.grid(True, linestyle="--", alpha=0.35, color="#adb5bd")
+                    ax_b.set_axisbelow(True)
+                    ax_b.spines["top"].set_visible(False)
+                    ax_b.spines["right"].set_visible(False)
+                    ax_b.spines["left"].set_color("#ced4da")
+                    ax_b.spines["bottom"].set_color("#ced4da")
+                    ax_b.tick_params(axis="x", labelsize=7.8, colors="#495057")
+                    ax_b.set_title(
+                        "Распределение семей по породам",
+                        fontsize=9.8,
+                        fontweight="bold",
+                        color="#1a3a5c",
+                        loc="left",
+                        pad=6,
+                    )
+                    for bar, cnt in zip(bars_b, b_counts):
+                        pct = 100.0 * cnt / n_all
+                        ax_b.text(
+                            bar.get_width() + max_b * 0.03,
+                            bar.get_y() + bar.get_height() / 2.0,
+                            f"{cnt} ({pct:.0f}%)",
+                            va="center",
+                            ha="left",
+                            fontsize=8.2,
+                            fontweight="bold",
+                            color="#212529",
+                        )
+
+                    # Правая диаграмма: Категории пригодности
+                    ax_s = fig.add_axes([
+                        left_m + full_w * 0.51 + 0.135,
+                        _y_norm(ch_y),
+                        full_w * 0.49 - 0.14,
+                        _h_norm(ch_inner_h),
+                    ])
+                    suit_display = [
+                        ("Элита (17-18)", sc["Элита"], "#1b7a3d"),
+                        ("Репродуктор (15-16)", sc["Репродуктор"], "#40c057"),
+                        ("Селекция (10-14)", sc["Селекция"], "#74b816"),
+                        ("Себе и друзьям (5-9)", sc["Себе и друзьям"], "#f59f00"),
+                        ("Не пригодна (<5)", sc["Не пригодна"], "#e03131"),
+                    ][::-1]
+                    s_labels = [x[0] for x in suit_display]
+                    s_counts = [x[1] for x in suit_display]
+                    s_colors = [x[2] for x in suit_display]
+
+                    y_pos_s = np.arange(len(s_labels))
+                    bars_s = ax_s.barh(y_pos_s, s_counts, height=0.60, color=s_colors, edgecolor="none")
+                    ax_s.set_yticks(y_pos_s)
+                    ax_s.set_yticklabels(s_labels, fontsize=8.3, color="#1a1a1a")
+                    max_s = max(max(s_counts), 1)
+                    ax_s.set_xlim(0, max_s * 1.38)
+                    ax_s.xaxis.set_major_locator(MaxNLocator(integer=True))
+                    ax_s.xaxis.grid(True, linestyle="--", alpha=0.35, color="#adb5bd")
+                    ax_s.set_axisbelow(True)
+                    ax_s.spines["top"].set_visible(False)
+                    ax_s.spines["right"].set_visible(False)
+                    ax_s.spines["left"].set_color("#ced4da")
+                    ax_s.spines["bottom"].set_color("#ced4da")
+                    ax_s.tick_params(axis="x", labelsize=7.8, colors="#495057")
+                    ax_s.set_title(
+                        "Пригодность семей (шкала Карташова)",
+                        fontsize=9.8,
+                        fontweight="bold",
+                        color="#1a3a5c",
+                        loc="left",
+                        pad=6,
+                    )
+                    for bar, cnt in zip(bars_s, s_counts):
+                        pct = 100.0 * cnt / n_all
+                        ax_s.text(
+                            bar.get_width() + max_s * 0.03,
+                            bar.get_y() + bar.get_height() / 2.0,
+                            f"{cnt} ({pct:.0f}%)",
+                            va="center",
+                            ha="left",
+                            fontsize=8.2,
+                            fontweight="bold",
+                            color="#212529",
+                        )
+
+                    cursor_top = charts_bottom - gap_charts
+
+                # --- 3. ТАБЛИЦА СЕМЕЙ + 3 ИТОГОВЫЕ СТРОКИ (Ср., Мин., Макс.) ---
+                table_bottom = cursor_top - table_h
+                ax_tbl = fig.add_axes([left_m, _y_norm(table_bottom), full_w, _h_norm(table_h)])
+                ax_tbl.axis("off")
+
+                col_labels = [
+                    "№",
+                    "Семья / Файл",
+                    "Кр.",
+                    "Ид.",
+                    "Соотв.%",
+                    "CI",
+                    "Алп.%",
+                    "DsA",
+                    "HI",
+                    "Порода",
+                    "Балл",
+                    "Пригодность",
+                ]
+                col_widths = [
+                    0.035,
+                    0.215,
+                    0.048,
+                    0.048,
+                    0.072,
+                    0.065,
+                    0.068,
+                    0.064,
+                    0.065,
+                    0.130,
+                    0.055,
+                    0.135,
+                ]
+
+                cell_texts: List[List[str]] = []
+                row_suits: List[Optional[str]] = []
+
+                for idx, r in enumerate(display_rows, 1):
+                    total_i = int(r.get("total", 0))
+                    ident_i = int(r.get("identified", 0))
+                    score_i = int(r.get("score", 0))
+                    suit_i = _score_to_suitability(score_i, ident_i)
+                    b_short = r.get("breed_short") or _HYBRID_BREED_LABEL
+                    if b_short == _HYBRID_BREED_LABEL:
+                        b_short_cell = "Помесь"
+                    else:
+                        b_short_cell = _truncate_text(b_short, 16)
+
+                    cell_texts.append([
+                        str(idx),
+                        _truncate_text(str(r.get("filename", "")), 34),
+                        str(total_i),
+                        str(ident_i),
+                        f"{float(r.get('breed_match_pct', 0.0)):.1f}%",
+                        f"{float(r.get('mean_ci', 0.0)):.3f}",
+                        f"{float(r.get('alpatov_pct', 0.0)):.1f}%",
+                        f"{float(r.get('mean_dsa', 0.0)):.2f}",
+                        f"{float(r.get('mean_hi', 0.0)):.3f}",
+                        b_short_cell,
+                        str(score_i),
+                        suit_i,
+                    ])
+                    row_suits.append(suit_i)
+
+                # Итоговые строки (строго по всем отдельным семьям rows)
+                v_tot = [int(r.get("total", 0)) for r in rows]
+                v_id = [int(r.get("identified", 0)) for r in rows]
+                v_mp = [float(r.get("breed_match_pct", 0.0)) for r in rows]
+                v_ci = [float(r.get("mean_ci", 0.0)) for r in rows]
+                v_al = [float(r.get("alpatov_pct", 0.0)) for r in rows]
+                v_ds = [float(r.get("mean_dsa", 0.0)) for r in rows]
+                v_hi = [float(r.get("mean_hi", 0.0)) for r in rows]
+                v_sc = [int(r.get("score", 0)) for r in rows]
+
+                summary_rows_cells = [
+                    [
+                        "",
+                        "Ср.",
+                        f"{np.mean(v_tot):.1f}",
+                        f"{np.mean(v_id):.1f}",
+                        f"{np.mean(v_mp):.1f}%",
+                        f"{np.mean(v_ci):.3f}",
+                        f"{np.mean(v_al):.1f}%",
+                        f"{np.mean(v_ds):.2f}",
+                        f"{np.mean(v_hi):.3f}",
+                        "",
+                        f"{np.mean(v_sc):.1f}",
+                        "",
+                    ],
+                    [
+                        "",
+                        "Мин.",
+                        f"{int(np.min(v_tot))}",
+                        f"{int(np.min(v_id))}",
+                        f"{np.min(v_mp):.1f}%",
+                        f"{np.min(v_ci):.3f}",
+                        f"{np.min(v_al):.1f}%",
+                        f"{np.min(v_ds):.2f}",
+                        f"{np.min(v_hi):.3f}",
+                        "",
+                        f"{int(np.min(v_sc))}",
+                        "",
+                    ],
+                    [
+                        "",
+                        "Макс.",
+                        f"{int(np.max(v_tot))}",
+                        f"{int(np.max(v_id))}",
+                        f"{np.max(v_mp):.1f}%",
+                        f"{np.max(v_ci):.3f}",
+                        f"{np.max(v_al):.1f}%",
+                        f"{np.max(v_ds):.2f}",
+                        f"{np.max(v_hi):.3f}",
+                        "",
+                        f"{int(np.max(v_sc))}",
+                        "",
+                    ],
+                ]
+                cell_texts.extend(summary_rows_cells)
+                row_suits.extend([None, None, None])
+
+                tbl = ax_tbl.table(
+                    cellText=cell_texts,
+                    colLabels=col_labels,
+                    colWidths=col_widths,
+                    cellLoc="center",
+                    loc="center",
+                    bbox=[0.0, 0.0, 1.0, 1.0],
+                )
+                tbl.auto_set_font_size(False)
+                tbl.set_fontsize(8.3)
+
+                n_data = len(display_rows)
+                for (r_idx, c_idx), cell in tbl.get_celld().items():
+                    cell.set_edgecolor("#d0d7de")
+                    cell.set_linewidth(0.6)
+                    if r_idx == 0:
+                        cell.set_facecolor("#1a5276")
+                        cell.set_text_props(color="#ffffff", fontweight="bold", fontsize=8.4)
+                        cell.set_edgecolor("#154360")
+                    elif r_idx <= n_data:
+                        base_bg = "#ffffff" if (r_idx % 2 == 1) else "#f8fafc"
+                        suit_val = row_suits[r_idx - 1]
+                        if c_idx in (10, 11) and suit_val in _SUITABILITY_COLORS_HEX:
+                            s_bg, s_fg = _SUITABILITY_COLORS_HEX[suit_val]
+                            cell.set_facecolor(s_bg)
+                            cell.set_text_props(color=s_fg, fontweight="bold", fontsize=8.3)
+                        else:
+                            cell.set_facecolor(base_bg)
+                            cell.set_text_props(color="#1a1a1a", fontsize=8.2)
+                        if c_idx in (1, 9):
+                            cell.get_text().set_ha("left")
+                            cell.PAD = 0.04
+                    else:
+                        cell.set_facecolor("#e7f5ff")
+                        cell.set_text_props(color="#1a3a5c", fontweight="bold", fontsize=8.4)
+                        if r_idx == n_data + 1:
+                            cell.set_edgecolor("#74a9d8")
+                            cell.set_linewidth(0.9)
+                        if c_idx == 1:
+                            cell.get_text().set_ha("left")
+                            cell.PAD = 0.04
+
+                cursor_top = table_bottom
+
+                # Примечание при усечении > 60 семей
+                if hidden_count > 0:
+                    note_y = cursor_top - note_h * 0.60
+                    fig.text(
+                        0.5,
+                        _y_norm(note_y),
+                        f"... и ещё {hidden_count} семей, полная таблица в Excel",
+                        ha="center",
+                        va="center",
+                        fontsize=8.8,
+                        style="italic",
+                        color="#495057",
+                    )
+                    cursor_top -= note_h
+
+                # --- 4. ПОДВАЛ ---
+                footer_top = cursor_top - gap_footer
+                fig.text(
+                    0.5,
+                    _y_norm(footer_top - 0.14),
+                    "Шкала Карташова (макс. 18): 17-18 Элита  |  15-16 Репродуктор  |  "
+                    "10-14 Селекция  |  5-9 Себе и друзьям  |  <5 Не пригодна",
+                    ha="center",
+                    va="center",
+                    fontsize=8.0,
+                    color="#495057",
+                )
+                fig.text(
+                    0.5,
+                    _y_norm(footer_top - 0.38),
+                    f"Создано в программе {APP_NAME} (NeuroWings) v{APP_VERSION} | {APP_TELEGRAM_LABEL}",
+                    ha="center",
+                    va="center",
+                    fontsize=8.2,
+                    style="italic",
+                    color="#6c757d",
+                )
+
+                fig.savefig(temp_png, format="png", dpi=dpi, facecolor="#ffffff")
+            os.replace(temp_png, target)
+        finally:
+            if os.path.exists(temp_png):
+                os.unlink(temp_png)
+
+        return target
+
+    def _on_export_png_clicked(self):
+        """Диалог сохранения сводной PNG-инфографики по пасеке."""
+        if not self._raw_rows and self._merged_row is None and not self.batch_results:
+            QMessageBox.warning(self, "Ошибка", "Нет данных для экспорта")
+            return
+
+        default_path = str(self._default_export_dir() / "сводка_пасеки.png")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить сводку пасеки (PNG)",
+            default_path,
+            "PNG Image (*.png)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path = f"{path}.png"
+
+        try:
+            saved = self.export_summary_to_png(Path(path), dpi=200)
+            QMessageBox.information(self, "Успех", f"Сводка сохранена:\n{saved}")
+        except Exception as e:
+            QMessageBox.critical(self, "Ошибка", f"Ошибка экспорта PNG: {str(e)}")

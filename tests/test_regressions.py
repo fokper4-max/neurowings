@@ -597,29 +597,34 @@ class Regression(unittest.TestCase):
 
   # 1. Парсинг ответа GitHub Releases API (с полем digest у ассета .exe и markdown body)
   from neurowings.core.constants import APP_VERSION
+  from neurowings.core.update_manager import parse_semver
+  base_maj, base_min, base_pat = parse_semver(APP_VERSION) or (2, 5, 0)
+  future_ver = f"{base_maj}.{base_min + 1}.0"
+  future_patch_ver = f"{base_maj}.{base_min + 1}.1"
+  fallback_ver = f"{base_maj}.{base_min}.{base_pat + 5}"
   sample_sha = "a077e85583a22be9fb8348fb8c635bd22d2deff705fd355fa35fa675fa0b7db8"
   gh_payload = {
    "url": "https://api.github.com/repos/fokper4-max/neurowings/releases/999",
-   "html_url": "https://github.com/fokper4-max/neurowings/releases/tag/v2.5.0",
-   "tag_name": "v2.5.0",
-   "name": "НейроКрылья v2.5.0 - Автообновление с GitHub",
+   "html_url": f"https://github.com/fokper4-max/neurowings/releases/tag/v{future_ver}",
+   "tag_name": f"v{future_ver}",
+   "name": f"НейроКрылья v{future_ver} - Автообновление с GitHub",
    "published_at": "2026-12-10T18:30:00Z",
-   "body": "### Что нового в v2.5.0\n- **Автообновление** с GitHub Releases\n- Вкладка «🔄 Обновление» в главном окне\n",
+   "body": f"### Что нового в v{future_ver}\n- **Автообновление** с GitHub Releases\n- Вкладка «🔄 Обновление» в главном окне\n",
    "assets": [
     {
-     "name": "NeuroWings-2.5.0.exe",
+     "name": f"NeuroWings-{future_ver}.exe",
      "size": 150000000,
-     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
+     "browser_download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{future_ver}/NeuroWings-{future_ver}.exe",
      "digest": f"sha256:{sample_sha}",
     }
    ],
   }
   info = normalize_update_info(gh_payload, "https://api.github.com/repos/fokper4-max/neurowings/releases/latest")
-  self.assertEqual(info["version"], "2.5.0")
+  self.assertEqual(info["version"], future_ver)
   self.assertTrue(is_newer_version(info["version"], APP_VERSION))
   self.assertEqual(
    info["download_url"],
-   "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
+   f"https://github.com/fokper4-max/neurowings/releases/download/v{future_ver}/NeuroWings-{future_ver}.exe",
   )
   self.assertEqual(info["sha256"], sample_sha)
   self.assertEqual(info["published_at"], "2026-12-10")
@@ -628,23 +633,23 @@ class Regression(unittest.TestCase):
 
   # 2. Извлечение SHA256 из текста body релиза, если поле digest отсутствует
   gh_payload_body_sha = {
-   "tag_name": "v2.5.1",
+   "tag_name": f"v{future_patch_ver}",
    "body": f"- Исправления ошибок\nSHA256: `{sample_sha.upper()}`",
    "assets": [
     {
-     "name": "NeuroWings-2.5.1.exe",
-     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.1/NeuroWings-2.5.1.exe",
+     "name": f"NeuroWings-{future_patch_ver}.exe",
+     "browser_download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{future_patch_ver}/NeuroWings-{future_patch_ver}.exe",
     }
    ],
   }
   info_body_sha = normalize_update_info(gh_payload_body_sha)
-  self.assertEqual(info_body_sha["version"], "2.5.1")
+  self.assertEqual(info_body_sha["version"], future_patch_ver)
   self.assertEqual(info_body_sha["sha256"], sample_sha)
 
   # 3. fetch_update_feed пробует GitHub API и при ошибке переключается на резервный update-feed.json
   fallback_payload = {
-   "version": "2.4.5",
-   "url": "https://193-124-117-175.nip.io/downloads/neurowings/NeuroWings-2.4.5.exe",
+   "version": fallback_ver,
+   "url": f"https://193-124-117-175.nip.io/downloads/neurowings/NeuroWings-{fallback_ver}.exe",
    "sha256": sample_sha,
    "notes": ["Резервный канал обновлений"],
   }
@@ -662,7 +667,7 @@ class Regression(unittest.TestCase):
 
   with patch("neurowings.core.update_manager.urlopen", side_effect=fake_urlopen):
    fb_info = fetch_update_feed("")
-  self.assertEqual(fb_info["version"], "2.4.5")
+  self.assertEqual(fb_info["version"], fallback_ver)
   self.assertGreaterEqual(len(call_urls), 2)
   self.assertIn("api.github.com", call_urls[0])
 
@@ -681,7 +686,7 @@ class Regression(unittest.TestCase):
    dest1 = Path(t) / "NeuroWings-sha.exe"
    with patch("neurowings.core.update_manager.urlopen", side_effect=fake_dl_open):
     out1 = download_update(
-     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NW.exe", "sha256": fake_sha},
+     {"download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{future_ver}/NW.exe", "sha256": fake_sha},
      dest1,
     )
    self.assertTrue(out1.exists())
@@ -691,7 +696,7 @@ class Regression(unittest.TestCase):
    dest2 = Path(t) / "NeuroWings-nosha.exe"
    with patch("neurowings.core.update_manager.urlopen", side_effect=fake_dl_open):
     out2 = download_update(
-     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NW.exe", "sha256": ""},
+     {"download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{future_ver}/NW.exe", "sha256": ""},
      dest2,
     )
    self.assertTrue(out2.exists())
@@ -733,7 +738,7 @@ class Regression(unittest.TestCase):
      self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
      self.assertFalse(win.btn_install_update.isEnabled())
 
-     # Симулируем приход новой версии v2.5.0 (новее APP_VERSION == 2.4.0) и ответ «Нет»
+     # Симулируем приход новой версии (новее APP_VERSION) и ответ «Нет»
      info_new = dict(info)
      info_new["update_available"] = True
      with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as mock_q:
@@ -743,7 +748,7 @@ class Regression(unittest.TestCase):
      # Вкладка обновилась, получила индикатор 🔴, кнопка скачивания стала активной!
      self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление 🔴")
      self.assertTrue(win.btn_install_update.isEnabled())
-     self.assertIn("2.5.0", win.lbl_update_latest_ver.text())
+     self.assertIn(future_ver, win.lbl_update_latest_ver.text())
      self.assertIn("Автообновление с GitHub Releases", win.txt_update_notes.toPlainText())
 
      # Проверка прогресс-бара на вкладке «🔄 Обновление»
@@ -752,7 +757,7 @@ class Regression(unittest.TestCase):
      self.assertEqual(win.update_tab_progress_bar.value(), 50)
      self.assertIn("50%", win.lbl_update_progress_status.text())
 
-     # Симулируем проверку, когда установлена актуальная версия (APP_VERSION == 2.4.0)
+     # Симулируем проверку, когда установлена актуальная версия (APP_VERSION)
      info_same = dict(info)
      info_same["version"] = APP_VERSION
      info_same["update_available"] = False
@@ -1555,25 +1560,31 @@ class Regression(unittest.TestCase):
    self.assertEqual(len(fb_bundle["releases"]), 1)
 
   # 4. load_update_prefs / save_update_prefs и MainWindow UI с изолированным Path.home
+  from neurowings.core.constants import APP_VERSION
+  base_maj, base_min, base_pat = parse_semver(APP_VERSION) or (2, 5, 0)
+  future_ver = f"{base_maj}.{base_min + 1}.0"
+  ignored_sample_ver = f"{base_maj}.{base_min}.{base_pat + 9}"
+  self.assertEqual(classify_version_relation(future_ver, APP_VERSION), "upgrade")
+
   with tempfile.TemporaryDirectory() as home_tmp:
    with patch.object(Path, "home", return_value=Path(home_tmp)):
     self.assertEqual(load_update_prefs(), {})
-    save_update_prefs({"ignored_version": "2.4.9"})
-    self.assertEqual(load_update_prefs().get("ignored_version"), "2.4.9")
+    save_update_prefs({"ignored_version": ignored_sample_ver})
+    self.assertEqual(load_update_prefs().get("ignored_version"), ignored_sample_ver)
     save_update_prefs({})
     self.assertEqual(load_update_prefs(), {})
 
     with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
      win = MainWindow()
     try:
-     rel_240 = {
-      "version": "2.4.0",
-      "tag_name": "v2.4.0",
-      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NeuroWings-2.4.0.exe",
+     rel_cur = {
+      "version": APP_VERSION,
+      "tag_name": f"v{APP_VERSION}",
+      "download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{APP_VERSION}/NeuroWings-{APP_VERSION}.exe",
       "asset_size": 150_000_000,
       "published_at": "2026-12-08",
       "source": "github",
-      "notes": ["Текущая версия 2.4.0"],
+      "notes": [f"Текущая версия {APP_VERSION}"],
       "same_binary_as": "",
      }
      rel_230 = {
@@ -1607,9 +1618,9 @@ class Regression(unittest.TestCase):
       "same_binary_as": "",
      }
 
-     check_info = dict(rel_240)
+     check_info = dict(rel_cur)
      check_info["update_available"] = False
-     check_info["available_releases"] = [rel_240, rel_230, rel_221, rel_204]
+     check_info["available_releases"] = [rel_cur, rel_230, rel_221, rel_204]
      win._on_update_check_finished(check_info, manual=False)
 
      self.assertEqual(win.combo_update_versions.count(), 4)
@@ -1629,27 +1640,27 @@ class Regression(unittest.TestCase):
      self.assertIn("2.2.0", win.lbl_selected_version_hint.text())
      self.assertIn("Внимание", win.lbl_selected_version_hint.text())
 
-     # Игнорирование 2.5.0: auto-check (manual=False) не ставит 🔴, manual=True показывает обновление
-     save_update_prefs({"ignored_version": "2.5.0"})
-     info_250 = {
-      "version": "2.5.0",
-      "tag_name": "v2.5.0",
-      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
+     # Игнорирование будущей версии: auto-check (manual=False) не ставит 🔴, manual=True показывает обновление
+     save_update_prefs({"ignored_version": future_ver})
+     info_future = {
+      "version": future_ver,
+      "tag_name": f"v{future_ver}",
+      "download_url": f"https://github.com/fokper4-max/neurowings/releases/download/v{future_ver}/NeuroWings-{future_ver}.exe",
       "asset_size": 155_000_000,
       "published_at": "2026-12-20",
       "source": "github",
-      "notes": ["Новая версия 2.5.0"],
+      "notes": [f"Новая версия {future_ver}"],
       "same_binary_as": "",
       "update_available": True,
-      "available_releases": [rel_240],
+      "available_releases": [rel_cur],
      }
      tab_idx = win.tab_widget.indexOf(win.update_tab)
-     win._on_update_check_finished(info_250, manual=False)
+     win._on_update_check_finished(info_future, manual=False)
      self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
      self.assertNotIn("🔴", win.tab_widget.tabText(tab_idx))
 
      with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as mock_q:
-      win._on_update_check_finished(info_250, manual=True)
+      win._on_update_check_finished(info_future, manual=True)
       self.assertTrue(mock_q.called)
      self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление 🔴")
      self.assertTrue(win.btn_install_update.isEnabled())
@@ -2083,6 +2094,488 @@ class Regression(unittest.TestCase):
   sx, sy = ProcessingWorker._snap_vein_ray_intersection(fork_crop, 50.0, 50.0, max_shift=max_shift)
   self.assertTrue(math.isfinite(sx) and math.isfinite(sy))
   self.assertLessEqual(math.hypot(sx - 50.0, sy - 50.0), max_shift + 1e-6)
+
+ # === НОВЫЕ ТЕСТЫ v2.5.0 ===
+
+ def _make_geometric_wing(self, target_ci: float, target_dsa: float, target_hi: float, enabled: bool = True) -> Wing:
+  """Собрать 8-точечное крыло с точной геометрией, дающей заданные CI, DsA и HI при wing.analyze()."""
+  import math
+  dx_p8 = -300.0 * math.tan(math.radians(target_dsa))
+  l57 = 100.0 * target_hi
+  t_ci = target_ci / (1.0 + target_ci)
+  pts = [
+   WingPoint(100.0, 200.0),
+   WingPoint(700.0, 200.0),
+   WingPoint(400.0, 300.0),
+   WingPoint(300.0, 300.0),
+   WingPoint(250.0, 420.0),
+   WingPoint(250.0 + l57 * t_ci, 420.0),
+   WingPoint(250.0 + l57, 420.0),
+   WingPoint(400.0 + dx_p8, 500.0),
+  ]
+  w = Wing(points=pts, point_sources=["manual"] * 8, is_enabled=enabled)
+  w.analyze()
+  return w
+
+ def test_aek_import_export_roundtrip_and_negative_y(self):
+  """Нативный .aek (CP1251/CRLF, y>0), TPS->.aek (UTF-8, y<0), точный расчёт без round(), roundtrip и MainWindow.import_aek_file."""
+  from unittest.mock import patch
+  from PIL import Image
+  from PyQt5.QtWidgets import QGraphicsTextItem
+  from neurowings.core.aek_io import parse_aek_file, load_aek_into_image, save_aek_from_image
+  from neurowings.ui.main_window import MainWindow
+
+  # Дробные субпиксельные координаты (<= 5 значащих цифр, чтобы %.6g сохранял 1:1)
+  wing1_pos = [
+   (40.37, 220.64), (260.82, 220.19), (140.45, 200.73), (90.28, 200.61),
+   (130.91, 150.42), (170.34, 130.87), (185.69, 138.14), (130.53, 80.26),
+  ]
+  wing2_pos = [
+   (65.18, 245.77), (285.63, 245.32), (165.29, 225.81), (115.14, 225.49),
+   (155.72, 175.36), (195.21, 155.93), (210.48, 163.27), (155.39, 105.12),
+  ]
+  img_h = 300
+  wing1_neg = [(x, round(y - img_h, 2)) for x, y in wing1_pos]
+  wing2_neg = [(x, round(y - img_h, 2)) for x, y in wing2_pos]
+
+  exp1 = calculate_indices([(x, -y) for x, y in wing1_pos])
+  exp2 = calculate_indices([(x, -y) for x, y in wing2_pos])
+  exp1_rounded = calculate_indices([(round(x), -round(y)) for x, y in wing1_pos])
+  # Убеждаемся, что субпиксельные и округлённые индексы действительно различаются
+  self.assertGreater(abs(exp1["CI"] - exp1_rounded["CI"]), 1e-3)
+
+  def _build_aek_text(l1: str, dpi: int, wings_pts, newline: str) -> str:
+   lines = [l1, str(dpi), "1800", "1280", "8", "0", "0", "0"]
+   for wpts in wings_pts:
+    for x, y in wpts:
+     lines.append(f"{x:g} {y:g}")
+   return newline.join(lines) + newline
+
+  with tempfile.TemporaryDirectory() as t:
+   tmp = Path(t)
+   # 1. Парсинг нативного .aek (y > 0, CP1251, CRLF) и .aek из TPS (y < 0, UTF-8)
+   aek_pos = tmp / "native_cp1251.aek"
+   l1_cp1251 = r"C:\Пасека\Карника_семья1.jpg"
+   aek_pos.write_bytes(_build_aek_text(l1_cp1251, 600, [wing1_pos, wing2_pos], "\r\n").encode("cp1251"))
+
+   aek_neg = tmp / "from_tps_utf8.aek"
+   l1_utf8 = "/несуществующий/путь/Проба_TPS.jpg"
+   aek_neg.write_bytes(_build_aek_text(l1_utf8, 300, [wing1_neg, wing2_neg], "\n").encode("utf-8"))
+
+   parsed_pos = parse_aek_file(aek_pos)
+   self.assertEqual(parsed_pos["image_path"], l1_cp1251)
+   self.assertEqual(parsed_pos["dpi"], 600)
+   self.assertFalse(parsed_pos["has_negative_y"])
+   self.assertEqual(len(parsed_pos["wings_raw"]), 2)
+
+   parsed_neg = parse_aek_file(aek_neg)
+   self.assertEqual(parsed_neg["image_path"], l1_utf8)
+   self.assertEqual(parsed_neg["dpi"], 300)
+   self.assertTrue(parsed_neg["has_negative_y"])
+   self.assertEqual(len(parsed_neg["wings_raw"]), 2)
+
+   # 2. load_aek_into_image без картинки (height=0) и с картинкой (height > 0): точные CI, DsA, HI без round()
+   img_no_pic_pos = ImageData(path=aek_pos, width=0, height=0)
+   self.assertEqual(load_aek_into_image(aek_pos, img_no_pic_pos), 2)
+   self.assertTrue(img_no_pic_pos.is_processed)
+   for w, exp in zip(img_no_pic_pos.wings, (exp1, exp2)):
+    self.assertTrue(w.analysis.is_valid)
+    self.assertAlmostEqual(w.analysis.CI, exp["CI"], places=4)
+    self.assertAlmostEqual(w.analysis.DsA, exp["DsA"], places=4)
+    self.assertAlmostEqual(w.analysis.HI, exp["HI"], places=4)
+
+   img_no_pic_neg = ImageData(path=aek_neg, width=0, height=0)
+   self.assertEqual(load_aek_into_image(aek_neg, img_no_pic_neg), 2)
+   self.assertGreater(min(p.y for w in img_no_pic_neg.wings for p in w.points), 0.0)
+   for w, exp in zip(img_no_pic_neg.wings, (exp1, exp2)):
+    self.assertTrue(w.analysis.is_valid)
+    self.assertAlmostEqual(w.analysis.CI, exp["CI"], places=4)
+    self.assertAlmostEqual(w.analysis.DsA, exp["DsA"], places=4)
+    self.assertAlmostEqual(w.analysis.HI, exp["HI"], places=4)
+
+   scan_path = tmp / "real_scan.jpg"
+   Image.new("RGB", (400, img_h), color=(245, 245, 245)).save(scan_path)
+   img_with_pic = ImageData(path=scan_path, width=400, height=img_h)
+   self.assertEqual(load_aek_into_image(aek_neg, img_with_pic), 2)
+   self.assertAlmostEqual(img_with_pic.wings[0].points[0].y, wing1_pos[0][1], places=4)
+   self.assertAlmostEqual(img_with_pic.wings[0].analysis.CI, exp1["CI"], places=4)
+   self.assertAlmostEqual(img_with_pic.wings[0].analysis.DsA, exp1["DsA"], places=4)
+   self.assertAlmostEqual(img_with_pic.wings[0].analysis.HI, exp1["HI"], places=4)
+
+   # 3. save_aek_from_image -> load_aek_into_image roundtrip (0.0001 точность, пропуск disabled и NaN, CRLF)
+   disabled_wing = Wing(points=[WingPoint(x + 10.0, y + 10.0) for x, y in wing1_pos], is_enabled=False)
+   nan_wing = Wing(
+    points=[WingPoint(float("nan"), 100.0)] + [WingPoint(x, y) for x, y in wing1_pos[1:]],
+    is_enabled=True,
+   )
+   img_export = ImageData(
+    path=scan_path,
+    wings=[img_no_pic_pos.wings[0], disabled_wing, nan_wing, img_no_pic_pos.wings[1]],
+    width=400,
+    height=img_h,
+   )
+   rt_aek = save_aek_from_image(img_export, tmp / "roundtrip.aek")
+   raw_bytes = rt_aek.read_bytes()
+   self.assertIn(b"\r\n", raw_bytes)
+   self.assertEqual(raw_bytes.replace(b"\r\n", b"").count(b"\n"), 0)
+
+   img_reloaded = ImageData(path=rt_aek, width=0, height=0)
+   self.assertEqual(load_aek_into_image(rt_aek, img_reloaded), 2)
+   for w, exp, orig_pts in zip(img_reloaded.wings, (exp1, exp2), (wing1_pos, wing2_pos)):
+    self.assertAlmostEqual(w.analysis.CI, exp["CI"], places=4)
+    self.assertAlmostEqual(w.analysis.DsA, exp["DsA"], places=4)
+    self.assertAlmostEqual(w.analysis.HI, exp["HI"], places=4)
+    for pt, (ox, oy) in zip(w.points, orig_pts):
+     self.assertAlmostEqual(pt.x, ox, places=4)
+     self.assertAlmostEqual(pt.y, oy, places=4)
+
+   # 4. Интеграция в MainWindow.import_aek_file без изображения
+   with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
+    win = MainWindow()
+   try:
+    ok = win.import_aek_file(aek_pos, interactive=False)
+    self.assertTrue(ok)
+    self.assertEqual(win.file_list.count(), 1)
+    list_text = win.file_list.item(0).text()
+    self.assertIn("✓", list_text)
+    self.assertIn(aek_pos.name, list_text)
+    self.assertIsNotNone(win.current_image)
+    self.assertEqual(len(win.current_image.wings), 2)
+    self.assertAlmostEqual(win.current_image.wings[0].analysis.CI, exp1["CI"], places=4)
+    self.assertAlmostEqual(win.current_image.wings[0].analysis.DsA, exp1["DsA"], places=4)
+    self.assertAlmostEqual(win.current_image.wings[0].analysis.HI, exp1["HI"], places=4)
+    # Проверяем, что AnalysisWidget и BatchResultsWidget не переворачивают знак DsA при reanalyze
+    win._update_analysis_widget()
+    win._update_batch_widget()
+    self.assertIsNotNone(win.analysis_widget.last_result)
+    self.assertAlmostEqual(win.analysis_widget.last_result.dsa.mean, (exp1["DsA"] + exp2["DsA"]) / 2.0, places=3)
+    self.assertAlmostEqual(win.current_image.wings[0].analysis.DsA, exp1["DsA"], places=4)
+
+    # _load_current_image не падает и показывает подсказку на холсте (QGraphicsTextItem)
+    win._load_current_image()
+    app.processEvents()
+    text_items = [it for it in win.scene.items() if isinstance(it, QGraphicsTextItem)]
+    self.assertGreaterEqual(len(text_items), 1)
+    combined_hint = " ".join(it.toPlainText() for it in text_items)
+    self.assertIn(".aek", combined_hint)
+    self.assertIn("без изображения скана", combined_hint)
+    self.assertIsNotNone(win.analysis_widget.last_result)
+    self.assertEqual(win.analysis_widget.last_result.total, 2)
+   finally:
+    win.close()
+
+ def test_graphs_widget_poroda_pchel_style_and_png_export(self):
+  """4 стиля графиков GraphsWidget, режим «Порода пчел» с круговыми диаграммами и экспорт PNG (200 DPI)."""
+  from PIL import Image
+  from neurowings.ui.graphs_widget import GraphsWidget
+
+  gw = GraphsWidget()
+  try:
+   self.assertEqual(gw.combo_chart_style.count(), 4)
+   self.assertEqual(gw.combo_chart_style.currentIndex(), 2)
+   self.assertTrue(gw.graph_pies.isHidden())
+
+   ci_vals = [2.45, 2.52, 2.60, 2.58, 2.65, 2.71, 2.48, 2.55, 2.62, 2.49, 1.72, 2.54, 2.68, 2.59, 2.51]
+   dsa_vals = [2.1, 2.5, 3.0, 2.8, 3.4, 3.9, 2.2, 2.6, 3.1, 2.4, -3.5, 2.7, 3.3, 2.9, 2.3]
+   hi_vals = [0.98, 1.01, 1.04, 1.02, 1.06, 1.08, 0.99, 1.00, 1.03, 0.97, 0.81, 1.01, 1.05, 1.02, 1.00]
+   wing_nums = list(range(1, len(ci_vals) + 1))
+
+   gw.show()
+   app.processEvents()
+   gw.update_graphs(ci_vals, dsa_vals, hi_vals, wing_numbers=wing_nums)
+   app.processEvents()
+
+   with tempfile.TemporaryDirectory() as t:
+    tmp = Path(t)
+    gw.set_export_context(tmp, "Семья_Карника_1")
+    self.assertEqual(gw._export_save_dir, tmp)
+    self.assertEqual(gw._export_sample_name, "Семья_Карника_1")
+
+    # Экспорт PNG для стиля 2 (Excel Карташёва)
+    png_style2 = gw.save_visible_graphs_png(tmp / "graphs_style2.png", dpi=200)
+    self.assertTrue(png_style2.exists())
+    self.assertGreater(png_style2.stat().st_size, 10_000)
+    self.assertEqual(png_style2.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+    with Image.open(png_style2) as im2:
+     self.assertEqual(im2.format, "PNG")
+     self.assertGreater(im2.width, 500)
+     self.assertGreater(im2.height, 500)
+
+    # Переключение на стиль 3 («Порода пчел»)
+    gw.combo_chart_style.setCurrentIndex(3)
+    app.processEvents()
+
+    self.assertFalse(gw.graph_pies.isHidden())
+    self.assertTrue(gw.graph_pies.isVisible())
+    self.assertIsNotNone(gw.graph_pies._pixmap)
+    self.assertFalse(gw.graph_pies._pixmap.isNull())
+
+    # При combo_2d_mode == 0 в стиле 3 верхняя 2D-карта скрыта
+    self.assertEqual(gw.combo_2d_mode.currentIndex(), 0)
+    self.assertTrue(gw.graph_map_2d.isHidden())
+
+    for lbl in (gw.graph_ci, gw.graph_dsa, gw.graph_hi):
+     self.assertIsNotNone(lbl._pixmap)
+     self.assertFalse(lbl._pixmap.isNull())
+
+    # Экспорт PNG для стиля 3 («Порода пчел»)
+    png_style3 = gw.save_visible_graphs_png(tmp / "graphs_style3.png", dpi=200)
+    self.assertTrue(png_style3.exists())
+    self.assertGreater(png_style3.stat().st_size, 10_000)
+    self.assertEqual(png_style3.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+    with Image.open(png_style3) as im3:
+     self.assertEqual(im3.format, "PNG")
+     self.assertGreater(im3.width, 500)
+     self.assertGreater(im3.height, 500)
+
+    # При переключении combo_2d_mode == 1 в стиле 3 верхняя 2D-карта показывается
+    gw.combo_2d_mode.setCurrentIndex(1)
+    app.processEvents()
+    self.assertFalse(gw.graph_map_2d.isHidden())
+    self.assertTrue(gw.graph_map_2d.isVisible())
+    self.assertIsNotNone(gw.graph_map_2d._pixmap)
+    self.assertFalse(gw.graph_map_2d._pixmap.isNull())
+  finally:
+   gw.close()
+
+ def test_analysis_widget_traffic_light_rules_verdict_and_stats_footer(self):
+  """Светофорная 5-колоночная таблица правил, плашка вердикта ЭЛИТА/НЕ ПРИГОДНА и мини-блок статистики 4x6 в AnalysisWidget."""
+  aw = AnalysisWidget()
+  try:
+   aw.show()
+   app.processEvents()
+
+   # 1. Эталонная Карника (30 крыльев) -> 18 из 18, ЭЛИТА
+   carnica_wings = [
+    self._make_analyzed_wing(
+     round(2.82 + (i % 4) * 0.04, 4),
+     round(3.40 + (i % 5) * 0.25, 4),
+     round(1.050 + (i % 5) * 0.010, 4),
+    )
+    for i in range(30)
+   ]
+   aw.update_statistics(carnica_wings, target_breed="Carnica")
+   app.processEvents()
+
+   self.assertEqual(aw.analysis_table.columnCount(), 5)
+   self.assertEqual(aw.analysis_table.horizontalHeaderItem(4).text(), "Правило расчёта")
+   self.assertEqual(aw.analysis_table.item(0, 2).text(), "30")
+   self.assertTrue(bool(aw.analysis_table.item(1, 4).text().strip()))
+   # Светофорная зелёная подсветка на строке штрафа (0 неидентифицированных -> #d3f9d8)
+   self.assertEqual(aw.analysis_table.item(1, 2).background().color().name().lower(), "#d3f9d8")
+
+   self.assertFalse(aw.verdict_banner.isHidden())
+   self.assertTrue(aw.verdict_banner.isVisible())
+   self.assertIn("18 из 18", aw.lbl_verdict_score.text())
+   self.assertIn("ЭЛИТА", aw.lbl_verdict_title.text())
+
+   # Сводный статистический блок под results_table: 4 строки x 6 колонок, results_table.rowCount() == 30
+   self.assertFalse(aw.results_stats_frame.isHidden())
+   self.assertEqual(aw.results_stats_table.rowCount(), 4)
+   self.assertEqual(aw.results_stats_table.columnCount(), 6)
+   row_labels = [aw.results_stats_table.item(r, 0).text() for r in range(4)]
+   self.assertIn("CI", row_labels[0])
+   self.assertIn("% Алпатова", row_labels[1])
+   self.assertIn("DsA", row_labels[2])
+   self.assertIn("HI", row_labels[3])
+   for r in range(4):
+    for c in range(1, 6):
+     txt = aw.results_stats_table.item(r, c).text().strip()
+     self.assertTrue(bool(txt) and txt != "-")
+   self.assertEqual(aw.results_table.rowCount(), 30)
+
+   # 2. Гибридная / помесная проба (все крылья вне стандартов пород) -> НЕ ПРИГОДНА
+   hybrid_wings = [
+    self._make_analyzed_wing(
+     round(1.45 + (i % 4) * 0.04, 4),
+     round(5.20 + (i % 4) * 0.20, 4),
+     round(1.28 + (i % 4) * 0.02, 4),
+    )
+    for i in range(12)
+   ]
+   aw.update_statistics(hybrid_wings, target_breed="auto")
+   app.processEvents()
+
+   self.assertFalse(aw.verdict_banner.isHidden())
+   self.assertIn("НЕ ПРИГОДНА", aw.lbl_verdict_title.text())
+   self.assertEqual(aw.results_table.rowCount(), 12)
+   self.assertEqual(aw.results_stats_table.rowCount(), 4)
+   self.assertEqual(aw.results_stats_table.columnCount(), 6)
+  finally:
+   aw.close()
+
+ def test_batch_widget_apiary_summary_filters_sort_excel_and_png(self):
+  """Сводка по пасеке, сортировка с закреплением ИТОГО, фильтры/сброс, 13-колоночный Excel со Ср./Мин./Макс. и PNG-сводка."""
+  import openpyxl
+  from PIL import Image
+  from neurowings.ui.batch_widget import BatchResultsWidget
+
+  # 4 семьи разных непересекающихся пород и разных баллов с реальной 8-точечной геометрией (переживает reanalyze_wings=True)
+  # 1. Эксклюзивная эталонная Карника (CI > 3.29, DsA > 5.0, HI > 1.21 -> строго Carnica, 18/18 Элита)
+  carnica_wings = [
+   self._make_geometric_wing(
+    3.45 + (i % 4) * 0.05,
+    6.20 + (i % 5) * 0.25,
+    1.230 + (i % 5) * 0.010,
+   )
+   for i in range(30)
+  ]
+  # 2. Эксклюзивная Среднерусская (CI < 1.73, DsA < -2.88) с умеренным разбросом и парой помесных крыльев
+  mellifera_wings = [
+   self._make_geometric_wing(
+    1.45 + (i % 5) * 0.06,
+    -6.0 + (i % 5) * 0.6,
+    0.74 + (i % 5) * 0.03,
+   )
+   for i in range(18)
+  ] + [
+   self._make_geometric_wing(1.48, 5.4, 1.30),
+   self._make_geometric_wing(1.52, 5.6, 1.32),
+  ]
+  # 3. Эксклюзивная Кавказская (CI ~ 2.25, DsA ~ -2.2, HI ~ 0.80) с заметным разбросом (средний балл)
+  caucasica_wings = [
+   self._make_geometric_wing(
+    2.18 + (i % 5) * 0.04,
+    -2.55 + (i % 5) * 0.14,
+    0.75 + (i % 5) * 0.025,
+   )
+   for i in range(15)
+  ] + [
+   self._make_geometric_wing(1.46, 5.3, 1.29)
+   for _ in range(4)
+  ]
+  # 4. Помесь вне стандартов -> НЕ ПРИГОДНА
+  hybrid_wings = [
+   self._make_geometric_wing(
+    1.45 + (i % 4) * 0.04,
+    5.20 + (i % 4) * 0.20,
+    1.28 + (i % 4) * 0.02,
+   )
+   for i in range(12)
+  ]
+
+  with tempfile.TemporaryDirectory() as t:
+   tmp = Path(t)
+   images = {
+    str(tmp / "fam2_mellifera.jpg"): ImageData(tmp / "fam2_mellifera.jpg", wings=mellifera_wings),
+    str(tmp / "fam1_carnica.jpg"): ImageData(tmp / "fam1_carnica.jpg", wings=carnica_wings),
+    str(tmp / "fam4_hybrid.jpg"): ImageData(tmp / "fam4_hybrid.jpg", wings=hybrid_wings),
+    str(tmp / "fam3_caucasica.jpg"): ImageData(tmp / "fam3_caucasica.jpg", wings=caucasica_wings),
+   }
+   merged_entry = {
+    "name": "Сводная_проба",
+    "files_count": 2,
+    "wings": carnica_wings[:10] + mellifera_wings[:10],
+   }
+
+   bw = BatchResultsWidget()
+   try:
+    bw.show()
+    app.processEvents()
+    bw.update_batch_results(images, merged_entry=merged_entry)
+    app.processEvents()
+
+    # 1. KPI-шапка пасеки видима и содержит Ср./Мин./Макс.
+    self.assertFalse(bw.apiary_summary_frame.isHidden())
+    self.assertTrue(bw.apiary_summary_frame.isVisible())
+    self.assertIn("Семей: 4", bw.apiary_kpi_label.text())
+    metrics_text = bw.apiary_metrics_label.text()
+    self.assertIn("ср.", metrics_text)
+    self.assertIn("мин", metrics_text)
+    self.assertIn("макс", metrics_text)
+
+    self.assertEqual(bw.batch_table.rowCount(), 5)
+    self.assertTrue(bw.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+    initial_scores = [int(bw.batch_table.item(r, 9).text()) for r in range(1, 5)]
+    self.assertGreaterEqual(len(set(initial_scores)), 3)
+
+    # 2. Сортировка по столбцу 9 (Баллы (из 18)) меняет порядок, но строка 0 всегда "🔗 ИТОГО:..."
+    bw.batch_table.horizontalHeader().sectionClicked.emit(9)
+    app.processEvents()
+    self.assertTrue(bw.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+    scores_desc = [int(bw.batch_table.item(r, 9).text()) for r in range(1, 5)]
+    names_desc = [bw.batch_table.item(r, 0).text() for r in range(1, 5)]
+    self.assertEqual(scores_desc, sorted(scores_desc, reverse=True))
+
+    bw.batch_table.horizontalHeader().sectionClicked.emit(9)
+    app.processEvents()
+    self.assertTrue(bw.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+    scores_asc = [int(bw.batch_table.item(r, 9).text()) for r in range(1, 5)]
+    names_asc = [bw.batch_table.item(r, 0).text() for r in range(1, 5)]
+    self.assertEqual(scores_asc, sorted(scores_asc))
+    self.assertNotEqual(names_asc, names_desc)
+
+    # 3. Фильтры spin_min_score и combo_breed_filter уменьшают строки семей, сохраняя строку 0 "🔗 ИТОГО:..."
+    bw.spin_min_score.setValue(17)
+    app.processEvents()
+    self.assertLess(bw.batch_table.rowCount(), 5)
+    self.assertGreaterEqual(bw.batch_table.rowCount(), 2)
+    self.assertTrue(bw.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+    for r in range(1, bw.batch_table.rowCount()):
+     self.assertGreaterEqual(int(bw.batch_table.item(r, 9).text()), 17)
+
+    bw.btn_reset_filters.click()
+    app.processEvents()
+    self.assertEqual(bw.batch_table.rowCount(), 5)
+
+    carnica_idx = bw.combo_breed_filter.findText("Карника (Carnica)")
+    self.assertGreater(carnica_idx, 0)
+    bw.combo_breed_filter.setCurrentIndex(carnica_idx)
+    app.processEvents()
+    self.assertEqual(bw.batch_table.rowCount(), 2)
+    self.assertTrue(bw.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+    self.assertEqual(bw.batch_table.item(1, 8).text(), "Карника (Carnica)")
+
+    bw.btn_reset_filters.click()
+    app.processEvents()
+    self.assertEqual(bw.batch_table.rowCount(), 5)
+
+    # 4. export_batch_to_excel: 13 колонок + 3 итоговые строки Ср./Мин./Макс. + числовые типы
+    xlsx_path = bw.export_batch_to_excel(tmp / "batch.xlsx")
+    self.assertTrue(xlsx_path.exists())
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+     ws = wb["Сводная таблица"]
+     self.assertEqual(ws.max_column, 13)
+     headers = [ws.cell(1, c).value for c in range(1, 14)]
+     self.assertEqual(headers[10], "ММ п%")
+     self.assertEqual(headers[11], "ММ Б (из 18)")
+     self.assertEqual(headers[12], "Пригодность")
+
+     # 1 заголовок + 1 merged + 4 семьи + 3 итоговые строки = 9 строк
+     self.assertEqual(ws.max_row, 9)
+     self.assertEqual(ws.cell(7, 1).value, "Ср.")
+     self.assertEqual(ws.cell(8, 1).value, "Мин.")
+     self.assertEqual(ws.cell(9, 1).value, "Макс.")
+
+     # Проверяем числовые типы в ячейках данных и итогов
+     for col_idx in (2, 3, 10, 12):
+      val = ws.cell(3, col_idx).value
+      self.assertIsInstance(val, int)
+      self.assertNotIsInstance(val, bool)
+     for col_idx in (4, 5, 6, 7, 8, 11):
+      val = ws.cell(3, col_idx).value
+      self.assertIsInstance(val, (int, float))
+     for sum_row in (7, 8, 9):
+      for col_idx in (2, 3, 4, 5, 6, 7, 8, 10, 11, 12):
+       val = ws.cell(sum_row, col_idx).value
+       self.assertIsInstance(val, (int, float))
+     self.assertEqual(ws.cell(8, 10).value, min(initial_scores))
+     self.assertEqual(ws.cell(9, 10).value, max(initial_scores))
+    finally:
+     wb.close()
+
+    # 5. export_summary_to_png: валидный PNG > 20 KB
+    png_path = bw.export_summary_to_png(tmp / "summary.png", dpi=200)
+    self.assertTrue(png_path.exists())
+    self.assertGreater(png_path.stat().st_size, 20_000)
+    self.assertEqual(png_path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+    with Image.open(png_path) as im_sum:
+     self.assertEqual(im_sum.format, "PNG")
+     self.assertGreater(im_sum.width, 1000)
+     self.assertGreater(im_sum.height, 800)
+   finally:
+    bw.close()
 
 if __name__=='__main__':
  unittest.main()

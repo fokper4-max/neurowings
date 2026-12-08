@@ -12,7 +12,7 @@ import json
 import re
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, List, Tuple
 from urllib.parse import urlparse
 
@@ -54,6 +54,12 @@ from ..core.image_split import (
 )
 from ..core.project_io import save_project, load_project
 from ..core.tps_io import load_tps_into_image, save_tps_from_image
+from ..core.aek_io import (
+    parse_aek_file,
+    load_aek_into_image,
+    save_aek_from_image,
+    save_aek_from_wings,
+)
 from ..core.pdf_passport import generate_pdf_passport
 from ..core.hardware_profiler import HardwareProfiler, POWER_MODES
 
@@ -670,6 +676,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction("💾 Сохранить TPS", self._save_current, "Ctrl+S")
         file_menu.addAction("💾 Сохранить все TPS", self._save_all)
         file_menu.addSeparator()
+        self.act_import_aek = file_menu.addAction(
+            "📂 Импорт разметки .aek (Порода пчел)...",
+            self._import_aek_action,
+        )
+        self.act_export_aek = file_menu.addAction(
+            "💾 Экспорт в .aek (Порода пчел)...",
+            self._export_aek_action,
+        )
+        file_menu.addSeparator()
         file_menu.addAction("📄 Сохранить PDF-Паспорт семьи...", self._export_pdf, "Ctrl+P")
         file_menu.addAction("📊 Экспорт в Excel...", self._export_excel)
         file_menu.addSeparator()
@@ -969,7 +984,11 @@ class MainWindow(QMainWindow):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 p = Path(url.toLocalFile())
-                if p.is_dir() or p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS or p.suffix.lower() == ".tps":
+                if (
+                    p.is_dir()
+                    or p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
+                    or p.suffix.lower() in (".tps", ".aek")
+                ):
                     event.acceptProposedAction()
                     return
         event.ignore()
@@ -988,9 +1007,12 @@ class MainWindow(QMainWindow):
             return
 
         img_files = []
+        aek_files = []
         for p in paths:
             if p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS and p.exists():
                 img_files.append(p)
+            elif p.suffix.lower() == ".aek" and p.exists():
+                aek_files.append(p)
             elif p.suffix.lower() == ".tps" and p.exists():
                 for ext in ALLOWED_IMAGE_EXTENSIONS:
                     cand = p.with_suffix(ext)
@@ -1003,6 +1025,9 @@ class MainWindow(QMainWindow):
                         break
         if img_files:
             self._load_file_paths(img_files)
+        for aek_p in aek_files:
+            self.import_aek_file(aek_p, interactive=True)
+        if img_files or aek_files:
             event.acceptProposedAction()
 
     def _on_tab_changed(self, index):
@@ -1024,6 +1049,7 @@ class MainWindow(QMainWindow):
 
         current_w = self.tab_widget.widget(index)
         if current_w is self.graphs_widget:
+            self._sync_graphs_export_context()
             self.graphs_widget.flush_pending()
         elif current_w is self.global_interpretation_widget:
             self._update_global_interpretation(force=True)
@@ -1832,11 +1858,6 @@ class MainWindow(QMainWindow):
 
         self.current_image = self.images[path]
 
-        tiles, orig_w, orig_h, sx, sy = read_display_tiles(self.current_image.path)
-        self.current_image.width = orig_w
-        self.current_image.height = orig_h
-        self._current_display_is_proxy = (sx > 1.001 or sy > 1.001)
-
         self._cancel_adding()
         self.split_regions.clear()
         self.split_region_items.clear()
@@ -1850,6 +1871,36 @@ class MainWindow(QMainWindow):
         self.bbox_items.clear()
         self.measurement_lines.clear()
         self.scene.clear()
+
+        if self.current_image.path.suffix.lower() == ".aek":
+            self._current_display_is_proxy = False
+            text_item = QGraphicsTextItem()
+            text_item.setHtml(
+                "<div style='background-color:#ffffff; border:2px dashed #74c0fc; border-radius:12px; "
+                "padding:24px; text-align:center; color:#1864ab; font-family:Arial;'>"
+                f"<h3 style='margin:0 0 10px 0;'>📂 {html.escape(self.current_image.path.name)}</h3>"
+                "<p style='font-size:14px; color:#222222; margin:0;'>"
+                "Проба импортирована из .aek (только координаты крыльев, без изображения скана). "
+                "Результаты доступны во вкладках «Анализ», «Графики» и «Интерпретация»."
+                "</p></div>"
+            )
+            text_item.setTextWidth(620)
+            self.scene.addItem(text_item)
+            self.scene.setSceneRect(text_item.boundingRect().adjusted(-40, -40, 40, 40))
+
+            self._update_split_bar_counter()
+            if any(getattr(w, "analysis", None) is None for w in self.current_image.wings):
+                self.current_image.analyze_all_wings()
+            self._update_display()
+            self.view.fit_in_view()
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            return
+
+        tiles, orig_w, orig_h, sx, sy = read_display_tiles(self.current_image.path)
+        self.current_image.width = orig_w
+        self.current_image.height = orig_h
+        self._current_display_is_proxy = (sx > 1.001 or sy > 1.001)
 
         for x_orig, y_orig, pm in tiles:
             pm_item = QGraphicsPixmapItem(pm)
@@ -1866,7 +1917,14 @@ class MainWindow(QMainWindow):
 
         self._update_split_bar_counter()
 
-        self.current_image.analyze_all_wings()
+        preserve_aek_subpixel = (
+            getattr(self.current_image, "_aek_imported", False)
+            and not self.current_image.is_modified
+            and bool(self.current_image.wings)
+            and all(getattr(w, "analysis", None) is not None for w in self.current_image.wings)
+        )
+        if not preserve_aek_subpixel:
+            self.current_image.analyze_all_wings()
 
         self._update_display()
         self.view.fit_in_view()
@@ -1889,6 +1947,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Сначала откройте и выберите изображение в списке слева")
             return
         img_path = Path(self.current_image.path)
+        if img_path.suffix.lower() == ".aek":
+            self.statusBar().showMessage("Поворот недоступен для файла .aek без изображения скана")
+            return
         if not img_path.exists():
             return
         if mode not in ("ccw90", "cw90", "rot180", "fliph"):
@@ -2579,6 +2640,16 @@ class MainWindow(QMainWindow):
                 pass
         self.measurement_lines.clear()
 
+        if self.current_image.path.suffix.lower() == ".aek" and self.pixmap_item is None:
+            self._update_wings_table()
+            self.lbl_filename.setText(f"Файл: {self.current_image.path.name}")
+            self.lbl_size.setText("без скана (.aek)")
+            total_wings = len(self.current_image.wings)
+            enabled_wings = [w for w in self.current_image.wings if getattr(w, "is_enabled", True)]
+            identified = sum(1 for w in enabled_wings if w.analysis and w.analysis.is_identified)
+            self.lbl_wings_count.setText(f"Крыльев: {len(enabled_wings)}/{total_wings} (✓{identified})")
+            return
+
         # Размер точек строго соответствует настройке (по умолчанию radius=1 px -> диаметр 2 px),
         # чтобы точки не перекрывали перекрестья жилок крыла.
         # Для длинных лент (например, 1944x39375) масштаб подписи [1]..[N] считаем по меньшей стороне
@@ -2831,6 +2902,8 @@ class MainWindow(QMainWindow):
             pt_item.set_selected(False)
 
         if row < len(self.current_image.wings):
+            if self.current_image.path.suffix.lower() == ".aek" and self.pixmap_item is None:
+                return
             for pt_item in self.point_items:
                 if pt_item.wing_idx == row and pt_item.global_idx >= 0:
                     pt_item.set_selected(True)
@@ -3396,6 +3469,10 @@ class MainWindow(QMainWindow):
         if getattr(self, 'split_worker', None) and self.split_worker.isRunning():
             self.statusBar().showMessage('Дождитесь завершения нарезки скана (Ножницы)')
             return
+        paths = [Path(p) for p in paths if Path(p).suffix.lower() != ".aek"]
+        if not paths:
+            self.statusBar().showMessage("Файл .aek уже содержит координаты крыльев (без изображения скана)")
+            return
         if any(self.images[str(p)].wings for p in paths if str(p) in self.images):
             if QMessageBox.question(
                 self,
@@ -3801,16 +3878,44 @@ class MainWindow(QMainWindow):
         }
         return wings, meta
 
+    def _sync_graphs_export_context(self, meta: Optional[dict] = None):
+        """Передать в GraphsWidget папку сохранения и имя пробы по умолчанию для экспорта PNG."""
+        if not hasattr(self, "graphs_widget") or not hasattr(self.graphs_widget, "set_export_context"):
+            return
+        if self.single_wing_mode:
+            if not isinstance(meta, dict):
+                saved_custom = self._merged_colony_custom_name
+                _, meta = self._collect_merged_colony()
+                if saved_custom and not self._merged_colony_custom_name:
+                    self._merged_colony_custom_name = saved_custom
+            save_dir = meta.get("default_dir") or self.current_folder
+            sample_name = self._merged_colony_custom_name or meta.get("sample_name") or "Семья"
+            self.graphs_widget.set_export_context(save_dir, sample_name)
+        else:
+            if self.current_image and getattr(self.current_image, "path", None):
+                self.graphs_widget.set_export_context(
+                    self.current_image.path.parent,
+                    self.current_image.path.stem,
+                )
+            else:
+                self.graphs_widget.set_export_context(self.current_folder, "")
+
     def _on_merged_name_changed(self, name: str):
-        """Синхронизировать отредактированное название объединённой семьи с интерпретацией и сводной таблицей."""
+        """Синхронизировать отредактированное название объединённой семьи с интерпретацией, графиками и сводной таблицей."""
         cleaned = (name or "").strip()
         self._merged_colony_custom_name = cleaned
+        meta = None
+        if self.single_wing_mode:
+            saved_custom = self._merged_colony_custom_name
+            _, meta = self._collect_merged_colony()
+            if saved_custom and not self._merged_colony_custom_name:
+                self._merged_colony_custom_name = saved_custom
         if hasattr(self.interpretation_widget, "set_merged_sample_name"):
             effective_name = cleaned
-            if not effective_name and self.single_wing_mode:
-                _, meta = self._collect_merged_colony()
+            if not effective_name and isinstance(meta, dict):
                 effective_name = meta.get("sample_name", "")
             self.interpretation_widget.set_merged_sample_name(effective_name)
+        self._sync_graphs_export_context(meta=meta)
         self._update_batch_widget()
 
     def _collect_all_wings(self):
@@ -3839,6 +3944,7 @@ class MainWindow(QMainWindow):
         """Обновить анализ и графики с учётом режима объединения в 1 семью."""
         if self.single_wing_mode:
             agg_wings, meta = self._collect_merged_colony()
+            self._sync_graphs_export_context(meta=meta)
             try:
                 self.analysis_widget.update_statistics(
                     agg_wings if agg_wings else [],
@@ -3851,6 +3957,7 @@ class MainWindow(QMainWindow):
                     target_breed=self.target_breed,
                 )
         else:
+            self._sync_graphs_export_context(meta=None)
             try:
                 self.analysis_widget.update_statistics(
                     self.current_image,
@@ -3948,6 +4055,8 @@ class MainWindow(QMainWindow):
         """Автоматически синхронизировать .tps файл на диске после распознавания или редактирования точек."""
         target = img_data or self.current_image
         if not target or not target.path:
+            return False
+        if target.path.suffix.lower() == ".aek":
             return False
         tps_existing = self._find_tps_for_image(target.path)
         if not target.path.exists() and tps_existing is None:
@@ -4058,6 +4167,419 @@ class MainWindow(QMainWindow):
         if not self.current_image and not self.single_wing_mode:
             return
         self.analysis_widget._export_to_excel()
+
+    @staticmethod
+    def _sanitize_aek_filename(name: str, fallback: str = "Семья") -> str:
+        """Очистить строку для безопасного использования в имени файла .aek."""
+        cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+        return cleaned or fallback
+
+    @staticmethod
+    def _resolve_aek_image_path(aek_path: Path, raw_l1: str) -> Optional[Path]:
+        """Найти исходное изображение скана по строке L1 из файла .aek."""
+        l1 = (raw_l1 or "").strip().strip('"').strip("'")
+        if not l1:
+            return None
+
+        # 1. Пробуем точный путь L1 (абсолютный или относительный к папке .aek)
+        candidates: List[Path] = [Path(l1)]
+        if not Path(l1).is_absolute():
+            candidates.append(aek_path.parent / l1)
+        for cand in candidates:
+            try:
+                if cand.is_file() and cand.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+                    return cand
+            except OSError:
+                continue
+
+        # 2. Пробуем файл с тем же именем рядом с .aek (учитываем Windows-пути на POSIX)
+        l1_name = PureWindowsPath(l1).name
+        if l1_name:
+            sibling = aek_path.parent / l1_name
+            try:
+                if sibling.is_file() and sibling.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS:
+                    return sibling
+            except OSError:
+                pass
+            target_cf = l1_name.casefold()
+            try:
+                for entry in aek_path.parent.iterdir():
+                    if (
+                        entry.is_file()
+                        and entry.name.casefold() == target_cf
+                        and entry.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
+                    ):
+                        return entry
+            except OSError:
+                pass
+
+        return None
+
+    def _find_existing_image_key(self, target_path: Path) -> Optional[str]:
+        """Найти ключ уже загруженного в self.images файла по точному или каноническому пути."""
+        exact = str(target_path)
+        if exact in self.images:
+            return exact
+        try:
+            target_res = str(target_path.resolve())
+        except OSError:
+            return None
+        for key in self.images:
+            try:
+                if str(Path(key).resolve()) == target_res:
+                    return key
+            except OSError:
+                continue
+        return None
+
+    def _select_file_list_path(self, path_str: str) -> bool:
+        """Выбрать строку в self.file_list по пути без лишнего срабатывания сигналов."""
+        self.file_list.blockSignals(True)
+        try:
+            for row in range(self.file_list.count()):
+                it = self.file_list.item(row)
+                if it is not None and str(it.data(Qt.UserRole)) == path_str:
+                    self.file_list.setCurrentRow(row)
+                    return True
+        finally:
+            self.file_list.blockSignals(False)
+        return False
+
+    def import_aek_file(
+        self,
+        aek_path: Path,
+        attach_to_current: bool = False,
+        interactive: bool = False,
+    ) -> bool:
+        """
+        Импортировать файл разметки .aek (программа «Порода пчел 1.0.2»).
+
+        Порядок поиска изображения:
+        1) точный путь L1 из файла .aek;
+        2) файл с тем же именем рядом с .aek;
+        3) привязка к текущему открытому скану (если attach_to_current=True или подтверждено в диалоге);
+        4) автономный импорт только координат .aek (width=0, height=0) с переключением на вкладку анализа.
+        """
+        aek_path = Path(aek_path)
+        if not aek_path.is_file():
+            if interactive:
+                QMessageBox.warning(self, "Импорт .aek", f"Файл не найден:\n{aek_path}")
+            return False
+
+        try:
+            parsed = parse_aek_file(aek_path)
+        except Exception as exc:
+            if interactive:
+                QMessageBox.critical(
+                    self,
+                    "Ошибка импорта .aek",
+                    f"Не удалось прочитать файл «{aek_path.name}»:\n{exc}",
+                )
+            return False
+
+        raw_l1 = str((parsed or {}).get("image_path") or "").strip()
+        found_img = self._resolve_aek_image_path(aek_path, raw_l1)
+
+        # Случай 1: исходное изображение найдено на диске
+        if found_img is not None:
+            existing_key = self._find_existing_image_key(found_img)
+            if existing_key is None:
+                added = self._append_image_paths(
+                    [found_img],
+                    check_new=bool(self._get_checked_file_paths()),
+                )
+                target_key = added[0] if added else str(found_img)
+            else:
+                target_key = existing_key
+
+            self._select_file_list_path(target_key)
+            if self.current_image is None or str(self.current_image.path) != target_key or self.pixmap_item is None:
+                self._load_current_image()
+
+            img_data = self.images.get(target_key) or self.current_image
+            if img_data is None:
+                return False
+
+            try:
+                wings_loaded = load_aek_into_image(aek_path, img_data)
+            except Exception as exc:
+                if interactive:
+                    QMessageBox.critical(
+                        self,
+                        "Ошибка импорта .aek",
+                        f"Не удалось загрузить координаты из «{aek_path.name}»:\n{exc}",
+                    )
+                return False
+
+            img_data._aek_imported = True
+            img_data.is_processed = True
+            img_data.is_modified = False
+            self.current_image = img_data
+
+            self._refresh_file_list_labels()
+            self._update_display()
+            self.view.fit_in_view()
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            self._update_batch_widget()
+            self.statusBar().showMessage(
+                f"📂 Импортировано .aek ({wings_loaded} крыл.) -> {img_data.path.name}"
+            )
+            return True
+
+        # Случай 2: скан из L1 не найден, но уже открыто реальное изображение
+        can_attach_current = (
+            self.current_image is not None
+            and self.current_image.path.suffix.lower() != ".aek"
+        )
+        should_attach = False
+        if can_attach_current:
+            if attach_to_current:
+                should_attach = True
+            elif interactive:
+                l1_label = PureWindowsPath(raw_l1).name if raw_l1 else "не указан"
+                reply = QMessageBox.question(
+                    self,
+                    "Исходный скан не найден",
+                    f"Изображение «{l1_label}» из файла «{aek_path.name}» не найдено на диске.\n\n"
+                    f"Привязать разметку к текущему открытому скану «{self.current_image.path.name}»?\n\n"
+                    "• «Да» - наложить координаты крыльев на текущее изображение.\n"
+                    "• «Нет» - импортировать только координаты .aek без картинки (анализ, графики и интерпретация будут доступны).",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                    QMessageBox.Yes,
+                )
+                if reply == QMessageBox.Cancel:
+                    return False
+                should_attach = (reply == QMessageBox.Yes)
+
+        if should_attach and self.current_image is not None:
+            img_data = self.current_image
+            try:
+                wings_loaded = load_aek_into_image(aek_path, img_data)
+            except Exception as exc:
+                if interactive:
+                    QMessageBox.critical(
+                        self,
+                        "Ошибка импорта .aek",
+                        f"Не удалось загрузить координаты из «{aek_path.name}»:\n{exc}",
+                    )
+                return False
+
+            img_data._aek_imported = True
+            img_data.is_processed = True
+            img_data.is_modified = False
+
+            self._refresh_file_list_labels()
+            self._update_display()
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            self._update_batch_widget()
+            self.statusBar().showMessage(
+                f"📂 Импортировано .aek ({wings_loaded} крыл.) -> {img_data.path.name}"
+            )
+            return True
+
+        # Случай 3: автономный импорт только координат .aek (без изображения скана)
+        img_data = ImageData(path=aek_path, width=0, height=0)
+        try:
+            wings_loaded = load_aek_into_image(aek_path, img_data)
+        except Exception as exc:
+            if interactive:
+                QMessageBox.critical(
+                    self,
+                    "Ошибка импорта .aek",
+                    f"Не удалось загрузить координаты из «{aek_path.name}»:\n{exc}",
+                )
+            return False
+
+        img_data._aek_imported = True
+        img_data.is_processed = True
+        img_data.is_modified = False
+
+        path_str = str(aek_path)
+        existing_key = self._find_existing_image_key(aek_path)
+        if existing_key is not None:
+            path_str = existing_key
+        self.images[path_str] = img_data
+
+        found_row = -1
+        for row in range(self.file_list.count()):
+            it = self.file_list.item(row)
+            if it is not None and str(it.data(Qt.UserRole)) == path_str:
+                found_row = row
+                break
+
+        check_new = bool(self._get_checked_file_paths())
+        self.file_list.blockSignals(True)
+        try:
+            if found_row < 0:
+                mark = "✓" if img_data.wings else "○"
+                item = QListWidgetItem(f"{mark} {self.file_list.count() + 1}) {aek_path.name}")
+                item.setData(Qt.UserRole, path_str)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if check_new else Qt.Unchecked)
+                self.file_list.addItem(item)
+                found_row = self.file_list.count() - 1
+            self.file_list.setCurrentRow(found_row)
+        finally:
+            self.file_list.blockSignals(False)
+
+        self._last_checked_paths = tuple(self._get_checked_file_paths())
+        self._merged_colony_custom_name = ""
+        self._refresh_file_list_labels()
+        self._load_current_image()
+        self._update_batch_widget()
+
+        analysis_idx = self.tab_widget.indexOf(self.analysis_widget)
+        if analysis_idx >= 0:
+            self.tab_widget.setCurrentIndex(analysis_idx)
+
+        self.statusBar().showMessage(
+            f"📂 Импортировано .aek ({wings_loaded} крыл., без изображения скана): {aek_path.name}"
+        )
+        return True
+
+    def _import_aek_action(self):
+        """Открыть диалог импорта разметки .aek (программа «Порода пчел 1.0.2»)."""
+        start_dir = str(self.current_folder or Path.home())
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Импорт разметки .aek (Порода пчел)",
+            start_dir,
+            "Файлы разметки Порода пчел (*.aek *.AEK);;Все файлы (*.*)",
+        )
+        if not file_path:
+            return
+        aek_path = Path(file_path)
+        self.current_folder = aek_path.parent
+        ok = self.import_aek_file(aek_path, interactive=True)
+        if ok and self.current_image is not None:
+            wings_cnt = len(self.current_image.wings)
+            has_scan = self.current_image.path.suffix.lower() != ".aek"
+            details = (
+                f"Привязано изображение скана: {self.current_image.path.name}"
+                if has_scan
+                else "Импортированы только координаты крыльев (без изображения скана).\n"
+                     "Результаты открыты во вкладке «📊 Анализ результатов»."
+            )
+            QMessageBox.information(
+                self,
+                "Импорт .aek завершён",
+                f"Файл «{aek_path.name}» успешно импортирован.\n"
+                f"Загружено крыльев: {wings_cnt}.\n\n"
+                f"{details}",
+            )
+
+    def _export_aek_action(self):
+        """Экспорт разметки в формат .aek (программа «Порода пчел 1.0.2»)."""
+        if self.single_wing_mode:
+            agg_wings, meta = self._collect_merged_colony()
+            enabled_wings = [w for w in agg_wings if getattr(w, "is_enabled", True)]
+            if not enabled_wings:
+                QMessageBox.warning(
+                    self,
+                    "Экспорт в .aek",
+                    "Нет распознанных крыльев для экспорта в .aek.\n"
+                    "Откройте сканы и выполните распознавание крыльев.",
+                )
+                return
+
+            default_dir = meta.get("default_dir") or self.current_folder or Path.home()
+            sample_name = self._merged_colony_custom_name or meta.get("sample_name") or "Семья"
+            safe_name = self._sanitize_aek_filename(sample_name, fallback="Семья")
+            default_path = Path(default_dir) / f"{safe_name}.aek"
+
+            out_str, _ = QFileDialog.getSaveFileName(
+                self,
+                "Экспорт объединённой семьи в .aek (Порода пчел)",
+                str(default_path),
+                "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
+            )
+            if not out_str:
+                return
+            out_path = Path(out_str)
+            if out_path.suffix.lower() != ".aek":
+                out_path = out_path.with_suffix(".aek")
+
+            source_paths = meta.get("source_paths") or []
+            image_ref = str(source_paths[0]) if source_paths else sample_name
+            try:
+                save_aek_from_wings(
+                    wings=enabled_wings,
+                    image_path_str=image_ref,
+                    width=int(meta.get("ref_width", 0) or 0),
+                    height=int(meta.get("ref_height", 0) or 0),
+                    aek_path=out_path,
+                )
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "Ошибка экспорта в .aek",
+                    f"Не удалось сохранить файл «{out_path.name}»:\n{exc}",
+                )
+                return
+
+            self.statusBar().showMessage(f"💾 Экспортировано в .aek: {out_path.name}")
+            QMessageBox.information(
+                self,
+                "Экспорт в .aek завершён",
+                f"Разметка объединённой семьи «{sample_name}» сохранена в формате программы «Порода пчел 1.0.2».\n\n"
+                f"Файл: {out_path}\n"
+                f"Крыльев экспортировано: {len(enabled_wings)}.",
+            )
+            return
+
+        if not self.current_image or not self.current_image.wings:
+            QMessageBox.warning(
+                self,
+                "Экспорт в .aek",
+                "Нет распознанных крыльев для экспорта в .aek.\n"
+                "Откройте скан и нажмите «⚡ Обработать».",
+            )
+            return
+
+        enabled_wings = [w for w in self.current_image.wings if getattr(w, "is_enabled", True)]
+        if not enabled_wings:
+            QMessageBox.warning(
+                self,
+                "Экспорт в .aek",
+                "Все крылья на текущем файле отключены (сняты галочки в списке справа).\n"
+                "Включите хотя бы одно крыло для экспорта в .aek.",
+            )
+            return
+
+        default_path = self.current_image.path.with_suffix(".aek")
+        out_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Экспорт разметки в .aek (Порода пчел)",
+            str(default_path),
+            "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
+        )
+        if not out_str:
+            return
+        out_path = Path(out_str)
+        if out_path.suffix.lower() != ".aek":
+            out_path = out_path.with_suffix(".aek")
+
+        try:
+            save_aek_from_image(self.current_image, out_path)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Ошибка экспорта в .aek",
+                f"Не удалось сохранить файл «{out_path.name}»:\n{exc}",
+            )
+            return
+
+        self.statusBar().showMessage(f"💾 Экспортировано в .aek: {out_path.name}")
+        QMessageBox.information(
+            self,
+            "Экспорт в .aek завершён",
+            f"Разметка файла «{self.current_image.path.name}» сохранена в формате программы «Порода пчел 1.0.2».\n\n"
+            f"Файл: {out_path}\n"
+            f"Крыльев экспортировано: {len(enabled_wings)}.",
+        )
 
     def _fit_view(self):
         self.view.fit_in_view()

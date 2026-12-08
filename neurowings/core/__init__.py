@@ -39,6 +39,10 @@ from .data_models import (
     WingPoint, BBox, Wing, ImageData, EditMode
 )
 
+from .aek_io import (
+    parse_aek_file, load_aek_into_image, save_aek_from_image, save_aek_from_wings
+)
+
 from .colony_analysis import (
     ColonyAnalysisService, ColonyAnalysisResult, analyze_colony
 )
@@ -85,6 +89,8 @@ __all__ = [
     'get_breed_scores', 'calculate_breed_probability',
     # data_models
     'WingPoint', 'BBox', 'Wing', 'ImageData', 'EditMode',
+    # aek_io
+    'parse_aek_file', 'load_aek_into_image', 'save_aek_from_image', 'save_aek_from_wings',
     # colony_analysis
     'ColonyAnalysisService', 'ColonyAnalysisResult', 'analyze_colony',
     # hardware_profiler

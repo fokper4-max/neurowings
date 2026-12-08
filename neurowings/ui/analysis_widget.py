@@ -27,6 +27,118 @@ from ..core.colony_analysis import ColonyAnalysisService, analyze_colony
 from ..core.pdf_passport import generate_pdf_passport
 
 
+# Мягкая светофорная палитра для ячеек analysis_table: ключ -> (цвет фона, цвет текста)
+TRAFFIC_LIGHT_STYLES = {
+    "green": ("#d3f9d8", "#1b5e20"),
+    "yellow": ("#fff9db", "#7c4d00"),
+    "orange": ("#ffe8cc", "#b34700"),
+    "red": ("#ffe3e3", "#a61e1e"),
+    "gray": ("#f1f3f5", "#495057"),
+}
+
+
+def _verdict_tier_info(total_score: int, identified: int) -> dict:
+    """Определить категорию и визуальное оформление плашки итогового вердикта."""
+    if identified <= 0 or total_score < 5:
+        return {
+            "level": "unfit",
+            "status_color": "red",
+            "bg": "#fff5f5",
+            "border": "#fa5252",
+            "title_fg": "#a61e1e",
+            "badge_bg": "#ffe3e3",
+            "badge_fg": "#a61e1e",
+            "title": "🔴 НЕ ПРИГОДНА для вывода маток",
+        }
+    if total_score >= 17:
+        return {
+            "level": "elite",
+            "status_color": "green",
+            "bg": "#d3f9d8",
+            "border": "#2f9e44",
+            "title_fg": "#1b5e20",
+            "badge_bg": "#b2f2bb",
+            "badge_fg": "#1b5e20",
+            "title": "🏆 ЭЛИТА (родоначальница линии)",
+        }
+    if total_score >= 15:
+        return {
+            "level": "reproducer",
+            "status_color": "green",
+            "bg": "#ebfbee",
+            "border": "#40c057",
+            "title_fg": "#2b8a3e",
+            "badge_bg": "#d3f9d8",
+            "badge_fg": "#1b5e20",
+            "title": "✅ РЕПРОДУКТОР (вывод племенных маток)",
+        }
+    if total_score >= 10:
+        return {
+            "level": "selection",
+            "status_color": "yellow",
+            "bg": "#fff9db",
+            "border": "#f59f00",
+            "title_fg": "#7c4d00",
+            "badge_bg": "#ffec99",
+            "badge_fg": "#7c4d00",
+            "title": "🟡 СЕЛЕКЦИЯ (пригодна для дальнейшей селекции)",
+        }
+    return {
+        "level": "utility",
+        "status_color": "orange",
+        "bg": "#fff4e6",
+        "border": "#fd7e14",
+        "title_fg": "#b34700",
+        "badge_bg": "#ffe8cc",
+        "badge_fg": "#b34700",
+        "title": "🟠 ПОЛЬЗОВАТЕЛЬНАЯ (вывод маток себе и друзьям)",
+    }
+
+
+def _penalty_status_color(penalty: int, total: int) -> str:
+    """Цвет светофора для штрафа за неидентифицированные крылья."""
+    if total <= 0:
+        return "gray"
+    if penalty == 0:
+        return "green"
+    if penalty >= -2:
+        return "orange"
+    return "red"
+
+
+def _breed_score_status_color(breed_score: int) -> str:
+    """Цвет светофора для баллов вероятностного соответствия породе."""
+    if breed_score >= 4:
+        return "green"
+    if breed_score in (2, 3):
+        return "yellow"
+    if breed_score in (0, 1):
+        return "orange"
+    return "red"
+
+
+def _integrity_status_color(integrity_label: str, score: int) -> str:
+    """Цвет светофора для целостности семьи по CI / HI."""
+    if not integrity_label or integrity_label == "нет данных":
+        return "gray"
+    if score >= 2:
+        return "green"
+    if score == 1:
+        return "yellow"
+    return "red"
+
+
+def _hybrid_status_color(hyb_score: int) -> str:
+    """Цвет светофора для степени чистопородности (гибридизации)."""
+    if hyb_score >= 3:
+        return "green"
+    if hyb_score == 2:
+        return "yellow"
+    if hyb_score == 1:
+        return "orange"
+    return "red"
+
+
 def _plural_files(n: int) -> str:
     """Склонение слова «файл» для русского языка (1 файл, 2-4 файла, 5-20 файлов)."""
     n_abs = abs(int(n))
@@ -145,6 +257,7 @@ class AnalysisWidget(QWidget):
         self.graphs_widget = None
         self.save_tps_callback = None
         self.target_breed = "auto"
+        self.mating_mode = "purebred"
         self.last_result = None
         self._setup_ui()
 
@@ -225,17 +338,52 @@ class AnalysisWidget(QWidget):
         self.aggregate_banner.setVisible(False)
         main_layout.addWidget(self.aggregate_banner)
 
+        # Крупная наглядная цветная плашка итогового вердикта (между aggregate_banner и analysis_table)
+        self.verdict_banner = QFrame()
+        self.verdict_banner.setObjectName("verdictBanner")
+        verdict_layout = QVBoxLayout(self.verdict_banner)
+        verdict_layout.setContentsMargins(14, 10, 14, 10)
+        verdict_layout.setSpacing(6)
+
+        verdict_top_row = QHBoxLayout()
+        verdict_top_row.setSpacing(10)
+
+        self.lbl_verdict_title = QLabel("")
+        self.lbl_verdict_title.setWordWrap(True)
+        verdict_top_row.addWidget(self.lbl_verdict_title, 1)
+
+        self.lbl_verdict_score = QLabel("")
+        self.lbl_verdict_score.setAlignment(Qt.AlignCenter)
+        verdict_top_row.addWidget(self.lbl_verdict_score, 0, Qt.AlignRight | Qt.AlignVCenter)
+        verdict_layout.addLayout(verdict_top_row)
+
+        self.lbl_verdict_breed = QLabel("")
+        self.lbl_verdict_breed.setWordWrap(True)
+        verdict_layout.addWidget(self.lbl_verdict_breed)
+
+        self.lbl_verdict_recommendation = QLabel("")
+        self.lbl_verdict_recommendation.setWordWrap(True)
+        verdict_layout.addWidget(self.lbl_verdict_recommendation)
+
+        self.verdict_banner.setVisible(False)
+        main_layout.addWidget(self.verdict_banner)
+
         self.analysis_table = QTableWidget()
-        self.analysis_table.setColumnCount(4)
-        self.analysis_table.setHorizontalHeaderLabels(["№", "Показатель", "Значение", "Баллы"])
-        self.analysis_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
-        self.analysis_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.analysis_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.analysis_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.analysis_table.setColumnWidth(0, 40)
+        self.analysis_table.setColumnCount(5)
+        self.analysis_table.setHorizontalHeaderLabels([
+            "№", "Показатель", "Значение", "Баллы", "Правило расчёта"
+        ])
+        analysis_header = self.analysis_table.horizontalHeader()
+        analysis_header.setSectionResizeMode(0, QHeaderView.Fixed)
+        analysis_header.setSectionResizeMode(1, QHeaderView.Stretch)
+        analysis_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        analysis_header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        analysis_header.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.analysis_table.setColumnWidth(0, 38)
         score_header_item = self.analysis_table.horizontalHeaderItem(3)
         if score_header_item is not None:
             score_header_item.setSizeHint(QSize(150, 0))
+        self.analysis_table.setWordWrap(True)
         self.analysis_table.setAlternatingRowColors(True)
         self.analysis_table.setStyleSheet("""
             QTableWidget { background-color: #ffffff; gridline-color: #dddddd; font-size: 12px; color: #1a1a1a; }
@@ -260,6 +408,50 @@ class AnalysisWidget(QWidget):
         self.results_table.cellClicked.connect(self._on_table_clicked)
         self.results_table.setMinimumHeight(350)
         main_layout.addWidget(self.results_table)
+
+        # Итоговый статистический мини-блок под results_table (не меняет rowCount results_table!)
+        self.results_stats_frame = QFrame()
+        self.results_stats_frame.setObjectName("resultsStatsFrame")
+        self.results_stats_frame.setStyleSheet("""
+            QFrame#resultsStatsFrame {
+                background-color: #f8f9fa;
+                border: 1px solid #ced4da;
+                border-radius: 6px;
+            }
+        """)
+        stats_layout = QVBoxLayout(self.results_stats_frame)
+        stats_layout.setContentsMargins(8, 6, 8, 6)
+        stats_layout.setSpacing(4)
+
+        self.lbl_results_stats_title = QLabel("📐 Сводная статистика по валидным крыльям (95% ДИ по Карташову)")
+        self.lbl_results_stats_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #2c5aa0;")
+        stats_layout.addWidget(self.lbl_results_stats_title)
+
+        self.results_stats_table = QTableWidget(4, 6)
+        self.results_stats_table.setHorizontalHeaderLabels([
+            "Показатель", "Среднее", "СКО (σ)", "Kvar %", "95% ДИ Мин", "95% ДИ Макс"
+        ])
+        self.results_stats_table.verticalHeader().setVisible(False)
+        self.results_stats_table.verticalHeader().setDefaultSectionSize(28)
+        self.results_stats_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.results_stats_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.results_stats_table.setAlternatingRowColors(True)
+        self.results_stats_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.results_stats_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        stats_header = self.results_stats_table.horizontalHeader()
+        stats_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        for col in range(1, 6):
+            stats_header.setSectionResizeMode(col, QHeaderView.Stretch)
+        self.results_stats_table.setStyleSheet("""
+            QTableWidget { background-color: #ffffff; gridline-color: #dee2e6; font-size: 12px; color: #1a1a1a; }
+            QTableWidget::item { padding: 3px 6px; }
+            QHeaderView::section { background-color: #e9ecef; color: #212529; font-weight: bold; padding: 4px 6px; }
+        """)
+        self.results_stats_table.setFixedHeight(146)
+        stats_layout.addWidget(self.results_stats_table)
+
+        self.results_stats_frame.setVisible(False)
+        main_layout.addWidget(self.results_stats_frame)
 
         main_layout.addStretch()
         scroll.setWidget(scroll_content)
@@ -359,7 +551,182 @@ class AnalysisWidget(QWidget):
 
         self.aggregate_banner.setVisible(True)
 
-    def _add_row(self, num, param, value, score=""):
+    def _update_verdict_banner(self, res):
+        """Показать или скрыть крупную цветную плашку итогового вердикта."""
+        if res is None or getattr(res, "total", 0) <= 0:
+            self.verdict_banner.setVisible(False)
+            return
+
+        tier = _verdict_tier_info(res.total_score, res.identified)
+        self.verdict_banner.setStyleSheet(f"""
+            QFrame#verdictBanner {{
+                background-color: {tier['bg']};
+                border: 2px solid {tier['border']};
+                border-radius: 8px;
+            }}
+        """)
+        self.lbl_verdict_title.setText(tier["title"])
+        self.lbl_verdict_title.setStyleSheet(
+            f"font-size: 15px; font-weight: bold; color: {tier['title_fg']}; background: transparent;"
+        )
+
+        max_score = getattr(res, "max_possible_score", 18)
+        self.lbl_verdict_score.setText(f"Балл: {res.total_score} из {max_score}")
+        self.lbl_verdict_score.setStyleSheet(
+            f"font-size: 13px; font-weight: bold; color: {tier['badge_fg']}; "
+            f"background-color: {tier['badge_bg']}; border: 1px solid {tier['border']}; "
+            f"border-radius: 6px; padding: 4px 10px;"
+        )
+
+        if res.dominant_breed:
+            if res.eval_breed and res.eval_breed != res.dominant_breed:
+                dom_pct = res.breed_probabilities.get(res.dominant_breed, 0.0) * 100.0
+                breed_line = (
+                    f"Превалирующая порода: {res.dominant_breed_ru} ({dom_pct:.1f}%) | "
+                    f"Оценка по заданной: {res.eval_breed_ru} ({res.breed_match_pct:.1f}%)"
+                )
+            else:
+                breed_line = f"Превалирующая порода: {res.dominant_breed_ru} ({res.breed_match_pct:.1f}%)"
+        else:
+            breed_line = "Превалирующая порода: Помесь / Бакфаст (вне стандарта) (0.0%)"
+
+        self.lbl_verdict_breed.setText(breed_line)
+        self.lbl_verdict_breed.setStyleSheet(
+            "font-size: 12px; font-weight: bold; color: #212529; background: transparent;"
+        )
+
+        recommendation = (getattr(res, "verdict_recommendation", "") or "").strip()
+        self.lbl_verdict_recommendation.setText(recommendation)
+        self.lbl_verdict_recommendation.setStyleSheet(
+            "font-size: 12px; color: #343a40; background: transparent;"
+        )
+        self.lbl_verdict_recommendation.setVisible(bool(recommendation))
+        self.verdict_banner.setVisible(True)
+
+    def _update_results_stats_footer(self, res):
+        """Заполнить или скрыть компактную сводную статистику под таблицей крыльев."""
+        if res is None or getattr(res, "valid_count", 0) <= 0:
+            self.results_stats_table.clearContents()
+            self.results_stats_frame.setVisible(False)
+            return
+
+        self.lbl_results_stats_title.setText(
+            f"📐 Сводная статистика по валидным крыльям: N = {res.valid_count} (95% ДИ по Карташову)"
+        )
+
+        rows_spec = [
+            ("Кубитальный индекс (CI)", res.ci, "ci"),
+            ("% Алпатова", res.alpatov, "alpatov"),
+            ("Дискоидальное смещение (DsA °)", res.dsa, "dsa"),
+            ("Гантельный индекс (HI)", res.hi, "hi"),
+        ]
+
+        bold_font = QFont("Arial", 11, QFont.Bold)
+        normal_font = QFont("Arial", 11)
+
+        for row_idx, (label, stat, kind) in enumerate(rows_spec):
+            values = getattr(stat, "values", None) or []
+            if values:
+                std_r = round(stat.std, 3)
+                ci95_lo = stat.mean - 1.96 * std_r
+                ci95_hi = stat.mean + 1.96 * std_r
+                if kind == "alpatov":
+                    mean_txt = f"{stat.mean:.1f}%"
+                    std_txt = f"{std_r:.2f}%"
+                    cv_txt = f"{stat.cv:.1f}%"
+                    lo_txt = f"{ci95_lo:.1f}%"
+                    hi_txt = f"{ci95_hi:.1f}%"
+                    actual_range = f"{stat.min_val:.1f}% .. {stat.max_val:.1f}%"
+                elif kind == "dsa":
+                    mean_txt = f"{stat.mean:+.3f}°"
+                    std_txt = f"{std_r:.3f}°"
+                    cv_txt = f"{stat.cv:.1f}%" if abs(stat.mean) >= 0.5 else "-"
+                    lo_txt = f"{ci95_lo:+.3f}°"
+                    hi_txt = f"{ci95_hi:+.3f}°"
+                    actual_range = f"{stat.min_val:+.3f}° .. {stat.max_val:+.3f}°"
+                else:
+                    mean_txt = f"{stat.mean:.3f}"
+                    std_txt = f"{std_r:.3f}"
+                    cv_txt = f"{stat.cv:.1f}%"
+                    lo_txt = f"{ci95_lo:.3f}"
+                    hi_txt = f"{ci95_hi:.3f}"
+                    actual_range = f"{stat.min_val:.3f} .. {stat.max_val:.3f}"
+
+                tooltip = (
+                    f"{label} (N = {len(values)})\n"
+                    f"Фактические Мин .. Макс по выборке: {actual_range}\n"
+                    f"95% ДИ (среднее ± 1.96 * round(СКО, 3)): {lo_txt} .. {hi_txt}"
+                )
+                if kind == "dsa" and abs(stat.mean) < 0.5:
+                    tooltip += f"\nKvar не выводится при |среднем| < 0.5° (расчётное: {stat.cv:.1f}%)"
+                cells = [label, mean_txt, std_txt, cv_txt, lo_txt, hi_txt]
+            else:
+                tooltip = f"{label}: нет валидных данных"
+                cells = [label, "-", "-", "-", "-", "-"]
+
+            for col_idx, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setToolTip(tooltip)
+                item.setForeground(QColor("#1a1a1a"))
+                if col_idx == 0:
+                    item.setFont(bold_font)
+                    item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                elif col_idx == 1:
+                    item.setFont(bold_font)
+                    item.setTextAlignment(Qt.AlignCenter)
+                else:
+                    item.setFont(normal_font)
+                    item.setTextAlignment(Qt.AlignCenter)
+                self.results_stats_table.setItem(row_idx, col_idx, item)
+
+        self.results_stats_frame.setVisible(True)
+
+    def _apply_analysis_row_decor(
+        self,
+        row: int,
+        item_param: QTableWidgetItem,
+        item_value: QTableWidgetItem,
+        item_score: QTableWidgetItem,
+        score,
+        rule: str = "",
+        status_color: Optional[str] = None,
+        tooltip: str = "",
+    ):
+        """Оформить 5-ю колонку правила, светофорную подсветку (col 2 и col 3) и подсказки."""
+        if status_color and status_color in TRAFFIC_LIGHT_STYLES:
+            bg_hex, fg_hex = TRAFFIC_LIGHT_STYLES[status_color]
+            bg_color = QColor(bg_hex)
+            fg_color = QColor(fg_hex)
+            item_value.setBackground(bg_color)
+            item_value.setForeground(fg_color)
+            if score != "":
+                item_score.setBackground(bg_color)
+                item_score.setForeground(fg_color)
+                item_score.setFont(QFont("Arial", 11, QFont.Bold))
+
+        item_rule = QTableWidgetItem(str(rule) if rule else "")
+        item_rule.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        item_rule.setForeground(QColor("#495057"))
+        item_rule.setFont(QFont("Arial", 10))
+        self.analysis_table.setItem(row, 4, item_rule)
+
+        tip_text = (tooltip or "").strip()
+        if tip_text:
+            for item in (item_param, item_value, item_score, item_rule):
+                item.setToolTip(tip_text)
+        elif rule:
+            item_rule.setToolTip(str(rule))
+
+    def _add_row(
+        self,
+        num,
+        param,
+        value,
+        score="",
+        rule: str = "",
+        status_color: Optional[str] = None,
+        tooltip: str = "",
+    ):
         row = self.analysis_table.rowCount()
         self.analysis_table.insertRow(row)
 
@@ -391,9 +758,28 @@ class AnalysisWidget(QWidget):
         else:
             item_score.setForeground(QColor("#444444"))
         self.analysis_table.setItem(row, 3, item_score)
+
+        self._apply_analysis_row_decor(
+            row,
+            item_param,
+            item_value,
+            item_score,
+            score,
+            rule=rule,
+            status_color=status_color,
+            tooltip=tooltip,
+        )
         return row
 
-    def _add_subrow(self, param, value, score=""):
+    def _add_subrow(
+        self,
+        param,
+        value,
+        score="",
+        rule: str = "",
+        status_color: Optional[str] = None,
+        tooltip: str = "",
+    ):
         row = self.analysis_table.rowCount()
         self.analysis_table.insertRow(row)
 
@@ -420,6 +806,17 @@ class AnalysisWidget(QWidget):
         else:
             item_score.setForeground(QColor("#444444"))
         self.analysis_table.setItem(row, 3, item_score)
+
+        self._apply_analysis_row_decor(
+            row,
+            item_param,
+            item_value,
+            item_score,
+            score,
+            rule=rule,
+            status_color=status_color,
+            tooltip=tooltip,
+        )
         return row
 
     @staticmethod
@@ -429,10 +826,23 @@ class AnalysisWidget(QWidget):
             return None
         return ColonyAnalysisService.analyze_image(image_data, target_breed=target_breed, reanalyze_wings=True)
 
-    def update_statistics(self, image_data, target_breed: str = None, aggregate_meta: Optional[dict] = None):
+    def update_statistics(
+        self,
+        image_data,
+        target_breed: str = None,
+        aggregate_meta: Optional[dict] = None,
+        mating_mode: Optional[str] = None,
+    ):
         """Обновить статистику для изображения или списка крыльев."""
         if target_breed is not None:
             self.target_breed = target_breed
+        if mating_mode is not None:
+            self.mating_mode = mating_mode
+        effective_mating_mode = self.mating_mode
+        if mating_mode is None and isinstance(aggregate_meta, dict) and aggregate_meta.get("mating_mode"):
+            effective_mating_mode = str(aggregate_meta.get("mating_mode"))
+        is_free_mated = (effective_mating_mode == "free_mated")
+
         self.current_data = image_data
         self.aggregate_mode = isinstance(image_data, list)
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
@@ -451,6 +861,8 @@ class AnalysisWidget(QWidget):
 
         if not image_data_obj or not wings_raw or len(wings_raw) == 0:
             self.last_result = None
+            self._update_verdict_banner(None)
+            self._update_results_stats_footer(None)
             self.results_table.setColumnCount(7)
             self.results_table.setHorizontalHeaderLabels([
                 "№", "Кубит. индекс", "% Алпатова", "Дискоид. смещ.",
@@ -468,53 +880,115 @@ class AnalysisWidget(QWidget):
             image_data_obj.wings,
             target_breed=self.target_breed,
             reanalyze_wings=False,
+            mating_mode=effective_mating_mode,
         )
         self.last_result = res
         if hasattr(image_data_obj, "analysis_results") and isinstance(image_data_obj.analysis_results, dict):
             image_data_obj.analysis_results.update(res.to_summary_dict())
 
-        # Заполняем таблицу анализа
+        # Обновляем крупную цветную плашку вердикта над analysis_table
+        self._update_verdict_banner(res)
+
+        # Заполняем таблицу анализа (строка 0, колонка 2 строго = число крыльев!)
         wings_info = str(res.total)
         if res.disabled_wings_count > 0:
             wings_info = f"{res.total} (отключено: {res.disabled_wings_count})"
-        self._add_row(1, "Количество крыльев в расчёте", wings_info)
+        self._add_row(
+            1,
+            "Количество крыльев в расчёте",
+            wings_info,
+            rule="Активные крылья в выборке (рек. >= 30)",
+            tooltip=(
+                f"Всего крыльев: {res.total_wings_all}, активных в расчёте: {res.total}, "
+                f"отключено: {res.disabled_wings_count}. Для надёжной статистики рекомендуется >= 30 крыльев."
+            ),
+        )
 
         self._add_row(
             2,
             "Неидентифицированные крылья (вне стандартов)",
             f"{res.not_identified} ({res.not_id_pct:.1f}%)",
             res.penalty_not_id,
+            rule="-1 балл за каждые 5% (округление)",
+            status_color=_penalty_status_color(res.penalty_not_id, res.total),
+            tooltip=(
+                "Крылья, не попавшие по совокупности CI, DsA и HI в эталонные границы пород.\n"
+                "Правило Карташова в. 2.5: -1 балл за каждые 5% (с математическим округлением).\n"
+                "0 б. = зелёный, -1..-2 б. = оранжевый, <= -3 б. = красный."
+            ),
         )
 
-        self._add_row(3, "Морфометрические показатели (среднее ± ошибка):", "")
+        self._add_row(
+            3,
+            "Морфометрические показатели (среднее ± ошибка):",
+            "",
+            rule="Среднее ± SE (стандартная ошибка)",
+        )
         self._add_subrow(
             "кубитальный индекс (CI)",
             f"{res.ci.mean:.3f} ± {res.ci.sem:.3f}",
             f"{res.alpatov_pct:.1f}% Алпатов",
+            rule="CI = dist(5,6)/dist(6,7); % Алпатова (Карташов)",
+            tooltip=(
+                f"Кубитальный индекс (CI): среднее = {res.ci.mean:.3f}, СКО = {res.ci.std:.3f}, "
+                f"Kvar = {res.ci.cv:.1f}%, факт. диапазон = {res.ci.min_val:.3f}..{res.ci.max_val:.3f}.\n"
+                f"Классический % Алпатова (100 / CI) = {res.alpatov_classic_pct:.1f}%."
+            ),
         )
         rutt = res.ruttner
-        rutt_badge = f"−:{rutt.get('minus', 0)} / 0:{rutt.get('zero', 0)} / +:{rutt.get('plus', 0)}"
+        rutt_badge = f"-:{rutt.get('minus', 0)} / 0:{rutt.get('zero', 0)} / +:{rutt.get('plus', 0)}"
         self._add_subrow(
             "дискоидальное смещение (DsA)",
             f"{res.dsa.mean:+.3f}° ± {res.dsa.sem:.3f}°",
             rutt_badge,
+            rule="Классы Руттнера: - (< -0.5°), 0, + (> +0.5°)",
+            tooltip=(
+                f"Дискоидальное смещение (DsA): среднее = {res.dsa.mean:+.3f}°, СКО = {res.dsa.std:.3f}°, "
+                f"факт. диапазон = {res.dsa.min_val:+.3f}°..{res.dsa.max_val:+.3f}°.\n"
+                f"По Руттнеру: отр. {rutt.get('pct_minus', 0.0):.1f}%, нейтр. {rutt.get('pct_zero', 0.0):.1f}%, "
+                f"полож. {rutt.get('pct_plus', 0.0):.1f}%."
+            ),
         )
         self._add_subrow(
             "гантельный индекс (HI)",
             f"{res.hi.mean:.3f} ± {res.hi.sem:.3f}",
+            rule="HI = dist(5,7) / dist(3,4)",
+            tooltip=(
+                f"Гантельный индекс (HI): среднее = {res.hi.mean:.3f}, СКО = {res.hi.std:.3f}, "
+                f"Kvar = {res.hi.cv:.1f}%, факт. диапазон = {res.hi.min_val:.3f}..{res.hi.max_val:.3f}."
+            ),
         )
 
-        self._add_row(4, "Распределение крыльев по породам:", "")
+        self._add_row(
+            4,
+            "Распределение крыльев по породам:",
+            "",
+            rule="Число крыльев в стандарте каждой породы",
+        )
         for breed_name in BREEDS:
+            br = BREEDS[breed_name]
+            prob_pct = res.breed_probabilities.get(breed_name, 0.0) * 100.0
             self._add_subrow(
                 format_breed_ru(breed_name),
                 res.breed_counts.get(breed_name, 0),
+                rule=f"Вероятность по 95% ДИ: {prob_pct:.1f}%",
+                tooltip=(
+                    f"Эталон {format_breed_ru(breed_name)}: "
+                    f"CI {br['CI'][0]:.2f}..{br['CI'][1]:.2f}, "
+                    f"DsA {br['DsA'][0]:+.2f}°..{br['DsA'][1]:+.2f}°, "
+                    f"HI {br['HI'][0]:.3f}..{br['HI'][1]:.3f}.\n"
+                    f"Вероятностное совпадение 95% ДИ семьи: {prob_pct:.1f}%."
+                ),
             )
 
+        dominant_rule = "Макс. число крыльев (при равенстве - по вероятности)"
+        if res.eval_breed and res.dominant_breed and res.eval_breed != res.dominant_breed:
+            dominant_rule = f"Оценка по заданной породе: {res.eval_breed_ru}"
         self._add_row(
             5,
             "Преобладающая порода",
             res.dominant_breed_ru if res.dominant_breed else "Помесь / Бакфаст (вне стандарта)",
+            rule=dominant_rule,
         )
 
         id_pct_display = round(res.breed_match_pct, 1)
@@ -523,46 +997,189 @@ class AnalysisWidget(QWidget):
             "Вероятностная оценка соответствия породе",
             f"{id_pct_display:.1f}%",
             res.breed_score,
+            rule="+5 за 100%, -1 за каждые 10% вниз",
+            status_color=_breed_score_status_color(res.breed_score),
+            tooltip=(
+                "Доля объёма 95% доверительного параллелепипеда семьи (CI x DsA x HI), "
+                "попавшая внутрь границ оцениваемой породы.\n"
+                "Формула Карташова в. 2.5: 5 + ROUNDUP((P - 100%) / 10%, 0).\n"
+                "100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., 70-79.9% = +2 б., "
+                "60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
+            ),
         )
 
-        self._add_row(7, "Однородность (целостность) семьи по:", "")
+        self._add_row(
+            7,
+            "Однородность (целостность) семьи по:",
+            "",
+            rule="По коэффициенту вариации Kvar (СКО / среднее)",
+        )
+        if is_free_mated:
+            ci_int_rule = "<12.5% = 2 б., 12.5-20% = 1 б., >20% = 0 б. (x1.15)"
+            ci_int_tip = (
+                f"Однородность семьи по CI (Kvar = {res.ci.cv:.1f}%).\n"
+                "Режим свободноспаренной матки (поправка x1.15): "
+                "<14.4% = идеальная (2 б.), 14.4-23.0% = нормальная (1 б.), >23.0% = не обеспечена (0 б.)."
+            )
+            hi_int_rule = "<6.5% = 2 б., 6.5-7.5% = 1 б., >7.5% = 0 б. (x1.15)"
+            hi_int_tip = (
+                f"Однородность семьи по HI (Kvar = {res.hi.cv:.1f}%).\n"
+                "Режим свободноспаренной матки (поправка x1.15): "
+                "<7.5% = идеальная (2 б.), 7.5-8.6% = нормальная (1 б.), >8.6% = не обеспечена (0 б.)."
+            )
+        else:
+            ci_int_rule = "<12.5% = 2 б., 12.5-20% = 1 б., >20% = 0 б."
+            ci_int_tip = (
+                f"Однородность семьи по CI (Kvar = {res.ci.cv:.1f}%).\n"
+                "Пороги Карташова в. 2.5: <12.5% = идеальная (2 б.), "
+                "12.5-20.0% = нормальная (1 б.), >20.0% = не обеспечена (0 б.)."
+            )
+            hi_int_rule = "<6.5% = 2 б., 6.5-7.5% = 1 б., >7.5% = 0 б."
+            hi_int_tip = (
+                f"Однородность семьи по HI (Kvar = {res.hi.cv:.1f}%).\n"
+                "Пороги Карташова в. 2.5: <6.5% = идеальная (2 б.), "
+                "6.5-7.5% = нормальная (1 б.), >7.5% = не обеспечена (0 б.)."
+            )
+
         self._add_subrow(
             "кубитальному индексу",
             f"{res.ci_integrity} (разброс {res.ci.cv:.1f}%)",
             res.ci_score,
+            rule=ci_int_rule,
+            status_color=_integrity_status_color(res.ci_integrity, res.ci_score),
+            tooltip=ci_int_tip,
         )
         self._add_subrow(
             "дискоидальному смещению",
             f"{res.dsa_integrity} (разброс {res.dsa.cv:.1f}%)",
+            rule="Информативно (в баллах не оценивается)",
+            status_color="gray",
+            tooltip=(
+                f"Коэффициент вариации DsA = {res.dsa.cv:.1f}% (информативный показатель, в итоговый балл не входит).\n"
+                "При среднем DsA вблизи 0° (|mean| < 0.5°) разброс не оценивается."
+            ),
         )
         self._add_subrow(
             "гантельному индексу",
             f"{res.hi_integrity} (разброс {res.hi.cv:.1f}%)",
             res.hi_score,
+            rule=hi_int_rule,
+            status_color=_integrity_status_color(res.hi_integrity, res.hi_score),
+            tooltip=hi_int_tip,
         )
 
-        self._add_row(8, "Степень чистопородности (отсутствие гибридизации) по:", "")
-        self._add_subrow("кубитальному индексу", res.ci_hybrid, res.ci_hyb_score)
-        self._add_subrow("дискоидальному смещению", res.dsa_hybrid, res.dsa_hyb_score)
-        self._add_subrow("гантельному индексу", res.hi_hybrid, res.hi_hyb_score)
+        self._add_row(
+            8,
+            "Степень чистопородности (отсутствие гибридизации) по:",
+            "",
+            rule="Критические классы 1-го и 2-го ранга (0-3 б.)",
+        )
+        hyb_rule = "Отсутств.=3, Несущ.=2, Допуст.=1, Гибрид=0"
+        hyb_mode_note = (
+            " (для 1-го ранга применена поправка x1.15: <=8.6% / <=17.25%)"
+            if is_free_mated
+            else ""
+        )
 
-        row = self._add_row(9, "ИТОГО БАЛЛОВ", f"{res.total_score} из {res.max_possible_score}", res.total_score)
-        item = self.analysis_table.item(row, 2)
-        if item:
-            item.setFont(QFont("Arial", 13, QFont.Bold))
-            item.setForeground(QColor("#2c5aa0"))
+        def _hyb_tooltip(idx_name: str) -> str:
+            return (
+                f"Оценка гибридизации по {idx_name} (методика Карташова в. 2.5){hyb_mode_note}:\n"
+                "Пороги 1-го ранга (до 3 классов за границей породы): 0% / <=7.5% / <=15%\n"
+                "Пороги 2-го ранга (дальше 3 классов): 0% / <=1% / <=2%\n"
+                "• Отсутствует (3 б.): 1-й ранг = 0% и 2-й ранг = 0%\n"
+                "• Несущественная (2 б.): 1-й ранг <= 7.5% и 2-й ранг <= 1%\n"
+                "• Допустимая (1 б.): 1-й ранг <= 15% и 2-й ранг <= 2%\n"
+                "• ГИБРИД (0 б.): превышение порогов 1-го (>15%) или 2-го (>2%) ранга."
+            )
 
+        self._add_subrow(
+            "кубитальному индексу",
+            res.ci_hybrid,
+            res.ci_hyb_score,
+            rule=hyb_rule,
+            status_color=_hybrid_status_color(res.ci_hyb_score),
+            tooltip=_hyb_tooltip("кубитальному индексу (CI)"),
+        )
+        self._add_subrow(
+            "дискоидальному смещению",
+            res.dsa_hybrid,
+            res.dsa_hyb_score,
+            rule=hyb_rule,
+            status_color=_hybrid_status_color(res.dsa_hyb_score),
+            tooltip=_hyb_tooltip("дискоидальному смещению (DsA)"),
+        )
+        self._add_subrow(
+            "гантельному индексу",
+            res.hi_hybrid,
+            res.hi_hyb_score,
+            rule=hyb_rule,
+            status_color=_hybrid_status_color(res.hi_hyb_score),
+            tooltip=_hyb_tooltip("гантельному индексу (HI)"),
+        )
+
+        tier = _verdict_tier_info(res.total_score, res.identified)
         max_score = getattr(res, "max_possible_score", 18)
+        total_tooltip = (
+            f"Итоговый балл = штраф ({res.penalty_not_id}) + порода ({res.breed_score}) + "
+            f"целостность CI ({res.ci_score}) + целостность HI ({res.hi_score}) + "
+            f"гибрид. CI ({res.ci_hyb_score}) + гибрид. DsA ({res.dsa_hyb_score}) + "
+            f"гибрид. HI ({res.hi_hyb_score}) = {res.total_score} из {max_score}."
+        )
+        row = self._add_row(
+            9,
+            "ИТОГО БАЛЛОВ",
+            f"{res.total_score} из {max_score}",
+            res.total_score,
+            rule=f"Сумма 7 критериев (макс. {max_score} баллов)",
+            status_color=tier["status_color"],
+            tooltip=total_tooltip,
+        )
+        item_total_val = self.analysis_table.item(row, 2)
+        if item_total_val:
+            item_total_val.setFont(QFont("Arial", 13, QFont.Bold))
+        item_total_score = self.analysis_table.item(row, 3)
+        if item_total_score:
+            item_total_score.setFont(QFont("Arial", 13, QFont.Bold))
+
         elite_label = (
             f"родоначальница линии (17-{max_score} из {max_score})"
             if max_score > 17
             else f"родоначальница линии (17 из {max_score})"
         )
-        self._add_row(10, "Заключение о пригодности семьи:", res.verdict_title)
-        self._add_subrow(elite_label, "✅ пригодна" if res.total_score >= 17 else "❌ не пригодна")
-        self._add_subrow("вывод племенных маток (≥15 баллов)", "✅ пригодна" if res.total_score >= 15 else "❌ не пригодна")
-        self._add_subrow("для селекции (≥10 баллов)", "✅ пригодна" if res.total_score >= 10 else "❌ не пригодна")
-        self._add_subrow("пользовательная на мёд (≥5 баллов)", "✅ пригодна" if res.total_score >= 5 else "❌ не пригодна")
+        self._add_row(
+            10,
+            "Заключение о пригодности семьи:",
+            res.verdict_title,
+            rule="Элита 17-18 | Репр. 15-16 | Селекц. 10-14 | Себе 5-9",
+            status_color=tier["status_color"],
+            tooltip=res.verdict_recommendation,
+        )
+        self._add_subrow(
+            elite_label,
+            "✅ пригодна" if res.total_score >= 17 else "❌ не пригодна",
+            rule="Требуется >= 17 баллов",
+            status_color="green" if res.total_score >= 17 else "red",
+        )
+        self._add_subrow(
+            "вывод племенных маток (≥15 баллов)",
+            "✅ пригодна" if res.total_score >= 15 else "❌ не пригодна",
+            rule="Требуется >= 15 баллов",
+            status_color="green" if res.total_score >= 15 else "red",
+        )
+        self._add_subrow(
+            "для селекции (≥10 баллов)",
+            "✅ пригодна" if res.total_score >= 10 else "❌ не пригодна",
+            rule="Требуется >= 10 баллов",
+            status_color="green" if res.total_score >= 10 else "red",
+        )
+        self._add_subrow(
+            "пользовательная на мёд (≥5 баллов)",
+            "✅ пригодна" if res.total_score >= 5 else "❌ не пригодна",
+            rule="Требуется >= 5 баллов",
+            status_color="green" if res.total_score >= 5 else "red",
+        )
+
+        self.analysis_table.resizeRowsToContents()
 
         # Обновляем графики (лениво, если вкладка графиков сейчас не открыта)
         if self.graphs_widget:
@@ -655,8 +1272,12 @@ class AnalysisWidget(QWidget):
                     it.setBackground(bg)
                     it.setForeground(QColor("#1a1a1a"))
 
+        # Обновляем компактный статистический мини-блок под results_table
+        self._update_results_stats_footer(res)
+
         self.analysis_table.update()
         self.results_table.update()
+        self.results_stats_table.update()
 
     def _export_to_pdf(self, mating_mode: Optional[str] = None):
         """Экспорт одностраничного PDF-Паспорта семьи."""

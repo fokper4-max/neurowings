@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NeuroWings - Виджет графиков (2D-карта породности + 3 варианта визуала графиков CI, DsA, HI,
-включая точный вид 1:1 как в Excel В. А. Карташёва «Порода по крыльям в. 2.5»).
+NeuroWings - Виджет графиков (2D-карта породности + 4 варианта визуала графиков CI, DsA, HI,
+включая точный вид 1:1 как в Excel В. А. Карташёва «Порода по крыльям в. 2.5»,
+стиль программы «Порода пчел» с круговыми диаграммами и экспорт видимых графиков в PNG 200 DPI).
 """
 
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+import os
+import re
+import tempfile
+from io import BytesIO
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QComboBox
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy,
+    QComboBox, QPushButton, QFileDialog, QMessageBox,
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QPixmap
@@ -49,9 +56,26 @@ KARTASHOV_BREED_COLORS = {
     "Macedonica": "#0ca678",
 }
 
+# Яркая различимая палитра для круговых диаграмм в стиле «Порода пчел»
+PIE_BREED_COLORS = {
+    "Mellifera": "#1971c2",   # Синий (Среднерусская)
+    "Caucasica": "#d9480f",   # Терракотово-оранжевый (Кавказская)
+    "Ligustica": "#fab005",   # Насыщенный жёлтый (Итальянская)
+    "Carnica":   "#2b8a3e",   # Сочный зелёный (Карника)
+    "Other":     "#868e96",   # Нейтральный серый (Вне стандарта / помесь)
+}
+
+# Шкалы классов Ф. Руттнера (CI: 1..26) и В. Крубера (DsA: 6..35, HI: 6..37)
+CI_CLASS_BOUNDS: Tuple[float, ...] = KARTASHOV_CI_BOUNDS[1:27]    # 26 классов (1..26)
+DSA_CLASS_BOUNDS: Tuple[float, ...] = KARTASHOV_DSA_BOUNDS[1:31]  # 30 классов (6..35)
+HI_CLASS_BOUNDS: Tuple[float, ...] = KARTASHOV_HI_BOUNDS[1:33]    # 32 класса (6..37)
+
+DEFAULT_UI_DPI = 115
+DEFAULT_EXPORT_DPI = 200
+
 
 class ScalableGraphLabel(QLabel):
-    """QLabel с автомасштабированием изображения"""
+    """QLabel с автомасштабированием изображения внутри contentsRect без подрезки рамкой."""
 
     def __init__(self, text="", parent=None, min_height: int = 420):
         super().__init__(text, parent)
@@ -72,17 +96,23 @@ class ScalableGraphLabel(QLabel):
         self._update_scaled_pixmap()
 
     def _update_scaled_pixmap(self):
-        if self._pixmap:
+        if self._pixmap and not self._pixmap.isNull():
+            rect = self.contentsRect()
+            w = rect.width() if rect.width() > 2 else self.width()
+            h = rect.height() if rect.height() > 2 else self.height()
+            target_w = max(1, w - 2)
+            target_h = max(1, h - 2)
             scaled = self._pixmap.scaled(
-                self.size(),
+                target_w,
+                target_h,
                 Qt.KeepAspectRatio,
-                Qt.SmoothTransformation
+                Qt.SmoothTransformation,
             )
             super().setPixmap(scaled)
 
 
 class GraphsWidget(QWidget):
-    """Виджет с 2D-картой породности семьи и 3 вариантами графиков CI, DsA, HI"""
+    """Виджет с 2D-картой породности семьи, 4 стилями графиков CI/DsA/HI, круговыми и PNG-экспортом."""
 
     wing_clicked = pyqtSignal(int)
 
@@ -91,6 +121,8 @@ class GraphsWidget(QWidget):
         self.wing_data = []
         self._pending_data = None
         self._graphs_dirty = False
+        self._export_save_dir: Optional[Path] = None
+        self._export_sample_name: str = ""
         self._setup_ui()
 
     def _setup_ui(self):
@@ -102,71 +134,119 @@ class GraphsWidget(QWidget):
 
         scroll_content = QWidget()
         layout = QVBoxLayout(scroll_content)
-        layout.setSpacing(20)
+        layout.setSpacing(18)
 
         card_style = (
             "background-color: #ffffff; border: 1px solid #cccccc; "
             "border-radius: 5px; color: #222222;"
         )
 
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(10)
+        # Компактный 2-строчный тулбар, чтобы все элементы помещались на 1280x720 и 1366x768 без обрезки
+        toolbar_layout = QVBoxLayout()
+        toolbar_layout.setSpacing(6)
+        toolbar_layout.setContentsMargins(0, 0, 0, 2)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
 
         lbl_style = QLabel("📈 <b>Вид графиков:</b>")
         lbl_style.setStyleSheet("color: #222222;")
-        top_bar.addWidget(lbl_style)
+        row1.addWidget(lbl_style)
 
         self.combo_chart_style = QComboBox()
         self.combo_chart_style.addItems([
             "📊 Столбчатые гистограммы (классический вид)",
             "📉 Гистограммы + плавная кривая плотности",
             "📊 Как в Excel «Порода по крыльям» (Карташёв в. 2.5)",
+            "🥧 Как в программе «Порода пчел» (Руттнер/Крубер + круговые)",
         ])
         self.combo_chart_style.setCurrentIndex(2)
+        self.combo_chart_style.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_chart_style.setMinimumContentsLength(22)
+        self.combo_chart_style.setMaximumWidth(580)
+        self.combo_chart_style.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_chart_style.setToolTip(
             "Выберите вариант визуализации графиков:\n"
             "1) Классические столбчатые гистограммы\n"
             "2) Гистограммы + плавная кривая плотности (KDE)\n"
             "3) Точный вид как в Excel-программе В. А. Карташёва «Порода по крыльям в. 2.5» "
-            "(матрица 2×2 + частотные графики по классам с зелёными и красными границами)"
+            "(матрица 2x2 + частотные графики по классам с зелёными и красными границами)\n"
+            "4) Стиль программы «Порода пчел»: 3 линейных графика по классам Руттнера/Крубера "
+            "и 2 круговые диаграммы породного состава"
         )
         self.combo_chart_style.currentIndexChanged.connect(self._on_chart_options_changed)
-        top_bar.addWidget(self.combo_chart_style)
+        row1.addWidget(self.combo_chart_style, 3)
 
         lbl_breed = QLabel("🐝 <b>Порода для границ:</b>")
         lbl_breed.setStyleSheet("color: #222222; margin-left: 6px;")
-        top_bar.addWidget(lbl_breed)
+        row1.addWidget(lbl_breed)
 
         self.combo_excel_breed = QComboBox()
         self.combo_excel_breed.addItem("Авто (превалирующая порода)", "auto")
         for b_key, b_name_ru in BREED_NAMES_RU.items():
             self.combo_excel_breed.addItem(b_name_ru, b_key)
+        self.combo_excel_breed.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_excel_breed.setMinimumContentsLength(14)
+        self.combo_excel_breed.setMaximumWidth(300)
+        self.combo_excel_breed.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_excel_breed.setToolTip(
-            "Порода, для которой на графиках Карташёва рисуются зелёные вертикальные границы стандарта "
+            "Порода, для которой на графиках рисуются зелёные вертикальные границы стандарта "
             "и красные границы 1-го ранга гибридизации (±3 класса)"
         )
         self.combo_excel_breed.currentIndexChanged.connect(self._on_chart_options_changed)
-        top_bar.addWidget(self.combo_excel_breed)
+        row1.addWidget(self.combo_excel_breed, 2)
+        row1.addStretch(0)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
 
         lbl_map = QLabel("🗺 <b>Верхняя панель:</b>")
-        lbl_map.setStyleSheet("color: #222222; margin-left: 6px;")
-        top_bar.addWidget(lbl_map)
+        lbl_map.setStyleSheet("color: #222222;")
+        row2.addWidget(lbl_map)
 
         self.combo_2d_mode = QComboBox()
         self.combo_2d_mode.addItems([
             "Авто (Матрица 2×2 Карташёва / Двойная 2D-карта)",
             "Крупно: Дискоидальное смещение (DsA) ↔ Кубитальный индекс (CI)",
             "Крупно: Гантельный индекс (HI) ↔ Кубитальный индекс (CI)",
-            "Скрыть верхнюю карту (только 3 графика индексов)",
+            "Скрыть верхнюю карту (только графики индексов)",
         ])
+        self.combo_2d_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_2d_mode.setMinimumContentsLength(22)
+        self.combo_2d_mode.setMaximumWidth(580)
+        self.combo_2d_mode.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_2d_mode.currentIndexChanged.connect(self._on_2d_mode_changed)
-        top_bar.addWidget(self.combo_2d_mode)
-        top_bar.addStretch()
-        layout.addLayout(top_bar)
+        row2.addWidget(self.combo_2d_mode, 1)
+        row2.addStretch(0)
+
+        self.btn_save_png = QPushButton("📸 Сохранить графики (PNG)")
+        self.btn_save_png.setEnabled(False)
+        self.btn_save_png.setCursor(Qt.PointingHandCursor)
+        self.btn_save_png.setToolTip(
+            "Сохранить все отображаемые сейчас графики в один чёткий PNG-файл (200 DPI) "
+            "для отправки в MAX / Telegram или вставки в отчёт"
+        )
+        self.btn_save_png.setStyleSheet(
+            "QPushButton {"
+            "  background-color: #1971c2; color: #ffffff; font-weight: bold;"
+            "  border: 1px solid #1864ab; border-radius: 4px; padding: 5px 12px;"
+            "}"
+            "QPushButton:hover { background-color: #1864ab; }"
+            "QPushButton:pressed { background-color: #14538d; }"
+            "QPushButton:disabled {"
+            "  background-color: #e9ecef; color: #868e96; border: 1px solid #ced4da;"
+            "}"
+        )
+        self.btn_save_png.clicked.connect(self._on_save_png_clicked)
+        row2.addWidget(self.btn_save_png)
+
+        toolbar_layout.addLayout(row1)
+        toolbar_layout.addLayout(row2)
+        layout.addLayout(toolbar_layout)
 
         self.graph_map_2d = ScalableGraphLabel(
             "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (DsA ↔ CI и HI ↔ CI)\n\nДанные не загружены",
-            min_height=480,
+            min_height=560,
         )
         self.graph_map_2d.setAlignment(Qt.AlignCenter)
         self.graph_map_2d.setStyleSheet(card_style)
@@ -187,9 +267,49 @@ class GraphsWidget(QWidget):
         self.graph_hi.setStyleSheet(card_style)
         layout.addWidget(self.graph_hi)
 
+        self.graph_pies = ScalableGraphLabel(
+            "ПОРОДНЫЙ СОСТАВ (КРУГОВЫЕ ДИАГРАММЫ)\n\nДанные не загружены",
+            min_height=420,
+        )
+        self.graph_pies.setAlignment(Qt.AlignCenter)
+        self.graph_pies.setStyleSheet(card_style)
+        self.graph_pies.setVisible(False)
+        layout.addWidget(self.graph_pies)
+
         layout.addStretch()
         scroll.setWidget(scroll_content)
         main_layout.addWidget(scroll)
+
+    def set_export_context(self, save_dir: Optional[Path], sample_name: str = ""):
+        """Задать папку и имя пробы по умолчанию для экспорта графиков в PNG."""
+        self._export_save_dir = Path(save_dir) if save_dir is not None else None
+        self._export_sample_name = str(sample_name or "").strip()
+
+    @staticmethod
+    def _sanitize_filename(name: str) -> str:
+        cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "").strip())
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+        return cleaned
+
+    def _has_valid_data(self) -> bool:
+        if self._pending_data is None:
+            return False
+        ci_v, dsa_v, hi_v, _ = self._pending_data
+        return bool(ci_v and dsa_v and hi_v)
+
+    def _should_show_2d_map(self) -> bool:
+        mode_idx = self.combo_2d_mode.currentIndex() if hasattr(self, "combo_2d_mode") else 0
+        style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
+        if mode_idx == 3:
+            return False
+        if style_idx == 3 and mode_idx == 0:
+            return False
+        return True
+
+    def _sync_panel_visibility(self):
+        style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
+        self.graph_map_2d.setVisible(self._should_show_2d_map())
+        self.graph_pies.setVisible(style_idx == 3)
 
     def set_target_breed(self, breed_key: str):
         """Установить породу для вертикальных границ стандарта на графиках."""
@@ -200,8 +320,12 @@ class GraphsWidget(QWidget):
     def clear_graphs(self, message: str = "Нет данных"):
         self._pending_data = None
         self._graphs_dirty = False
-        for graph in (self.graph_map_2d, self.graph_ci, self.graph_dsa, self.graph_hi):
+        self.wing_data = []
+        if hasattr(self, "btn_save_png"):
+            self.btn_save_png.setEnabled(False)
+        for graph in (self.graph_map_2d, self.graph_ci, self.graph_dsa, self.graph_hi, self.graph_pies):
             graph.setText(message)
+        self._sync_panel_visibility()
 
     def schedule_update(self, ci_values, dsa_values, hi_values, wing_numbers=None, force: bool = False):
         """Отложенное (ленивое) обновление графиков: рендерит сразу только если вкладка открыта или force=True."""
@@ -212,6 +336,8 @@ class GraphsWidget(QWidget):
             list(wing_numbers) if wing_numbers else None,
         )
         self._graphs_dirty = True
+        if hasattr(self, "btn_save_png"):
+            self.btn_save_png.setEnabled(MATPLOTLIB_AVAILABLE and self._has_valid_data())
         if force or self.isVisible():
             self.flush_pending()
 
@@ -222,6 +348,47 @@ class GraphsWidget(QWidget):
         ci_v, dsa_v, hi_v, w_nums = self._pending_data
         self._graphs_dirty = False
         self.update_graphs(ci_v, dsa_v, hi_v, w_nums)
+
+    @staticmethod
+    def _bin_kartashov_frequency(values: Sequence[float], bounds: Sequence[float]) -> List[int]:
+        """
+        Точный подсчёт частот значений по шкалам классов Ф. Руттнера / В. Крубера:
+        - CI:  KARTASHOV_CI_BOUNDS[1:27]  (26 классов 1..26)
+        - DsA: KARTASHOV_DSA_BOUNDS[1:31] (30 классов 6..35)
+        - HI:  KARTASHOV_HI_BOUNDS[1:33]  (32 класса 6..37)
+        Каждое значение попадает в первый класс с верхней границей >= val.
+        """
+        n_bins = len(bounds)
+        counts = [0] * n_bins
+        if n_bins == 0 or not values:
+            return counts
+
+        for raw_val in values:
+            if raw_val is None:
+                continue
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(val):
+                continue
+            placed = False
+            for i, upper in enumerate(bounds):
+                if val <= upper + 1e-9:
+                    counts[i] += 1
+                    placed = True
+                    break
+            if not placed:
+                counts[-1] += 1
+        return counts
+
+    @staticmethod
+    def _apply_png_to_label(label_widget: Optional[ScalableGraphLabel], png_bytes: bytes):
+        if label_widget is None or not png_bytes:
+            return
+        pixmap = QPixmap()
+        pixmap.loadFromData(png_bytes)
+        label_widget.setPixmap(pixmap)
 
     @staticmethod
     def _add_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f"):
@@ -256,24 +423,36 @@ class GraphsWidget(QWidget):
         )
         ax.add_patch(ell)
 
-    def _render_kartashov_2x2_matrix(self, ci_values, dsa_values, hi_values):
+    def _render_kartashov_2x2_matrix(
+        self,
+        ci_values,
+        dsa_values,
+        hi_values,
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
         """
-        Отрисовать сводную матрицу 2×2 (Графики 1, 2, 3, 4 с листа «Графики»)
+        Отрисовать сводную матрицу 2x2 (Графики 1, 2, 3, 4 с листа «Графики»)
         1:1 как в Excel-программе В. А. Карташёва «Порода по крыльям в. 2.5».
         """
         import numpy as np
-        from io import BytesIO
 
         n_pts = min(len(ci_values), len(dsa_values), len(hi_values))
+        if n_pts == 0:
+            if apply_to_widget:
+                self.graph_map_2d.setText("2D-КАРТА ПОРОДНОСТИ СЕМЬИ\n\nДанные не загружены")
+            return None
+
         ci_arr = np.asarray(ci_values[:n_pts], dtype=float)
         dsa_arr = np.asarray(dsa_values[:n_pts], dtype=float)
         hi_arr = np.asarray(hi_values[:n_pts], dtype=float)
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
 
-        fig, ((ax_g1, ax_g3), (ax_g2, ax_g4)) = plt.subplots(2, 2, figsize=(13.5, 8.2), dpi=115)
+        fig, ((ax_g1, ax_g3), (ax_g2, ax_g4)) = plt.subplots(2, 2, figsize=(14.0, 9.2), dpi=render_dpi)
         fig.patch.set_facecolor('#ffffff')
         fig.suptitle(
             "СВОДНЫЕ ГРАФИКИ ИДЕНТИФИКАЦИИ ПОРОДЫ (КАРТАШЁВ В. 2.5, ЛИСТ «ГРАФИКИ»)",
-            fontsize=14.0, color='#1a1a1a', fontweight='bold', y=0.99
+            fontsize=14.0, color='#1a1a1a', fontweight='bold', y=0.97
         )
 
         # --- График 1 (0, 0): 1. Фактическое и прогнозное распределение пчел по породам ---
@@ -308,7 +487,7 @@ class GraphsWidget(QWidget):
             val_act = actual_shares[b]
             val_pred = pred_shares[b]
             b_col = KARTASHOV_BREED_COLORS[b]
-            b_label = f"{b} ({BREED_SHORT_NAMES_RU.get(b, b)})"
+            b_label = f"{BREED_SHORT_NAMES_RU.get(b, b)}\n({b})"
             ax_g1.bar(
                 0, val_act, bottom=bottom_act, width=0.42,
                 color=b_col, edgecolor='#000000', linewidth=0.9, label=b_label, zorder=3
@@ -319,10 +498,16 @@ class GraphsWidget(QWidget):
             )
             if val_act >= 7.0:
                 txt_col = '#000000' if b == 'Ligustica' else '#ffffff'
-                ax_g1.text(0, bottom_act + val_act * 0.5, f"{val_act:.0f}%", ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5)
+                ax_g1.text(
+                    0, bottom_act + val_act * 0.5, f"{val_act:.0f}%",
+                    ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5
+                )
             if val_pred >= 7.0:
                 txt_col = '#000000' if b == 'Ligustica' else '#ffffff'
-                ax_g1.text(1, bottom_pred + val_pred * 0.5, f"{val_pred:.0f}%", ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5)
+                ax_g1.text(
+                    1, bottom_pred + val_pred * 0.5, f"{val_pred:.0f}%",
+                    ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5
+                )
             bottom_act += val_act
             bottom_pred += val_pred
 
@@ -333,7 +518,11 @@ class GraphsWidget(QWidget):
         ax_g1.set_yticks(range(0, 101, 10))
         ax_g1.set_yticklabels([f"{y}%" for y in range(0, 101, 10)], fontsize=8.5)
         ax_g1.grid(True, axis='y', color='#888888', linestyle='-', linewidth=0.6, alpha=0.6, zorder=0)
-        ax_g1.legend(fontsize=8.0, loc='center left', bbox_to_anchor=(1.01, 0.5), frameon=True, facecolor='#ffffff', edgecolor='#888888')
+        ax_g1.legend(
+            fontsize=7.6, loc='center left', bbox_to_anchor=(1.015, 0.5),
+            frameon=True, facecolor='#ffffff', edgecolor='#888888', framealpha=0.92,
+            labelspacing=0.6, handlelength=1.4, borderpad=0.4
+        )
 
         # Статистика семьи (МО ± 1.96 * СКО) для красного прямоугольника
         ci_mean = float(np.mean(ci_arr))
@@ -389,8 +578,8 @@ class GraphsWidget(QWidget):
                 ax.axhline(0.0, color='#000000', linestyle='-', linewidth=1.3, zorder=2)
 
             ax.set_title(title, fontsize=10.5, fontweight='bold')
-            ax.set_xlabel(x_key, fontsize=9.5, fontweight='bold')
-            ax.set_ylabel(y_key, fontsize=9.5, fontweight='bold')
+            ax.set_xlabel(x_key, fontsize=9.5, fontweight='bold', labelpad=4)
+            ax.set_ylabel(y_key, fontsize=9.5, fontweight='bold', labelpad=4)
 
             if x_key == "CI":
                 ax.set_xlim(min(0.5, float(np.min(ci_arr)) - 0.1), max(6.0, float(np.max(ci_arr)) + 0.2))
@@ -412,53 +601,82 @@ class GraphsWidget(QWidget):
         _draw_2d_subplot(ax_g3, "CI", "HI", "3. Распределение HI / CI")
         _draw_2d_subplot(ax_g2, "CI", "DsA", "2. Распределение DsA / CI")
         _draw_2d_subplot(ax_g4, "HI", "DsA", "4. Распределение DsA / HI")
-        ax_g3.legend(fontsize=7.8, loc='upper right', frameon=True, facecolor='#ffffff', edgecolor='#888888')
 
-        plt.tight_layout(rect=[0, 0, 1, 0.95])
+        # Нижний правый угол ax_g3 (CI 3.0..6.0, HI 0.60..0.90) свободен от всех 4 породных рамок
+        ax_g3.legend(
+            fontsize=7.5,
+            loc='lower right',
+            ncol=2,
+            frameon=True,
+            facecolor='#ffffff',
+            edgecolor='#888888',
+            framealpha=0.85,
+            columnspacing=0.9,
+            handletextpad=0.5,
+            borderpad=0.4,
+        )
+
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.90, bottom=0.09, hspace=0.35, wspace=0.36)
         buf = BytesIO()
-        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight')
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.22)
         buf.seek(0)
+        png_bytes = buf.getvalue()
         plt.close(fig)
 
-        pixmap = QPixmap()
-        pixmap.loadFromData(buf.getvalue())
-        self.graph_map_2d.setPixmap(pixmap)
+        if apply_to_widget:
+            self._apply_png_to_label(self.graph_map_2d, png_bytes)
+        return png_bytes
 
-    def _render_2d_map(self, ci_values, dsa_values, hi_values, wing_numbers):
+    def _render_2d_map(
+        self,
+        ci_values,
+        dsa_values,
+        hi_values,
+        wing_numbers,
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
         import numpy as np
-        from io import BytesIO
 
         mode_idx = self.combo_2d_mode.currentIndex() if hasattr(self, "combo_2d_mode") else 0
-        if mode_idx == 3:
-            self.graph_map_2d.setVisible(False)
-            return
-        self.graph_map_2d.setVisible(True)
+        style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
+
+        if not self._should_show_2d_map():
+            if apply_to_widget:
+                self.graph_map_2d.setVisible(False)
+            return None
+
+        if apply_to_widget:
+            self.graph_map_2d.setVisible(True)
 
         if not (ci_values and dsa_values and hi_values):
-            self.graph_map_2d.setText("2D-КАРТА ПОРОДНОСТИ СЕМЬИ\n\nДанные не загружены")
-            return
+            if apply_to_widget:
+                self.graph_map_2d.setText("2D-КАРТА ПОРОДНОСТИ СЕМЬИ\n\nДанные не загружены")
+            return None
 
-        style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
         if style_idx == 2 and mode_idx == 0:
-            self._render_kartashov_2x2_matrix(ci_values, dsa_values, hi_values)
-            return
+            return self._render_kartashov_2x2_matrix(
+                ci_values, dsa_values, hi_values, dpi=dpi, apply_to_widget=apply_to_widget
+            )
+
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
 
         if mode_idx == 1:
-            fig, ax1 = plt.subplots(1, 1, figsize=(12.5, 5.6), dpi=115)
+            fig, ax1 = plt.subplots(1, 1, figsize=(12.5, 5.6), dpi=render_dpi)
             ax2 = None
             axes_list = [ax1]
         elif mode_idx == 2:
-            fig, ax2 = plt.subplots(1, 1, figsize=(12.5, 5.6), dpi=115)
+            fig, ax2 = plt.subplots(1, 1, figsize=(12.5, 5.6), dpi=render_dpi)
             ax1 = None
             axes_list = [ax2]
         else:
-            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.6), dpi=115)
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.6), dpi=render_dpi)
             axes_list = [ax1, ax2]
 
         fig.patch.set_facecolor('#ffffff')
         fig.suptitle(
             "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (ЭТАЛОННЫЕ ЗОНЫ И ДОВЕРИТЕЛЬНЫЙ ЭЛЛИПС)",
-            fontsize=15, color='#222222', fontweight='bold', y=0.98
+            fontsize=15, color='#222222', fontweight='bold', y=0.97
         )
 
         for ax in axes_list:
@@ -540,7 +758,7 @@ class GraphsWidget(QWidget):
             ax1.set_xlim(min(-16.0, min(dsa_values[:n_pts]) - 1.5), max(13.5, max(dsa_values[:n_pts]) + 1.5))
             ax1.set_ylim(min(0.7, min(ci_values[:n_pts]) - 0.2), max(5.8, max(ci_values[:n_pts]) + 0.3))
             ax1.grid(True, alpha=0.3, linestyle='--')
-            ax1.legend(fontsize=8.0, loc='upper left', ncol=2, facecolor='#ffffff', framealpha=0.9)
+            ax1.legend(fontsize=8.0, loc='upper left', ncol=2, facecolor='#ffffff', framealpha=0.88)
 
         if ax2 is not None:
             self._add_confidence_ellipse(ax2, hi_values[:n_pts], ci_values[:n_pts], color="#d9480f")
@@ -555,32 +773,32 @@ class GraphsWidget(QWidget):
             ax2.set_xlim(min(0.58, min(hi_values[:n_pts]) - 0.05), max(1.45, max(hi_values[:n_pts]) + 0.05))
             ax2.set_ylim(min(0.7, min(ci_values[:n_pts]) - 0.2), max(5.8, max(ci_values[:n_pts]) + 0.3))
             ax2.grid(True, alpha=0.3, linestyle='--')
-            ax2.legend(fontsize=8.0, loc='upper left', ncol=2, facecolor='#ffffff', framealpha=0.9)
+            ax2.legend(fontsize=8.0, loc='upper left', ncol=2, facecolor='#ffffff', framealpha=0.88)
 
-        plt.tight_layout(rect=[0, 0, 1, 0.94])
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.12, wspace=0.20)
         buf = BytesIO()
-        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight')
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.20)
         buf.seek(0)
+        png_bytes = buf.getvalue()
         plt.close(fig)
 
-        pixmap = QPixmap()
-        pixmap.loadFromData(buf.getvalue())
-        self.graph_map_2d.setPixmap(pixmap)
+        if apply_to_widget:
+            self._apply_png_to_label(self.graph_map_2d, png_bytes)
+        return png_bytes
 
     def _on_2d_mode_changed(self, _index: int):
-        if self._pending_data is not None:
+        if self._has_valid_data():
             ci_v, dsa_v, hi_v, w_nums = self._pending_data
-            if ci_v and dsa_v and hi_v:
-                self._render_2d_map(ci_v, dsa_v, hi_v, w_nums)
-        elif hasattr(self, "combo_2d_mode"):
-            self.graph_map_2d.setVisible(self.combo_2d_mode.currentIndex() != 3)
+            self._render_2d_map(ci_v, dsa_v, hi_v, w_nums)
+        else:
+            self._sync_panel_visibility()
 
     def _on_chart_options_changed(self, _index: int):
-        if self._pending_data is not None:
+        self._sync_panel_visibility()
+        if self._has_valid_data():
             ci_v, dsa_v, hi_v, w_nums = self._pending_data
-            if ci_v and dsa_v and hi_v:
-                self._render_2d_map(ci_v, dsa_v, hi_v, w_nums)
-                self._render_index_charts(ci_v, dsa_v, hi_v, w_nums)
+            self._render_2d_map(ci_v, dsa_v, hi_v, w_nums)
+            self._render_index_charts(ci_v, dsa_v, hi_v, w_nums)
 
     def _resolve_active_breed(self, ci_values, dsa_values, hi_values) -> str:
         """Определить превалирующую / выбранную породу для отрисовки зелёных и красных границ."""
@@ -604,11 +822,17 @@ class GraphsWidget(QWidget):
         mean_dsa = float(np.mean(dsa_values[:n_pts]))
         mean_hi = float(np.mean(hi_values[:n_pts]))
 
-        classic_best = max(CLASSIC_BREEDS, key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b)))
+        classic_best = max(
+            CLASSIC_BREEDS,
+            key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b))
+        )
         if counts.get(classic_best, 0) > 0:
             return classic_best
 
-        all_best = max(BREEDS.keys(), key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b)))
+        all_best = max(
+            BREEDS.keys(),
+            key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b))
+        )
         return all_best
 
     @staticmethod
@@ -633,7 +857,6 @@ class GraphsWidget(QWidget):
             for t in ts:
                 t2 = t * t
                 t3 = t2 * t
-                # Кубический сплайн Catmull-Rom
                 val_y = 0.5 * (
                     (2.0 * p1_y)
                     + (-p0_y + p2_y) * t
@@ -647,7 +870,7 @@ class GraphsWidget(QWidget):
         return np.asarray(out_x), np.asarray(out_y)
 
     @staticmethod
-    def _bound_to_pos(val: float, class_nums: List[int], upper_bounds: List[float]) -> float:
+    def _bound_to_pos(val: float, class_nums: List[int], upper_bounds: Sequence[float]) -> float:
         """Перевести численное значение границы породы в координату на оси классов."""
         n = len(upper_bounds)
         if n == 0:
@@ -664,6 +887,27 @@ class GraphsWidget(QWidget):
                 return float(class_nums[i - 1]) + frac * (class_nums[i] - class_nums[i - 1])
         return float(class_nums[-1])
 
+    @staticmethod
+    def _compute_rank1_positions(active_breed: str, x_min_green: float, x_max_green: float) -> List[float]:
+        """Позиции красных линий 1-го ранга гибридизации (±3 класса от границ породы)."""
+        if active_breed == "Mellifera":
+            return [x_max_green + 3.0]
+        if active_breed in ("Carnica", "Carpatica"):
+            return [x_min_green - 3.0]
+        return [x_min_green - 3.0, x_max_green + 3.0]
+
+    @staticmethod
+    def _compute_y_axis_top(max_count: int, headroom_ratio: float = 1.15) -> int:
+        """Вычислить верхнюю границу оси Y с запасом не менее +15% от max_count."""
+        if max_count <= 0:
+            return 6
+        target = max(6.0, max_count * headroom_ratio + 1.0)
+        step = 5.0 if target <= 50.0 else 10.0
+        y_top = int(math.ceil(target / step) * step)
+        if y_top < max_count * headroom_ratio:
+            y_top += int(step)
+        return max(6, y_top)
+
     def _render_excel_kartashov_chart(
         self,
         values: List[float],
@@ -676,68 +920,58 @@ class GraphsWidget(QWidget):
         class_num_start: int,
         active_breed: str,
         label_widget: ScalableGraphLabel,
-    ):
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
         """
         Отрисовать частотный график индекса (Графики 5, 6, 7 из «Порода по крыльям в. 2.5»):
         - Нижняя ось X: номера классов Руттнера/Крубера (1..26 для CI, 6..35 для DsA, 6..37 для HI)
         - Верхняя ось X: верхние численные границы каждого класса (вертикально 90°, через запятую)
         - Узкие бордово-коричневые столбики (#993300) + красная сглаженная огибающая кривая (#FF0000)
         - Зелёные вертикальные границы превалирующей породы (#00B050) и красные границы 1-го ранга (±3 класса, #FF0000)
+        - Горизонтальная легенда под осью X, без перекрытия данных.
         """
-        import numpy as np
-        from io import BytesIO
-
         if not values:
-            label_widget.setText(f"{title}\n\nНет данных")
-            return
+            if apply_to_widget and label_widget is not None:
+                label_widget.setText(f"{title}\n\nНет данных")
+            return None
 
-        # 1. Распределение FREQUENCY(vals, full_bounds) по полной шкале Карташёва
-        full_counts = [0] * len(full_bounds)
-        for raw_val in values:
-            val = float(raw_val)
-            placed = False
-            for i, b in enumerate(full_bounds):
-                if val <= b + 1e-9:
-                    full_counts[i] += 1
-                    placed = True
-                    break
-            if not placed:
-                full_counts[-1] += 1
-
-        upper_bounds = list(full_bounds[slice_start:slice_end])
-        counts = list(full_counts[slice_start:slice_end])
+        upper_bounds = tuple(full_bounds[slice_start:slice_end])
+        counts = self._bin_kartashov_frequency(values, upper_bounds)
         n_bins = len(upper_bounds)
         class_nums = [class_num_start + i for i in range(n_bins)]
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
 
-        fig, ax = plt.subplots(figsize=(13.2, 5.2), dpi=115)
+        fig, ax = plt.subplots(figsize=(13.4, 5.7), dpi=render_dpi)
         fig.patch.set_facecolor('#ffffff')
         ax.set_facecolor('#ffffff')
 
         max_count = max(counts) if counts else 0
-        y_top = max(6, int(math.ceil((max_count + 2) / 5.0) * 5)) if max_count >= 4 else max(6, max_count + 2)
+        y_top = self._compute_y_axis_top(max_count, headroom_ratio=1.15)
+        major_step = 5 if y_top <= 50 else 10
+        minor_step = 1 if y_top <= 50 else 2
 
-        # Сетка по каждому классу по X и каждому 1 крылу (основная каждые 5) по Y
         ax.set_xlim(class_nums[0] - 0.6, class_nums[-1] + 0.6)
         ax.set_ylim(0, y_top)
         ax.set_xticks(class_nums)
         ax.set_xticklabels([str(c) for c in class_nums], fontsize=9.0, fontweight='bold', color='#000000')
-        ax.yaxis.set_major_locator(MultipleLocator(5))
-        ax.yaxis.set_minor_locator(MultipleLocator(1))
+        ax.yaxis.set_major_locator(MultipleLocator(major_step))
+        ax.yaxis.set_minor_locator(MultipleLocator(minor_step))
         ax.grid(True, which='major', axis='both', color='#777777', linestyle='-', linewidth=0.75, alpha=0.7, zorder=0)
         ax.grid(True, which='minor', axis='y', color='#bbbbbb', linestyle='-', linewidth=0.45, alpha=0.6, zorder=0)
 
-        # 2. Узкие бордово-коричневые столбики (#993300 с чёрной рамкой)
+        # Узкие бордово-коричневые столбики (#993300 с чёрной рамкой)
         ax.bar(
             class_nums, counts, width=0.38,
             color='#993300', edgecolor='#000000', linewidth=1.0,
             label='Частота (шт.)', zorder=3
         )
 
-        # 3. Ярко-красная сглаженная огибающая кривая по вершинам столбиков
+        # Ярко-красная сглаженная огибающая кривая по вершинам столбиков
         sx, sy = self._smooth_catmull_rom(class_nums, counts, points_per_seg=14)
         ax.plot(sx, sy, color='#FF0000', linewidth=2.4, label='Огибающая кривая', zorder=5)
 
-        # 4. Вертикальные зелёные линии границ породы и красные линии 1-го ранга гибридизации (±3 класса)
+        # Вертикальные зелёные линии границ породы и красные линии 1-го ранга гибридизации (±3 класса)
         if active_breed in BREEDS:
             vmin, vmax = BREEDS[active_breed][index_key]
             x_min_green = self._bound_to_pos(vmin, class_nums, upper_bounds)
@@ -750,16 +984,7 @@ class GraphsWidget(QWidget):
             )
             ax.axvline(x_max_green, color='#00B050', linestyle='-', linewidth=2.5, zorder=6)
 
-            # Критические области 1-го ранга (3 класса наружу от границ породы)
-            red_positions = []
-            if active_breed == "Mellifera":
-                red_positions.append(x_max_green + 3.0)
-            elif active_breed in ("Carnica", "Carpatica"):
-                red_positions.append(x_min_green - 3.0)
-            else:
-                red_positions.append(x_min_green - 3.0)
-                red_positions.append(x_max_green + 3.0)
-
+            red_positions = self._compute_rank1_positions(active_breed, x_min_green, x_max_green)
             for r_idx, rx in enumerate(red_positions):
                 if class_nums[0] - 0.5 <= rx <= class_nums[-1] + 0.5:
                     ax.axvline(
@@ -768,7 +993,7 @@ class GraphsWidget(QWidget):
                         zorder=6
                     )
 
-        # 5. Верхняя ось X: верхние численные границы каждого класса (вертикально 90°, с запятой)
+        # Верхняя ось X: верхние численные границы каждого класса (вертикально 90°, с запятой)
         ax_top = ax.twiny()
         ax_top.set_xlim(ax.get_xlim())
         ax_top.set_xticks(class_nums)
@@ -777,24 +1002,355 @@ class GraphsWidget(QWidget):
         ax_top.set_xticklabels(top_labels, rotation=90, fontsize=8.2, color='#111111')
         ax_top.tick_params(axis='x', pad=2, length=3)
 
-        ax.set_xlabel("Классы", fontsize=10.5, fontweight='bold', color='#000000')
+        ax.set_xlabel("Классы", fontsize=10.5, fontweight='bold', color='#000000', labelpad=6)
         ax.set_ylabel("Кол-во, шт.", fontsize=10.5, fontweight='bold', color='#000000')
-        ax.set_title(title, fontsize=12.5, fontweight='bold', color='#000000', pad=36)
-        ax.legend(fontsize=8.5, loc='upper right', frameon=True, facecolor='#ffffff', edgecolor='#888888')
+        ax.set_title(title, fontsize=12.5, fontweight='bold', color='#000000', pad=38)
+        ax.legend(
+            fontsize=8.6,
+            loc='upper center',
+            bbox_to_anchor=(0.5, -0.17),
+            ncol=4,
+            frameon=True,
+            facecolor='#ffffff',
+            edgecolor='#888888',
+        )
 
         for spine in ax.spines.values():
             spine.set_edgecolor('#000000')
             spine.set_linewidth(1.0)
 
-        plt.tight_layout()
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.77, bottom=0.22)
         buf = BytesIO()
-        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight')
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.20)
         buf.seek(0)
+        png_bytes = buf.getvalue()
         plt.close(fig)
 
-        pixmap = QPixmap()
-        pixmap.loadFromData(buf.getvalue())
-        label_widget.setPixmap(pixmap)
+        if apply_to_widget:
+            self._apply_png_to_label(label_widget, png_bytes)
+        return png_bytes
+
+    def _render_poroda_pchel_line_chart(
+        self,
+        values: List[float],
+        title: str,
+        index_key: str,
+        upper_bounds: Tuple[float, ...],
+        class_num_start: int,
+        x_axis_label: str,
+        active_breed: str,
+        label_widget: ScalableGraphLabel,
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
+        """
+        Отрисовать линейный частотный график индекса в стиле программы «Порода пчел»:
+        - Нижняя ось X: номера классов (по Ф. Руттнеру для CI, по В. Круберу для DsA и HI)
+        - Верхняя ось X (twiny): верхние числовые границы классов
+        - Синяя ломаная линия с маркерами точек + мягкая полупрозрачная заливка (alpha=0.14)
+        - Вертикальные зелёные линии границ целевой/превалирующей породы и красные линии 1-го ранга (±3 класса)
+        - Горизонтальная легенда под графиком.
+        """
+        import numpy as np
+
+        if not values:
+            if apply_to_widget and label_widget is not None:
+                label_widget.setText(f"{title}\n\nНет данных")
+            return None
+
+        counts = self._bin_kartashov_frequency(values, upper_bounds)
+        n_bins = len(upper_bounds)
+        class_nums = [class_num_start + i for i in range(n_bins)]
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
+
+        # Определяем границы целевой/превалирующей породы и 1-го ранга на полной шкале
+        x_min_green: Optional[float] = None
+        x_max_green: Optional[float] = None
+        red_positions: List[float] = []
+        if active_breed in BREEDS:
+            vmin, vmax = BREEDS[active_breed][index_key]
+            x_min_green = self._bound_to_pos(vmin, class_nums, upper_bounds)
+            x_max_green = self._bound_to_pos(vmax, class_nums, upper_bounds)
+            red_positions = self._compute_rank1_positions(active_breed, x_min_green, x_max_green)
+
+        # Выбираем осмысленный диапазон классов вокруг данных, границ породы и 1-го ранга
+        interesting_indices: List[int] = [i for i, c in enumerate(counts) if c > 0]
+        for pos in ([x_min_green, x_max_green] + red_positions):
+            if pos is None:
+                continue
+            idx_approx = int(round(pos - class_num_start))
+            if 0 <= idx_approx < n_bins:
+                interesting_indices.append(idx_approx)
+
+        if interesting_indices:
+            lo_idx = max(0, min(interesting_indices) - 2)
+            hi_idx = min(n_bins - 1, max(interesting_indices) + 2)
+            min_window = min(16, n_bins)
+            if hi_idx - lo_idx + 1 < min_window:
+                need = min_window - (hi_idx - lo_idx + 1)
+                add_left = need // 2
+                add_right = need - add_left
+                lo_idx = max(0, lo_idx - add_left)
+                hi_idx = min(n_bins - 1, hi_idx + add_right)
+                if hi_idx - lo_idx + 1 < min_window:
+                    lo_idx = max(0, hi_idx - min_window + 1)
+                    hi_idx = min(n_bins - 1, lo_idx + min_window - 1)
+        else:
+            lo_idx, hi_idx = 0, n_bins - 1
+
+        vis_classes = class_nums[lo_idx : hi_idx + 1]
+        vis_bounds = upper_bounds[lo_idx : hi_idx + 1]
+        vis_counts = counts[lo_idx : hi_idx + 1]
+
+        fig, ax = plt.subplots(figsize=(13.4, 5.6), dpi=render_dpi)
+        fig.patch.set_facecolor('#ffffff')
+        ax.set_facecolor('#ffffff')
+
+        max_count = max(vis_counts) if vis_counts else 0
+        y_top = self._compute_y_axis_top(max_count, headroom_ratio=1.20)
+        major_step = 5 if y_top <= 50 else 10
+        minor_step = 1 if y_top <= 50 else 2
+
+        ax.set_xlim(vis_classes[0] - 0.6, vis_classes[-1] + 0.6)
+        ax.set_ylim(0, y_top)
+        ax.set_xticks(vis_classes)
+        ax.set_xticklabels([str(c) for c in vis_classes], fontsize=9.2, fontweight='bold', color='#1a1a1a')
+        ax.yaxis.set_major_locator(MultipleLocator(major_step))
+        ax.yaxis.set_minor_locator(MultipleLocator(minor_step))
+        ax.grid(True, which='major', axis='both', color='#adb5bd', linestyle='-', linewidth=0.75, alpha=0.65, zorder=0)
+        ax.grid(True, which='minor', axis='y', color='#dee2e6', linestyle='--', linewidth=0.5, alpha=0.65, zorder=0)
+
+        # Вертикальные границы целевой породы (зелёные) и 1-го ранга (красные)
+        if x_min_green is not None and x_max_green is not None:
+            breed_ru = BREED_SHORT_NAMES_RU.get(active_breed, active_breed)
+            ax.axvspan(x_min_green, x_max_green, color='#2b8a3e', alpha=0.06, zorder=1)
+            ax.axvline(
+                x_min_green, color='#00B050', linestyle='-', linewidth=2.4,
+                label=f'Границы породы ({breed_ru})', zorder=5
+            )
+            ax.axvline(x_max_green, color='#00B050', linestyle='-', linewidth=2.4, zorder=5)
+
+            red_labeled = False
+            for rx in red_positions:
+                if vis_classes[0] - 0.5 <= rx <= vis_classes[-1] + 0.5:
+                    ax.axvline(
+                        rx, color='#e03131', linestyle='--', linewidth=2.1,
+                        label='Граница 1-го ранга (±3 кл.)' if not red_labeled else None,
+                        zorder=5
+                    )
+                    red_labeled = True
+
+        # Синяя ломаная линия с маркерами точек + полупрозрачная заливка под кривой
+        ax.fill_between(vis_classes, vis_counts, 0, color='#1971c2', alpha=0.14, zorder=2)
+        ax.plot(
+            vis_classes, vis_counts,
+            color='#1971c2', linewidth=2.5,
+            marker='o', markersize=5.8,
+            markerfacecolor='#ffffff', markeredgecolor='#1971c2', markeredgewidth=1.8,
+            label='Распределение крыльев (шт.)', zorder=4
+        )
+
+        # Подписи ненулевых частот над точками для быстрой визуальной оценки
+        y_offset = max(0.28, y_top * 0.025)
+        for cx, cy in zip(vis_classes, vis_counts):
+            if cy > 0:
+                ax.text(
+                    cx, cy + y_offset, str(cy),
+                    ha='center', va='bottom', fontsize=8.4, fontweight='bold',
+                    color='#1864ab', zorder=6
+                )
+
+        # Верхняя ось X: числовые границы классов
+        ax_top = ax.twiny()
+        ax_top.set_xlim(ax.get_xlim())
+        ax_top.set_xticks(vis_classes)
+        fmt_precision = 3 if index_key == "HI" else 2
+        top_labels = [f"{b:.{fmt_precision}f}".replace(".", ",") for b in vis_bounds]
+        ax_top.set_xticklabels(top_labels, rotation=90, fontsize=8.3, color='#343a40')
+        ax_top.tick_params(axis='x', pad=2, length=3)
+
+        valid_vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+        mean_val = float(np.mean(valid_vals)) if valid_vals else 0.0
+        mean_fmt = f"{mean_val:.3f}" if index_key == "HI" else f"{mean_val:.2f}"
+        full_title = f"{title} (n={len(valid_vals)}, среднее={mean_fmt})"
+
+        ax.set_xlabel(x_axis_label, fontsize=10.5, fontweight='bold', color='#1a1a1a', labelpad=6)
+        ax.set_ylabel("Количество крыльев, шт.", fontsize=10.5, fontweight='bold', color='#1a1a1a')
+        ax.set_title(full_title, fontsize=12.0, fontweight='bold', color='#1a1a1a', pad=38)
+
+        ax.legend(
+            fontsize=8.6,
+            loc='upper center',
+            bbox_to_anchor=(0.5, -0.17),
+            ncol=3,
+            frameon=True,
+            facecolor='#ffffff',
+            edgecolor='#ced4da',
+        )
+
+        for spine in ax.spines.values():
+            spine.set_edgecolor('#495057')
+            spine.set_linewidth(1.0)
+
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.77, bottom=0.22)
+        buf = BytesIO()
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.20)
+        buf.seek(0)
+        png_bytes = buf.getvalue()
+        plt.close(fig)
+
+        if apply_to_widget:
+            self._apply_png_to_label(label_widget, png_bytes)
+        return png_bytes
+
+    def _render_poroda_pchel_pies(
+        self,
+        ci_values: List[float],
+        dsa_values: List[float],
+        hi_values: List[float],
+        label_widget: ScalableGraphLabel,
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
+        """
+        Отрисовать 2 круговые диаграммы породного состава как в программе «Порода пчел»:
+        - Слева: «Породный состав исследованного образца» (фактический % по классическим породам + вне стандарта)
+        - Справа: «Породный состав семьи по вероятностной оценке» (calculate_breed_probability, нормированный к 100%)
+        """
+        n_pts = min(len(ci_values), len(dsa_values), len(hi_values))
+        if n_pts == 0:
+            if apply_to_widget and label_widget is not None:
+                label_widget.setText("ПОРОДНЫЙ СОСТАВ (КРУГОВЫЕ ДИАГРАММЫ)\n\nДанные не загружены")
+            return None
+
+        ci_list = [float(v) for v in ci_values[:n_pts]]
+        dsa_list = [float(v) for v in dsa_values[:n_pts]]
+        hi_list = [float(v) for v in hi_values[:n_pts]]
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
+
+        # 1. Фактический состав образца по классическим породам + «Вне стандарта / помесь»
+        actual_counts: Dict[str, int] = {b: 0 for b in CLASSIC_BREEDS}
+        other_count = 0
+        for i in range(n_pts):
+            found, _ = identify_breed(ci_list[i], dsa_list[i], hi_list[i])
+            classic_hits = [b for b in CLASSIC_BREEDS if b in found]
+            if classic_hits:
+                for b in classic_hits:
+                    actual_counts[b] += 1
+            else:
+                other_count += 1
+
+        total_actual = sum(actual_counts.values()) + other_count
+        left_entries: List[Tuple[str, str, float, str]] = []
+        if total_actual > 0:
+            for b in CLASSIC_BREEDS:
+                pct = 100.0 * actual_counts[b] / total_actual
+                if pct > 0.01:
+                    left_entries.append((
+                        b,
+                        BREED_NAMES_RU.get(b, b),
+                        pct,
+                        PIE_BREED_COLORS[b],
+                    ))
+            if other_count > 0:
+                pct_other = 100.0 * other_count / total_actual
+                left_entries.append((
+                    "Other",
+                    "Вне стандарта / помесь",
+                    pct_other,
+                    PIE_BREED_COLORS["Other"],
+                ))
+        if not left_entries:
+            left_entries.append(("Other", "Вне стандарта / помесь", 100.0, PIE_BREED_COLORS["Other"]))
+
+        # 2. Вероятностный состав семьи по calculate_breed_probability (нормированный к 100%, защита от нулевой суммы)
+        probs_raw: Dict[str, float] = {}
+        for b in CLASSIC_BREEDS:
+            val = calculate_breed_probability(ci_list, dsa_list, hi_list, b)
+            probs_raw[b] = float(val) if (val is not None and math.isfinite(float(val)) and float(val) > 0.0) else 0.0
+
+        sum_probs = sum(probs_raw.values())
+        right_entries: List[Tuple[str, str, float, str]] = []
+        if sum_probs > 1e-9:
+            for b in CLASSIC_BREEDS:
+                pct = 100.0 * probs_raw[b] / sum_probs
+                if pct > 0.01:
+                    right_entries.append((
+                        b,
+                        BREED_NAMES_RU.get(b, b),
+                        pct,
+                        PIE_BREED_COLORS[b],
+                    ))
+        if not right_entries:
+            right_entries.append((
+                "Other",
+                "Вне стандарта / нет совпадения",
+                100.0,
+                PIE_BREED_COLORS["Other"],
+            ))
+
+        fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=render_dpi)
+        fig.patch.set_facecolor('#ffffff')
+        fig.suptitle(
+            f"ПОРОДНЫЙ СОСТАВ СЕМЬИ (ПРОБА ИЗ {n_pts} КРЫЛЬЕВ)",
+            fontsize=13.5, fontweight='bold', color='#1a1a1a', y=0.97
+        )
+
+        def _draw_pie(ax, entries: List[Tuple[str, str, float, str]], subtitle: str):
+            ax.set_facecolor('#ffffff')
+            # Сортируем по убыванию доли, чтобы лидирующая порода всегда была первой
+            ordered = sorted(entries, key=lambda item: item[2], reverse=True)
+            keys = [e[0] for e in ordered]
+            labels = [e[1] for e in ordered]
+            values_pct = [e[2] for e in ordered]
+            colors = [e[3] for e in ordered]
+
+            explode = [0.055 if (i == 0 and len(values_pct) > 1) else 0.0 for i in range(len(values_pct))]
+
+            wedges, _texts, autotexts = ax.pie(
+                values_pct,
+                explode=explode,
+                colors=colors,
+                startangle=90,
+                counterclock=False,
+                pctdistance=0.68,
+                autopct=lambda p: f"{p:.1f}%" if p >= 7.0 else "",
+                wedgeprops=dict(edgecolor='#ffffff', linewidth=2.0),
+                textprops=dict(fontsize=9.2, fontweight='bold'),
+            )
+
+            for key, auto_txt in zip(keys, autotexts):
+                auto_txt.set_color('#1a1a1a' if key == "Ligustica" else '#ffffff')
+
+            ax.set_aspect('equal')
+            ax.set_title(subtitle, fontsize=11.0, fontweight='bold', color='#1a1a1a', pad=10)
+
+            legend_labels = [f"{lbl} - {pct:.1f}%" for lbl, pct in zip(labels, values_pct)]
+            ax.legend(
+                wedges,
+                legend_labels,
+                loc='upper center',
+                bbox_to_anchor=(0.5, -0.04),
+                ncol=1,
+                fontsize=8.9,
+                frameon=True,
+                facecolor='#f8f9fa',
+                edgecolor='#dee2e6',
+            )
+
+        _draw_pie(ax_left, left_entries, "Породный состав исследованного образца")
+        _draw_pie(ax_right, right_entries, "Породный состав семьи по вероятностной оценке")
+
+        fig.subplots_adjust(left=0.04, right=0.96, top=0.84, bottom=0.25, wspace=0.18)
+        buf = BytesIO()
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.22)
+        buf.seek(0)
+        png_bytes = buf.getvalue()
+        plt.close(fig)
+
+        if apply_to_widget:
+            self._apply_png_to_label(label_widget, png_bytes)
+        return png_bytes
 
     def _render_classic_or_kde_histogram(
         self,
@@ -806,20 +1362,23 @@ class GraphsWidget(QWidget):
         label_widget: ScalableGraphLabel,
         color: str,
         with_density_curve: bool = False,
-    ):
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> Optional[bytes]:
         """Отрисовать классическую столбчатую гистограмму (Вариант 1) или гистограмму с плавной кривой плотности (Вариант 2)."""
         import numpy as np
-        from io import BytesIO
 
         if not values:
-            label_widget.setText(f"{title}\n\nНет данных")
-            return
+            if apply_to_widget and label_widget is not None:
+                label_widget.setText(f"{title}\n\nНет данных")
+            return None
 
-        fig, ax = plt.subplots(figsize=(12.5, 5.2), dpi=115)
+        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
+        fig, ax = plt.subplots(figsize=(12.5, 5.3), dpi=render_dpi)
         fig.patch.set_facecolor('#ffffff')
         ax.set_facecolor('#f9f9f9')
 
-        fig.suptitle(title, fontsize=15, color='#222222', fontweight='bold', y=0.98)
+        fig.suptitle(title, fontsize=15, color='#222222', fontweight='bold', y=0.97)
 
         n, bins, patches = ax.hist(values, bins=15, color=color, edgecolor='#333333', alpha=0.72)
 
@@ -840,13 +1399,15 @@ class GraphsWidget(QWidget):
                 ax.annotate(
                     f'№{wings_str}',
                     xy=(patch.get_x() + patch.get_width() / 2, count),
-                    ha='center', va='bottom', fontsize=10, color='#cc6600',
+                    ha='center', va='bottom', fontsize=9.5, color='#cc6600',
                     rotation=35, fontweight='bold'
                 )
 
         mean = float(np.mean(values))
         std = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
 
+        max_bar = float(np.max(n)) if len(n) > 0 else 1.0
+        max_curve = 0.0
         if with_density_curve and len(values) >= 2 and std > 1e-9:
             data_min, data_max = min(values), max(values)
             span = max(1e-6, data_max - data_min)
@@ -856,8 +1417,11 @@ class GraphsWidget(QWidget):
             vals_arr = np.asarray(values, dtype=float)[:, None]
             kernels = np.exp(-0.5 * ((xs[None, :] - vals_arr) / bw) ** 2) / (bw * math.sqrt(2.0 * math.pi))
             ys = kernels.mean(axis=0) * len(values) * bin_w
+            max_curve = float(np.max(ys)) if len(ys) > 0 else 0.0
             ax.plot(xs, ys, color='#1864ab', linewidth=2.6, label='Плавная кривая плотности (KDE)', zorder=5)
             ax.fill_between(xs, ys, 0, color='#1864ab', alpha=0.10, zorder=2)
+
+        ax.set_ylim(0, max(max_bar, max_curve, 1.0) * 1.24 + 0.4)
 
         ax.axvline(
             mean, color='#ff8800', linestyle='--', linewidth=2,
@@ -877,78 +1441,273 @@ class GraphsWidget(QWidget):
         margin = data_range * 0.12 if data_range > 0 else 0.5
         ax.set_xlim(data_min - margin, data_max + margin)
 
-        ax.set_xlabel(xlabel, fontsize=12, color='#222222')
-        ax.set_ylabel('Количество крыльев', fontsize=12, color='#222222')
+        ax.set_xlabel(xlabel, fontsize=11.5, color='#222222')
+        ax.set_ylabel('Количество крыльев', fontsize=11.5, color='#222222')
         ax.tick_params(colors='#222222', labelsize=10)
-        ax.legend(fontsize=9, loc='upper right', facecolor='#ffffff', edgecolor='#cccccc')
+        ax.legend(
+            fontsize=8.8, loc='upper center', bbox_to_anchor=(0.5, -0.17),
+            ncol=4, facecolor='#ffffff', edgecolor='#cccccc'
+        )
         ax.grid(True, alpha=0.3, linestyle='--', color='#999999')
 
         for spine in ax.spines.values():
             spine.set_edgecolor('#cccccc')
 
-        plt.tight_layout(rect=[0, 0, 1, 0.94])
-
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.22)
         buf = BytesIO()
-        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight')
+        fig.savefig(buf, format='png', facecolor='#ffffff', bbox_inches='tight', pad_inches=0.20)
         buf.seek(0)
+        png_bytes = buf.getvalue()
         plt.close(fig)
 
-        pixmap = QPixmap()
-        pixmap.loadFromData(buf.getvalue())
-        label_widget.setPixmap(pixmap)
+        if apply_to_widget:
+            self._apply_png_to_label(label_widget, png_bytes)
+        return png_bytes
 
-    def _render_index_charts(self, ci_values, dsa_values, hi_values, wing_numbers=None):
-        """Отрисовать 3 графика индексов (CI, DsA, HI) в выбранном стиле (0, 1 или 2)."""
+    def _render_index_charts(
+        self,
+        ci_values,
+        dsa_values,
+        hi_values,
+        wing_numbers=None,
+        dpi: Optional[int] = None,
+        apply_to_widget: bool = True,
+    ) -> List[bytes]:
+        """Отрисовать графики индексов CI, DsA, HI (и круговые диаграммы в стиле 3)."""
         style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
+        if apply_to_widget:
+            self.graph_pies.setVisible(style_idx == 3)
+
+        rendered: List[bytes] = []
 
         if style_idx == 2:
             active_breed = self._resolve_active_breed(ci_values, dsa_values, hi_values)
-            # График 5: CI — 26 классов (1..26), границы KARTASHOV_CI_BOUNDS[1:27] (0.76 .. 5.67)
-            self._render_excel_kartashov_chart(
+            # График 5: CI - 26 классов (1..26), границы KARTASHOV_CI_BOUNDS[1:27] (0.76 .. 5.67)
+            b_ci = self._render_excel_kartashov_chart(
                 ci_values, wing_numbers,
                 "5. Распределение частоты CI по классам", "CI",
                 KARTASHOV_CI_BOUNDS, 1, 27, 1,
                 active_breed, self.graph_ci,
+                dpi=dpi, apply_to_widget=apply_to_widget,
             )
-            # График 6: DsA — 30 классов (6..35), границы KARTASHOV_DSA_BOUNDS[1:31] (-15.31 .. +12.39)
-            self._render_excel_kartashov_chart(
+            # График 6: DsA - 30 классов (6..35), границы KARTASHOV_DSA_BOUNDS[1:31] (-15.31 .. +12.39)
+            b_dsa = self._render_excel_kartashov_chart(
                 dsa_values, wing_numbers,
                 "6. Распределение частоты DsA по классам", "DsA",
                 KARTASHOV_DSA_BOUNDS, 1, 31, 6,
                 active_breed, self.graph_dsa,
+                dpi=dpi, apply_to_widget=apply_to_widget,
             )
-            # График 7: HI — 32 класса (6..37), границы KARTASHOV_HI_BOUNDS[1:33] (0.616 .. 1.420)
-            self._render_excel_kartashov_chart(
+            # График 7: HI - 32 класса (6..37), границы KARTASHOV_HI_BOUNDS[1:33] (0.616 .. 1.420)
+            b_hi = self._render_excel_kartashov_chart(
                 hi_values, wing_numbers,
                 "7. Распределение частоты HI по классам", "HI",
                 KARTASHOV_HI_BOUNDS, 1, 33, 6,
                 active_breed, self.graph_hi,
+                dpi=dpi, apply_to_widget=apply_to_widget,
             )
+            for item in (b_ci, b_dsa, b_hi):
+                if item:
+                    rendered.append(item)
+        elif style_idx == 3:
+            active_breed = self._resolve_active_breed(ci_values, dsa_values, hi_values)
+            b_ci = self._render_poroda_pchel_line_chart(
+                ci_values,
+                "Кубитальный индекс (CI) - классы Ф. Руттнера", "CI",
+                CI_CLASS_BOUNDS, 1, "Классы по Ф. Руттнеру",
+                active_breed, self.graph_ci,
+                dpi=dpi, apply_to_widget=apply_to_widget,
+            )
+            b_dsa = self._render_poroda_pchel_line_chart(
+                dsa_values,
+                "Дискоидальное смещение (DsA) - классы В. Крубера", "DsA",
+                DSA_CLASS_BOUNDS, 6, "Классы по В. Круберу",
+                active_breed, self.graph_dsa,
+                dpi=dpi, apply_to_widget=apply_to_widget,
+            )
+            b_hi = self._render_poroda_pchel_line_chart(
+                hi_values,
+                "Гантельный индекс (HI) - классы В. Крубера", "HI",
+                HI_CLASS_BOUNDS, 6, "Классы по В. Круберу",
+                active_breed, self.graph_hi,
+                dpi=dpi, apply_to_widget=apply_to_widget,
+            )
+            b_pies = self._render_poroda_pchel_pies(
+                ci_values, dsa_values, hi_values, self.graph_pies,
+                dpi=dpi, apply_to_widget=apply_to_widget,
+            )
+            for item in (b_ci, b_dsa, b_hi, b_pies):
+                if item:
+                    rendered.append(item)
         else:
             with_kde = (style_idx == 1)
             ci_ranges = {b: r['CI'] for b, r in BREEDS.items()}
-            self._render_classic_or_kde_histogram(
+            b_ci = self._render_classic_or_kde_histogram(
                 ci_values, wing_numbers,
                 'КУБИТАЛЬНЫЙ ИНДЕКС (CI)', 'Кубитальный индекс (CI)',
-                ci_ranges, self.graph_ci, '#5dade2', with_density_curve=with_kde
+                ci_ranges, self.graph_ci, '#5dade2',
+                with_density_curve=with_kde, dpi=dpi, apply_to_widget=apply_to_widget,
             )
 
             dsa_ranges = {b: r['DsA'] for b, r in BREEDS.items()}
-            self._render_classic_or_kde_histogram(
+            b_dsa = self._render_classic_or_kde_histogram(
                 dsa_values, wing_numbers,
                 'ДИСКОИДАЛЬНОЕ СМЕЩЕНИЕ (DsA)', 'Градусы (°)',
-                dsa_ranges, self.graph_dsa, '#58d68d', with_density_curve=with_kde
+                dsa_ranges, self.graph_dsa, '#58d68d',
+                with_density_curve=with_kde, dpi=dpi, apply_to_widget=apply_to_widget,
             )
 
             hi_ranges = {b: r['HI'] for b, r in BREEDS.items()}
-            self._render_classic_or_kde_histogram(
+            b_hi = self._render_classic_or_kde_histogram(
                 hi_values, wing_numbers,
                 'ГАНТЕЛЬНЫЙ ИНДЕКС (HI)', 'Гантельный индекс (HI)',
-                hi_ranges, self.graph_hi, '#f5b041', with_density_curve=with_kde
+                hi_ranges, self.graph_hi, '#f5b041',
+                with_density_curve=with_kde, dpi=dpi, apply_to_widget=apply_to_widget,
             )
+            for item in (b_ci, b_dsa, b_hi):
+                if item:
+                    rendered.append(item)
+
+        return rendered
+
+    def save_visible_graphs_png(self, target_path: Union[Path, str], dpi: int = DEFAULT_EXPORT_DPI) -> Path:
+        """
+        Отрендерить все видимые сейчас графики в высоком разрешении (по умолчанию 200 DPI),
+        склеить их вертикально на белом фоне с отступами и атомарно сохранить в target_path.
+        """
+        if not MATPLOTLIB_AVAILABLE:
+            raise RuntimeError("matplotlib не установлен")
+        if not self._has_valid_data():
+            raise ValueError("Нет данных для сохранения графиков")
+
+        from PIL import Image, ImageDraw
+
+        export_dpi = max(72, int(dpi))
+        dest_path = Path(target_path)
+        ci_v, dsa_v, hi_v, w_nums = self._pending_data
+
+        plt.style.use('default')
+        png_blocks: List[bytes] = []
+
+        if self._should_show_2d_map():
+            map_bytes = self._render_2d_map(
+                ci_v, dsa_v, hi_v, w_nums, dpi=export_dpi, apply_to_widget=False
+            )
+            if map_bytes:
+                png_blocks.append(map_bytes)
+
+        index_blocks = self._render_index_charts(
+            ci_v, dsa_v, hi_v, w_nums, dpi=export_dpi, apply_to_widget=False
+        )
+        png_blocks.extend(index_blocks)
+
+        if not png_blocks:
+            raise ValueError("Нет видимых графиков для сохранения")
+
+        images: List[Image.Image] = []
+        try:
+            for block in png_blocks:
+                with Image.open(BytesIO(block)) as img_raw:
+                    images.append(img_raw.convert("RGB"))
+
+            pad_x = max(20, int(round(export_dpi * 0.16)))
+            pad_y = max(20, int(round(export_dpi * 0.16)))
+            gap_y = max(18, int(round(export_dpi * 0.14)))
+
+            max_w = max(im.width for im in images)
+            canvas_w = max_w + 2 * pad_x
+            canvas_h = sum(im.height for im in images) + 2 * pad_y + gap_y * max(0, len(images) - 1)
+
+            canvas = Image.new("RGB", (canvas_w, canvas_h), (255, 255, 255))
+            draw = ImageDraw.Draw(canvas)
+
+            cur_y = pad_y
+            for idx, im in enumerate(images):
+                offset_x = (canvas_w - im.width) // 2
+                canvas.paste(im, (offset_x, cur_y))
+                cur_y += im.height
+                if idx < len(images) - 1:
+                    sep_y = cur_y + gap_y // 2
+                    draw.line(
+                        [(pad_x, sep_y), (canvas_w - pad_x, sep_y)],
+                        fill=(226, 232, 240),
+                        width=max(1, export_dpi // 150),
+                    )
+                    cur_y += gap_y
+
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                dir=str(dest_path.parent),
+                prefix=f".{dest_path.stem}_",
+                suffix=".tmp.png",
+            )
+            os.close(tmp_fd)
+            tmp_path = Path(tmp_name)
+            try:
+                canvas.save(str(tmp_path), format="PNG", dpi=(export_dpi, export_dpi), optimize=True)
+                os.replace(str(tmp_path), str(dest_path))
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+            finally:
+                canvas.close()
+        finally:
+            for im in images:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+
+        return dest_path
+
+    def _on_save_png_clicked(self):
+        if not self._has_valid_data():
+            QMessageBox.information(self, "Сохранение графиков", "Нет данных для сохранения графиков.")
+            return
+
+        safe_name = self._sanitize_filename(self._export_sample_name)
+        default_filename = f"{safe_name}_графики.png" if safe_name else "графики.png"
+        if self._export_save_dir is not None and self._export_save_dir.exists():
+            base_dir = self._export_save_dir
+        else:
+            base_dir = Path.home()
+        default_path = str(base_dir / default_filename)
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Сохранить графики (PNG)",
+            default_path,
+            "PNG изображения (*.png);;Все файлы (*)",
+        )
+        if not file_path:
+            return
+
+        target = Path(file_path)
+        if target.suffix.lower() != ".png":
+            target = target.with_suffix(".png")
+
+        try:
+            saved = self.save_visible_graphs_png(target, dpi=DEFAULT_EXPORT_DPI)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "Ошибка сохранения графиков",
+                f"Не удалось сохранить графики в PNG:\n{exc}",
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Графики сохранены",
+            f"Графики успешно сохранены в высоком качестве (200 DPI):\n{saved}",
+        )
 
     def update_graphs(self, ci_values, dsa_values, hi_values, wing_numbers=None, **kwargs):
-        """Обновить 2D-карту породности и графики индексов с данными о крыльях"""
+        """Обновить 2D-карту породности, графики индексов и круговые диаграммы по данным крыльев."""
         self._pending_data = (
             list(ci_values or []),
             list(dsa_values or []),
@@ -956,6 +1715,10 @@ class GraphsWidget(QWidget):
             list(wing_numbers) if wing_numbers else None,
         )
         self._graphs_dirty = False
+
+        has_data = self._has_valid_data()
+        if hasattr(self, "btn_save_png"):
+            self.btn_save_png.setEnabled(MATPLOTLIB_AVAILABLE and has_data)
 
         if not MATPLOTLIB_AVAILABLE:
             self.graph_ci.setText("matplotlib не установлен")
@@ -969,12 +1732,12 @@ class GraphsWidget(QWidget):
                 for i, (ci, dsa, hi) in enumerate(zip(ci_values, dsa_values, hi_values)):
                     self.wing_data.append((wing_numbers[i] if i < len(wing_numbers) else i + 1, ci, dsa, hi))
 
-            # 1. Отрисовываем 2D-карту породности / Матрицу 2×2 Карташёва
+            # 1. Отрисовываем 2D-карту породности / Матрицу 2x2 Карташёва (либо скрываем при стиле 3 + Авто)
             self._render_2d_map(ci_values, dsa_values, hi_values, wing_numbers)
 
-            # 2. Отрисовываем 3 графика индексов в выбранном стиле (0, 1 или 2)
+            # 2. Отрисовываем графики индексов в выбранном стиле (0, 1, 2 или 3 + круговые)
             self._render_index_charts(ci_values, dsa_values, hi_values, wing_numbers)
 
         except Exception as e:
-            for graph in (self.graph_map_2d, self.graph_ci, self.graph_dsa, self.graph_hi):
+            for graph in (self.graph_map_2d, self.graph_ci, self.graph_dsa, self.graph_hi, self.graph_pies):
                 graph.setText(f"Ошибка построения графиков: {e}")
