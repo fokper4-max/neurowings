@@ -102,6 +102,7 @@ hiddenimports = [
     'anyio._backends._asyncio',
     'neurowings.batch_cli',
     'neurowings.core.aek_io',
+    'neurowings.core.ai_interpreter',
     # PyTorch зависимости
     'torch.nn',
     'torch.nn.functional',
@@ -132,7 +133,12 @@ for _opt_mod in (
     'PIL._imagingft',
     'win32ctypes.core',
     'win32ctypes.core.ctypes',
+    'neurowings.core._embedded_ai_defaults',
 ):
+    if _opt_mod == 'neurowings.core._embedded_ai_defaults':
+        if (neurowings_dir / 'core' / '_embedded_ai_defaults.py').is_file():
+            hiddenimports.append(_opt_mod)
+        continue
     try:
         if _ilu.find_spec(_opt_mod) is not None:
             hiddenimports.append(_opt_mod)

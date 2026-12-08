@@ -64,6 +64,18 @@ from .update_manager import (
     save_update_prefs,
 )
 
+from .ai_interpreter import (
+    DEFAULT_AI_BASE_URL,
+    DEFAULT_AI_PRIMARY_MODEL,
+    DEFAULT_AI_FALLBACK_MODEL,
+    resolve_effective_ai_config,
+    request_ai_interpretation,
+    build_colony_ai_payload,
+    build_apiary_ai_payload,
+    build_offline_human_explanation,
+    render_ai_markdown_to_html,
+)
+
 __all__ = [
     # models (torch first)
     'TORCH_AVAILABLE', 'TORCH_IMPORT_ERROR',
@@ -101,4 +113,9 @@ __all__ = [
     'parse_semver', 'compare_versions', 'classify_version_relation',
     'fetch_available_releases', 'fetch_update_bundle', 'resolve_release_sha256',
     'load_update_prefs', 'save_update_prefs',
+    # ai_interpreter
+    'DEFAULT_AI_BASE_URL', 'DEFAULT_AI_PRIMARY_MODEL', 'DEFAULT_AI_FALLBACK_MODEL',
+    'resolve_effective_ai_config', 'request_ai_interpretation',
+    'build_colony_ai_payload', 'build_apiary_ai_payload',
+    'build_offline_human_explanation', 'render_ai_markdown_to_html',
 ]

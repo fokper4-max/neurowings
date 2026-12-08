@@ -22,7 +22,7 @@ from .data_models import Wing, ImageData
 from .colony_analysis import ColonyAnalysisResult, analyze_colony
 
 
-def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="95% эллипс семьи"):
+def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="Область 95% семьи"):
     """Нарисовать 95% доверительный эллипс двумерного распределения (x_vals, y_vals)."""
     from matplotlib.patches import Ellipse
 
@@ -219,8 +219,8 @@ def generate_pdf_passport(
 
     stats_line = (
         f"Крыльев: {res.total}  |  "
-        f"Идентифицировано: {res.identified} ({res.id_wings_pct:.1f}%)  |  "
-        f"В целевой породе: {in_target_count} ({in_target_pct:.1f}%)"
+        f"В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%)  |  "
+        f"В выбранной породе: {in_target_count} ({in_target_pct:.1f}%)"
     )
     stats_fontsize = 8.4 if len(stats_line) <= 90 else 7.8
     ax_header.text(
@@ -245,7 +245,7 @@ def generate_pdf_passport(
     ax_table = fig.add_subplot(gs[1, :])
     ax_table.axis("off")
     ax_table.set_title(
-        "Сводные биометрические показатели крыльев рабочей пчелы",
+        "Основные промеры крыльев семьи",
         fontsize=11, fontweight="bold", color="#2c5aa0", loc="left", pad=5,
     )
 
@@ -263,20 +263,27 @@ def generate_pdf_passport(
 
     col_labels = [
         "Показатель",
-        "Среднее ±\nошибка",
+        "Среднее ±\nточность",
         "СКО\n(σ)",
         "Разброс\n(Kvar)",
         "Мин .. Макс",
         "Стандарт\nпороды",
-        "Баллы\n(цел./гибр.)",
+        "Баллы\n(ровн./чист.)",
     ]
     col_widths = [0.205, 0.140, 0.075, 0.215, 0.135, 0.125, 0.105]
+
+    def _fmt_cv_integrity(cv_val: float, integrity_txt: str) -> str:
+        if "(" in integrity_txt:
+            wrapped = integrity_txt.replace(" (", "\n(", 1)
+            return f"{cv_val:.1f}%\n{wrapped}"
+        return f"{cv_val:.1f}%\n({integrity_txt})"
+
     table_rows = [
         [
             "Кубит. индекс (CI)",
             f"{res.ci.mean:.3f} ± {res.ci.sem:.3f}\n({res.alpatov_pct:.1f}% Алпатова)",
             f"{res.ci.std:.3f}",
-            f"{res.ci.cv:.1f}%\n({res.ci_integrity})",
+            _fmt_cv_integrity(res.ci.cv, res.ci_integrity),
             f"{res.ci.min_val:.2f} .. {res.ci.max_val:.2f}",
             ci_std_str,
             f"+{res.ci_score} / +{res.ci_hyb_score}",
@@ -294,7 +301,7 @@ def generate_pdf_passport(
             "Гантельный индекс (HI)",
             f"{res.hi.mean:.3f} ± {res.hi.sem:.3f}",
             f"{res.hi.std:.3f}",
-            f"{res.hi.cv:.1f}%\n({res.hi_integrity})",
+            _fmt_cv_integrity(res.hi.cv, res.hi_integrity),
             f"{res.hi.min_val:.3f} .. {res.hi.max_val:.3f}",
             hi_std_str,
             f"+{res.hi_score} / +{res.hi_hyb_score}",

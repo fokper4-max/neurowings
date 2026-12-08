@@ -32,3 +32,6 @@ clevo_*.html
 # Local scratch files
 nul
 qc
+
+# Embedded AI client key (never commit)
+neurowings/core/_embedded_ai_defaults.py

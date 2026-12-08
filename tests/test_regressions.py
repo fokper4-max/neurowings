@@ -2577,5 +2577,706 @@ class Regression(unittest.TestCase):
    finally:
     bw.close()
 
+ # === НОВЫЕ ТЕСТЫ v2.6.0 ===
+
+ def test_ai_interpreter_config_failover_cache_offline_and_markdown(self):
+  """Резолвер конфига ИИ, санитизация/Markdown, кэш, failover (503 и черновик), офлайн и защита ключа."""
+  import json
+  from unittest.mock import patch
+  from urllib.error import HTTPError, URLError
+  from neurowings.core import ai_interpreter as ai
+
+  embedded_mock = {
+   "base_url": "https://mock-ai.local/v1",
+   "api_key": "sk-uf-embedded-mock-1234567890",
+   "primary_model": ai.DEFAULT_AI_PRIMARY_MODEL,
+   "fallback_model": ai.DEFAULT_AI_FALLBACK_MODEL,
+   "has_embedded_key": True,
+  }
+
+  # 1. resolve_effective_ai_config: embedded, custom, миграция gpt-4o-mini и явное выключение
+  with patch.object(ai, "get_embedded_ai_defaults", return_value=embedded_mock):
+   cfg_emb = ai.resolve_effective_ai_config({}, "")
+   self.assertEqual(cfg_emb["key_source"], "embedded")
+   self.assertEqual(cfg_emb["api_key"], embedded_mock["api_key"])
+   self.assertEqual(cfg_emb["base_url"], "https://mock-ai.local/v1")
+   self.assertEqual(cfg_emb["primary_model"], ai.DEFAULT_AI_PRIMARY_MODEL)
+   self.assertEqual(cfg_emb["fallback_model"], ai.DEFAULT_AI_FALLBACK_MODEL)
+   self.assertTrue(cfg_emb["enabled"])
+   self.assertTrue(cfg_emb["auto_enabled"])
+   self.assertTrue(cfg_emb["has_embedded_key"])
+   self.assertNotEqual(cfg_emb["masked_key"], embedded_mock["api_key"])
+   self.assertIn("...", cfg_emb["masked_key"])
+
+   cfg_custom = ai.resolve_effective_ai_config(
+    {
+     "base_url": "https://custom-ai.local/v1",
+     "model": "custom-primary",
+     "fallback_model": "custom-fallback",
+     "enabled": True,
+     "auto_enabled": False,
+    },
+    "sk-custom-user-key-987654321",
+   )
+   self.assertEqual(cfg_custom["key_source"], "custom")
+   self.assertEqual(cfg_custom["api_key"], "sk-custom-user-key-987654321")
+   self.assertEqual(cfg_custom["base_url"], "https://custom-ai.local/v1")
+   self.assertEqual(cfg_custom["primary_model"], "custom-primary")
+   self.assertEqual(cfg_custom["fallback_model"], "custom-fallback")
+   self.assertTrue(cfg_custom["enabled"])
+   self.assertFalse(cfg_custom["auto_enabled"])
+
+   cfg_migrated = ai.resolve_effective_ai_config(
+    {"model": "gpt-4o-mini", "enabled": False, "auto_enabled": False},
+    "",
+   )
+   self.assertEqual(cfg_migrated["key_source"], "embedded")
+   self.assertEqual(cfg_migrated["primary_model"], ai.DEFAULT_AI_PRIMARY_MODEL)
+   self.assertTrue(cfg_migrated["enabled"])
+   self.assertTrue(cfg_migrated["auto_enabled"])
+
+   cfg_disabled = ai.resolve_effective_ai_config(
+    {"enabled": False, "auto_enabled": False, "ai_v2_configured": True},
+    "",
+   )
+   self.assertEqual(cfg_disabled["key_source"], "embedded")
+   self.assertFalse(cfg_disabled["enabled"])
+   self.assertFalse(cfg_disabled["auto_enabled"])
+
+  # 2. sanitize_ai_text и render_ai_markdown_to_html
+  dirty_text = (
+   "<think>скрытые рассуждения</think>\n"
+   "Семья \u2014 чистая Карника, 10\u201315 рамок.\n"
+   "<think>незакрытый черновик"
+  )
+  cleaned = ai.sanitize_ai_text(dirty_text)
+  self.assertNotIn("<think>", cleaned)
+  self.assertNotIn("скрытые", cleaned)
+  self.assertNotIn("незакрытый", cleaned)
+  self.assertNotIn("\u2014", cleaned)
+  self.assertNotIn("\u2013", cleaned)
+  self.assertEqual(cleaned, "Семья - чистая Карника, 10-15 рамок.")
+
+  rendered = ai.render_ai_markdown_to_html("<stub>\n### Заголовок\n- **пункт**")
+  self.assertIn("&lt;stub&gt;", rendered)
+  self.assertNotIn("<stub>", rendered)
+  self.assertIn("<h4", rendered)
+  self.assertIn("Заголовок", rendered)
+  self.assertIn("<ul", rendered)
+  self.assertIn("<li", rendered)
+  self.assertIn("<b>пункт</b>", rendered)
+  self.assertNotIn("<hr", rendered.lower())
+
+  rendered_with_rule = ai.render_ai_markdown_to_html("<stub>\n---\n### Заголовок\n- **пункт**")
+  self.assertNotIn("<hr", rendered_with_rule.lower())
+
+  # 3. request_ai_interpretation (детерминированно, без реальной сети)
+  class _FakeHTTPResponse:
+   def __init__(self, body_dict, headers=None):
+    self._raw = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+    self.headers = dict(headers or {})
+
+   def read(self):
+    return self._raw
+
+   def __enter__(self):
+    return self
+
+   def __exit__(self, exc_type, exc, tb):
+    return False
+
+  flagship_raw = (
+   "<think>внутренний план</think>"
+   "### Главный итог\n"
+   "Перед вами эталонная чистопородная Карника \u2014 18 из 18 баллов, 10\u201315 сильных рамок.\n"
+   "### Что делать пчеловоду дальше\n"
+   "- Использовать семью как племенную для вывода маток и трутней."
+  )
+  fallback_raw = (
+   "### Главный итог\n"
+   "Резервная модель подтверждает чистопородную Карнику с ровными крыльями и уверенным стандартом.\n"
+   "### Что делать пчеловоду дальше\n"
+   "- Проверить миролюбие, усидчивость на сотах и зимовку."
+  )
+
+  ai.clear_ai_cache()
+  try:
+   # (a) Успешный ответ Флагмана + кэш + force_refresh
+   calls_a = []
+
+   def _urlopen_a(req, timeout=None, context=None):
+    body = json.loads(req.data.decode("utf-8"))
+    calls_a.append((body.get("model"), req.get_header("X-no-cache")))
+    return _FakeHTTPResponse(
+     {
+      "model": body.get("model"),
+      "choices": [{"finish_reason": "stop", "message": {"content": flagship_raw}}],
+     },
+     headers={"X-Router-Provider": "mock-primary", "X-Router-Model": "primary-m"},
+    )
+
+   payload_a = {"sample_name": "Семья_A", "total_score": 18, "wings_valid": 30}
+   with patch.object(ai, "has_internet_connection", return_value=True), patch.object(
+    ai, "urlopen", side_effect=_urlopen_a
+   ):
+    res1 = ai.request_ai_interpretation(
+     payload_a,
+     api_key="sk-test-flagship",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertTrue(res1["ok"])
+    self.assertFalse(res1["used_fallback"])
+    self.assertFalse(res1["from_cache"])
+    self.assertFalse(res1["offline"])
+    self.assertNotIn("\u2014", res1["text"])
+    self.assertNotIn("\u2013", res1["text"])
+    self.assertNotIn("<think>", res1["text"])
+    self.assertEqual(len(calls_a), 1)
+    self.assertEqual(calls_a[0][0], "primary-m")
+
+    res2 = ai.request_ai_interpretation(
+     payload_a,
+     api_key="sk-test-flagship",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertTrue(res2["ok"])
+    self.assertTrue(res2["from_cache"])
+    self.assertFalse(res2["used_fallback"])
+    self.assertEqual(res2["text"], res1["text"])
+    self.assertEqual(len(calls_a), 1)
+
+    res3 = ai.request_ai_interpretation(
+     payload_a,
+     api_key="sk-test-flagship",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+     force_refresh=True,
+    )
+    self.assertTrue(res3["ok"])
+    self.assertFalse(res3["from_cache"])
+    self.assertEqual(len(calls_a), 2)
+    self.assertEqual(calls_a[1][1], "true")
+
+   # (b) Флагман падает (HTTP 503) -> автоматический fallback на fallback_model
+   calls_b = []
+
+   def _urlopen_b(req, timeout=None, context=None):
+    body = json.loads(req.data.decode("utf-8"))
+    model = body.get("model")
+    calls_b.append(model)
+    if model == "primary-m":
+     raise HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+    return _FakeHTTPResponse(
+     {
+      "model": model,
+      "choices": [{"finish_reason": "stop", "message": {"content": fallback_raw}}],
+     },
+     headers={"X-Router-Provider": "mock-fallback", "X-Router-Model": "fallback-m"},
+    )
+
+   payload_b = {"sample_name": "Семья_B", "total_score": 16, "wings_valid": 30}
+   with patch.object(ai, "has_internet_connection", return_value=True), patch.object(
+    ai, "urlopen", side_effect=_urlopen_b
+   ):
+    res_b = ai.request_ai_interpretation(
+     payload_b,
+     api_key="sk-test-503",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertTrue(res_b["ok"])
+    self.assertTrue(res_b["used_fallback"])
+    self.assertFalse(res_b["from_cache"])
+    self.assertEqual(res_b["model_used"], "fallback-m")
+    self.assertEqual(calls_b, ["primary-m", "fallback-m"])
+    self.assertIn("Резервная модель", res_b["text"])
+
+   # (c) Флагман отдаёт обрезанный черновик рассуждений с finish_reason="length" -> fallback
+   calls_c = []
+   truncated_draft = (
+    "Хорошо, мне нужно проанализировать входной JSON с показателями морфометрии "
+    "крыльев этой пчелосемьи и сначала аккуратно разобрать все числа"
+   )
+
+   def _urlopen_c(req, timeout=None, context=None):
+    body = json.loads(req.data.decode("utf-8"))
+    model = body.get("model")
+    calls_c.append(model)
+    if model == "primary-m":
+     return _FakeHTTPResponse(
+      {
+       "model": model,
+       "choices": [{"finish_reason": "length", "message": {"content": truncated_draft}}],
+      },
+      headers={"X-Router-Provider": "mock-primary", "X-Router-Model": "primary-m"},
+     )
+    return _FakeHTTPResponse(
+     {
+      "model": model,
+      "choices": [{"finish_reason": "stop", "message": {"content": fallback_raw}}],
+     },
+     headers={"X-Router-Provider": "mock-fallback", "X-Router-Model": "fallback-m"},
+    )
+
+   payload_c = {"sample_name": "Семья_C", "total_score": 15, "wings_valid": 30}
+   with patch.object(ai, "has_internet_connection", return_value=True), patch.object(
+    ai, "urlopen", side_effect=_urlopen_c
+   ):
+    res_c = ai.request_ai_interpretation(
+     payload_c,
+     api_key="sk-test-draft",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertTrue(res_c["ok"])
+    self.assertTrue(res_c["used_fallback"])
+    self.assertFalse(res_c["from_cache"])
+    self.assertEqual(calls_c, ["primary-m", "fallback-m"])
+    self.assertNotIn("Хорошо, мне нужно", res_c["text"])
+    self.assertIn("Резервная модель", res_c["text"])
+
+   # (d) Офлайн (has_internet_connection=False) -> ok=False, offline=True
+   payload_d = {"sample_name": "Семья_D", "total_score": 14, "wings_valid": 30}
+   with patch.object(ai, "has_internet_connection", return_value=False), patch.object(
+    ai, "urlopen", side_effect=AssertionError("urlopen не должен вызываться в офлайне")
+   ):
+    res_d = ai.request_ai_interpretation(
+     payload_d,
+     api_key="sk-test-offline",
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertFalse(res_d["ok"])
+    self.assertTrue(res_d["offline"])
+    self.assertTrue(res_d["error_ru"])
+
+   # (e) Падение обеих моделей: секретный api_key НЕ попадает в error_ru
+   secret_key = "sk-uf-topsecret-never-leak-99887766"
+   payload_e = {"sample_name": "Семья_E", "total_score": 12, "wings_valid": 30}
+
+   def _urlopen_both_fail(req, timeout=None, context=None):
+    raise URLError(f"upstream failed with bearer {secret_key}")
+
+   with patch.object(ai, "has_internet_connection", return_value=True), patch.object(
+    ai, "urlopen", side_effect=_urlopen_both_fail
+   ):
+    res_e = ai.request_ai_interpretation(
+     payload_e,
+     api_key=secret_key,
+     base_url="https://mock-ai.local/v1",
+     primary_model="primary-m",
+     fallback_model="fallback-m",
+    )
+    self.assertFalse(res_e["ok"])
+    self.assertFalse(res_e["offline"])
+    self.assertTrue(res_e["error_ru"])
+    self.assertNotIn(secret_key, res_e["error_ru"])
+    self.assertNotIn("topsecret", res_e["error_ru"])
+  finally:
+   ai.clear_ai_cache()
+
+ def test_offline_human_explanation_and_90_pct_hint(self):
+  """Офлайн-разбор на эталоне (18/18), пробе 90-99.9% (4 б.), малой пробе (12 кр.), помеси (<5) и п.6 AnalysisWidget."""
+  from neurowings.core.ai_interpreter import build_offline_human_explanation
+  from neurowings.core.colony_analysis import analyze_colony
+
+  def _assert_clean_html(html_text: str):
+   self.assertTrue(html_text.strip())
+   self.assertNotIn("\u2014", html_text)
+   self.assertNotIn("\u2013", html_text)
+   self.assertNotIn("<hr", html_text.lower())
+
+  # 1. Эталонная Карника 30 крыльев (18/18)
+  wings_elite = [
+   self._make_geometric_wing(
+    2.75 + (i % 5 - 2) * 0.03,
+    4.5 + (i % 5 - 2) * 0.15,
+    1.05 + (i % 5 - 2) * 0.01,
+   )
+   for i in range(30)
+  ]
+  res_elite = analyze_colony(wings_elite, reanalyze_wings=False)
+  self.assertEqual(res_elite.eval_breed, "Carnica")
+  self.assertEqual(res_elite.total_score, 18)
+  self.assertEqual(res_elite.max_possible_score, 18)
+  html_elite = build_offline_human_explanation(res_elite, wings_elite)
+  _assert_clean_html(html_elite)
+  self.assertIn("Элита", html_elite)
+  self.assertIn("18 из 18", html_elite)
+  self.assertIn("Карника", html_elite)
+  self.assertNotIn("Важно про размер пробы", html_elite)
+
+  # 2. Проба с 90-99.9% (breed_score == 4) -> упоминает правило 90%/100%
+  wings_90 = [
+   self._make_geometric_wing(
+    2.75 + (i % 5 - 2) * 0.03,
+    5.5 + (i % 5 - 2) * 0.15,
+    0.960 + ((i % 6) - 2.5) * 0.012,
+   )
+   for i in range(30)
+  ]
+  res_90 = analyze_colony(wings_90, reanalyze_wings=False)
+  self.assertEqual(res_90.eval_breed, "Carnica")
+  self.assertGreaterEqual(res_90.breed_match_pct, 90.0)
+  self.assertLess(res_90.breed_match_pct, 100.0)
+  self.assertLess(round(res_90.breed_match_pct, 1), 100.0)
+  self.assertEqual(res_90.breed_score, 4)
+  html_90 = build_offline_human_explanation(res_90, wings_90)
+  _assert_clean_html(html_90)
+  self.assertIn("100.0%", html_90)
+  self.assertIn("90.0%", html_90)
+  self.assertIn("4 балла", html_90)
+
+  # 3. Малая проба 12 крыльев -> предупреждение про малую пробу
+  wings_small = wings_elite[:12]
+  res_small = analyze_colony(wings_small, reanalyze_wings=False)
+  html_small = build_offline_human_explanation(res_small, wings_small)
+  _assert_clean_html(html_small)
+  self.assertIn("Важно про размер пробы", html_small)
+  self.assertIn("12 крыльев", html_small)
+  self.assertIn("от 30 крыльев", html_small)
+
+  # 4. Помесь (<5) -> советы по замене матки / мёду
+  wings_hyb = [
+   self._make_geometric_wing(
+    1.45 + (i % 4) * 0.04,
+    5.20 + (i % 4) * 0.20,
+    1.28 + (i % 4) * 0.02,
+   )
+   for i in range(30)
+  ]
+  res_hyb = analyze_colony(wings_hyb, reanalyze_wings=False)
+  self.assertLess(res_hyb.total_score, 5)
+  html_hyb = build_offline_human_explanation(res_hyb, wings_hyb)
+  _assert_clean_html(html_hyb)
+  self.assertIn("замену матки", html_hyb)
+  self.assertTrue("на мёд" in html_hyb or "медосбору" in html_hyb)
+
+  # 5. AnalysisWidget на пробе 90-99.9%: п.6 и tooltip содержат пояснение про >90% / 100%
+  aw = AnalysisWidget()
+  try:
+   aw.update_statistics(wings_90)
+   app.processEvents()
+   row_6 = None
+   for r in range(aw.analysis_table.rowCount()):
+    num_item = aw.analysis_table.item(r, 0)
+    if num_item is not None and num_item.text().strip() == "6":
+     row_6 = r
+     break
+   self.assertIsNotNone(row_6)
+   self.assertEqual(aw.analysis_table.item(row_6, 3).text().strip(), "4")
+   rule_text = aw.analysis_table.item(row_6, 4).text()
+   tip_text = aw.analysis_table.item(row_6, 1).toolTip()
+   self.assertIn(">90%", rule_text)
+   self.assertIn("100%", rule_text)
+   self.assertIn(">90%", tip_text)
+   self.assertIn("100%", tip_text)
+  finally:
+   aw.close()
+
+ def test_interpretation_widgets_auto_ai_and_copy(self):
+  """InterpretationWidget и GlobalInterpretationWidget: set_llm, статус-бейдж, _base_html+_llm_html, preserve_llm и copy."""
+  import time
+  from unittest.mock import patch
+  from neurowings.ui import interpretation_widget as iw_mod
+  from neurowings.ui.interpretation_widget import (
+   GlobalInterpretationWidget,
+   InterpretationWidget,
+  )
+
+  def _wait_ai(widget, timeout_sec: float = 5.0):
+   deadline = time.monotonic() + timeout_sec
+   while widget._is_request_running() and time.monotonic() < deadline:
+    app.processEvents()
+    time.sleep(0.01)
+   if widget._request is not None:
+    widget._request.wait(1000)
+   app.processEvents()
+
+  carnica_wings = [
+   self._make_geometric_wing(
+    2.75 + (i % 5 - 2) * 0.03,
+    4.5 + (i % 5 - 2) * 0.15,
+    1.05 + (i % 5 - 2) * 0.01,
+   )
+   for i in range(25)
+  ]
+  mellifera_wings = [
+   self._make_geometric_wing(
+    1.65 + (i % 5 - 2) * 0.03,
+    -4.5 + (i % 5 - 2) * 0.20,
+    0.78 + (i % 5 - 2) * 0.01,
+   )
+   for i in range(25)
+  ]
+
+  # 1. InterpretationWidget
+  iw = InterpretationWidget()
+  try:
+   self.assertIn("выключен", iw.lbl_ai_status.text())
+   iw.set_llm(
+    None,
+    "primary-m",
+    True,
+    auto_enabled=True,
+    api_key="sk-test",
+    fallback_model="fallback-m",
+   )
+   self.assertTrue(iw.llm_enabled)
+   self.assertTrue(iw.auto_ai_enabled)
+   self.assertEqual(iw.llm_api_key, "sk-test")
+   self.assertEqual(iw.llm_fallback_model, "fallback-m")
+   self.assertIn("авто", iw.lbl_ai_status.text())
+
+   iw.update_interpretation(
+    carnica_wings,
+    aggregate_meta={"sample_name": "Семья_Исходная", "files_count": 2},
+   )
+   app.processEvents()
+   self.assertTrue(iw._base_html.strip())
+   self.assertEqual(iw._llm_html, "")
+   self.assertIn("Что получилось простыми словами", iw.text_edit.toPlainText())
+   self.assertIn("Семья_Исходная", iw.text_edit.toPlainText())
+
+   flagship_res = {
+    "ok": True,
+    "text": "### Главный итог\nФлагман подтвердил сильную Карнику.",
+    "model_used": "primary-m",
+    "provider_used": "mock",
+    "used_fallback": False,
+    "from_cache": False,
+    "offline": False,
+    "error_ru": "",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=flagship_res):
+    iw.request_llm(force_refresh=True)
+    _wait_ai(iw)
+
+   self.assertTrue(iw._base_html.strip())
+   self.assertTrue(iw._llm_html.strip())
+   plain_flag = iw.text_edit.toPlainText()
+   self.assertIn("Что получилось простыми словами", plain_flag)
+   self.assertIn("Флагман подтвердил сильную Карнику.", plain_flag)
+   self.assertIn("Флагман", plain_flag)
+   self.assertIn("авто", iw.lbl_ai_status.text())
+
+   # Сохранение блока ИИ при set_merged_sample_name (preserve_llm=True)
+   saved_llm_html = iw._llm_html
+   iw.set_merged_sample_name("Семья_Новое_Имя")
+   app.processEvents()
+   self.assertEqual(iw._llm_html, saved_llm_html)
+   plain_renamed = iw.text_edit.toPlainText()
+   self.assertIn("Семья_Новое_Имя", plain_renamed)
+   self.assertIn("Флагман подтвердил сильную Карнику.", plain_renamed)
+   self.assertIn("Флагман", plain_renamed)
+
+   # Кнопка btn_copy
+   QApplication.clipboard().clear()
+   iw.btn_copy.click()
+   app.processEvents()
+   clip_iw = QApplication.clipboard().text()
+   self.assertIn("Семья_Новое_Имя", clip_iw)
+   self.assertIn("Флагман подтвердил сильную Карнику.", clip_iw)
+   self.assertIn("Скопировано", iw.btn_copy.text())
+
+   # Резервная модель -> бейдж Резерв
+   fallback_res = {
+    "ok": True,
+    "text": "### Главный итог\nРезервная модель подготовила разбор.",
+    "model_used": "fallback-m",
+    "provider_used": "mock",
+    "used_fallback": True,
+    "from_cache": False,
+    "offline": False,
+    "error_ru": "",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=fallback_res):
+    iw.request_llm(force_refresh=True)
+    _wait_ai(iw)
+
+   plain_fb = iw.text_edit.toPlainText()
+   self.assertIn("Что получилось простыми словами", plain_fb)
+   self.assertIn("Резервная модель подготовила разбор.", plain_fb)
+   self.assertIn("Резерв", plain_fb)
+
+   # Офлайн-плашка + статус-бейдж Офлайн
+   offline_res = {
+    "ok": False,
+    "text": "",
+    "model_used": "",
+    "provider_used": "",
+    "used_fallback": False,
+    "from_cache": False,
+    "offline": True,
+    "error_ru": "Нет подключения к интернету",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=offline_res):
+    iw.request_llm(force_refresh=True)
+    _wait_ai(iw)
+
+   plain_off = iw.text_edit.toPlainText()
+   self.assertIn("Что получилось простыми словами", plain_off)
+   self.assertIn("Нет подключения к интернету", plain_off)
+   self.assertIn("Офлайн", iw.lbl_ai_status.text())
+  finally:
+   iw.close()
+
+  # 2. GlobalInterpretationWidget
+  gw = GlobalInterpretationWidget()
+  try:
+   self.assertIn("выключен", gw.lbl_ai_status.text())
+   gw.set_llm(
+    None,
+    "primary-m",
+    True,
+    auto_enabled=True,
+    api_key="sk-test",
+    fallback_model="fallback-m",
+   )
+   self.assertTrue(gw.llm_enabled)
+   self.assertTrue(gw.auto_ai_enabled)
+   self.assertEqual(gw.llm_api_key, "sk-test")
+   self.assertEqual(gw.llm_fallback_model, "fallback-m")
+   self.assertIn("авто", gw.lbl_ai_status.text())
+
+   images = {
+    "fam_carnica.jpg": ImageData(Path("fam_carnica.jpg"), wings=carnica_wings),
+    "fam_mellifera.jpg": ImageData(Path("fam_mellifera.jpg"), wings=mellifera_wings),
+   }
+   gw.update_global(images)
+   app.processEvents()
+   self.assertTrue(gw._base_html.strip())
+   self.assertEqual(gw._llm_html, "")
+   self.assertIn("Сводка по пасеке", gw.text_edit.toPlainText())
+
+   apiary_flagship = {
+    "ok": True,
+    "text": "### Общий облик пасеки\nФлагман оценил две сильные семьи.",
+    "model_used": "primary-m",
+    "provider_used": "mock",
+    "used_fallback": False,
+    "from_cache": False,
+    "offline": False,
+    "error_ru": "",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=apiary_flagship):
+    gw.request_llm(force_refresh=True)
+    _wait_ai(gw)
+
+   plain_g_flag = gw.text_edit.toPlainText()
+   self.assertIn("Сводка по пасеке", plain_g_flag)
+   self.assertIn("Флагман оценил две сильные семьи.", plain_g_flag)
+   self.assertIn("Флагман", plain_g_flag)
+
+   QApplication.clipboard().clear()
+   gw.btn_copy.click()
+   app.processEvents()
+   clip_gw = QApplication.clipboard().text()
+   self.assertIn("Сводка по пасеке", clip_gw)
+   self.assertIn("Флагман оценил две сильные семьи.", clip_gw)
+   self.assertIn("Скопировано", gw.btn_copy.text())
+
+   apiary_fallback = {
+    "ok": True,
+    "text": "### Общий облик пасеки\nРезервный разбор пасеки готов.",
+    "model_used": "fallback-m",
+    "provider_used": "mock",
+    "used_fallback": True,
+    "from_cache": False,
+    "offline": False,
+    "error_ru": "",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=apiary_fallback):
+    gw.request_llm(force_refresh=True)
+    _wait_ai(gw)
+
+   plain_g_fb = gw.text_edit.toPlainText()
+   self.assertIn("Сводка по пасеке", plain_g_fb)
+   self.assertIn("Резервный разбор пасеки готов.", plain_g_fb)
+   self.assertIn("Резерв", plain_g_fb)
+
+   apiary_offline = {
+    "ok": False,
+    "text": "",
+    "model_used": "",
+    "provider_used": "",
+    "used_fallback": False,
+    "from_cache": False,
+    "offline": True,
+    "error_ru": "Нет подключения к интернету",
+   }
+   with patch.object(iw_mod, "request_ai_interpretation", return_value=apiary_offline):
+    gw.request_llm(force_refresh=True)
+    _wait_ai(gw)
+
+   plain_g_off = gw.text_edit.toPlainText()
+   self.assertIn("Сводка по пасеке", plain_g_off)
+   self.assertIn("Нет подключения к интернету", plain_g_off)
+   self.assertIn("Офлайн", gw.lbl_ai_status.text())
+  finally:
+   gw.close()
+
+ def test_mainwindow_ai_embedded_key_never_saved_to_disk(self):
+  """MainWindow подхватывает встроенный ключ из _load_gpt_config() и никогда не сохраняет его в keyring или JSON."""
+  import json
+  from unittest.mock import patch
+  from neurowings.core import ai_interpreter as ai
+  from neurowings.core import credential_store
+  from neurowings.ui.main_window import MainWindow
+
+  secret = "sk-uf-embedded-secret-test"
+  embedded_defaults = {
+   "api_key": secret,
+   "base_url": ai.DEFAULT_AI_BASE_URL,
+   "primary_model": ai.DEFAULT_AI_PRIMARY_MODEL,
+   "fallback_model": ai.DEFAULT_AI_FALLBACK_MODEL,
+   "has_embedded_key": True,
+  }
+  written_keys = []
+
+  with tempfile.TemporaryDirectory() as t:
+   tmp_home = Path(t)
+   with patch.object(Path, "home", return_value=tmp_home), patch.object(
+    credential_store, "read_key", return_value=""
+   ), patch.object(
+    credential_store, "write_key", side_effect=lambda k: written_keys.append(k)
+   ), patch.object(
+    ai, "get_embedded_ai_defaults", return_value=embedded_defaults
+   ), patch.object(
+    MainWindow, "_load_models"
+   ):
+    win = MainWindow()
+    try:
+     self.assertEqual(win.gpt_key_source, "embedded")
+     self.assertTrue(win.gpt_enabled)
+     self.assertTrue(win.gpt_auto_enabled)
+     self.assertEqual(win.gpt_api_key, secret)
+     self.assertEqual(win._gpt_config_path, tmp_home / ".neuroWingHybrid_gpt.json")
+
+     win._save_gpt_config()
+
+     self.assertEqual(written_keys, [""])
+     self.assertNotIn(secret, written_keys)
+
+     cfg_path = tmp_home / ".neuroWingHybrid_gpt.json"
+     self.assertTrue(cfg_path.exists())
+     raw_cfg = cfg_path.read_text(encoding="utf-8")
+     self.assertNotIn(secret, raw_cfg)
+     parsed_cfg = json.loads(raw_cfg)
+     self.assertNotIn("api_key", parsed_cfg)
+     self.assertTrue(parsed_cfg.get("ai_v2_configured"))
+     self.assertTrue(parsed_cfg.get("enabled"))
+     self.assertTrue(parsed_cfg.get("auto_enabled"))
+    finally:
+     win.close()
+
 if __name__=='__main__':
  unittest.main()

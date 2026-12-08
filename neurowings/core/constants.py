@@ -12,7 +12,7 @@ from PyQt5.QtGui import QColor
 # =============================================================================
 
 APP_NAME = "НейроКрылья"
-APP_VERSION = "2.5.0"  # Нативный импорт и экспорт AEK ("Порода пчел 1.0.2")
+APP_VERSION = "2.6.0"  # Встроенный ИИ-разбор простым языком (с резервной моделью и офлайн-режимом)
 APP_AUTHOR = "Дмитрий Дубровский"
 APP_MAX_URL = "https://max.ru/u/f9LHodD0cOIbZcReW1B_n2lDumCww_8mo2-Kjv_3dok65ZPHlJWUNkq-MVo"
 APP_TELEGRAM_LABEL = "@NeuroWings_bee"

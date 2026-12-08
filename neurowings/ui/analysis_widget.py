@@ -284,11 +284,15 @@ class AnalysisWidget(QWidget):
         header.addWidget(self.btn_pdf)
 
         self.btn_export = QPushButton("📊 Экспорт в Excel")
+        self.btn_export.setToolTip("Сохранить таблицу анализа и список крыльев в файл Excel (.xlsx)")
         self.btn_export.clicked.connect(self._export_to_excel)
         header.addWidget(self.btn_export)
 
         self.btn_best_bees = QPushButton("🏆 Лучшие пчёлы")
-        self.btn_best_bees.setToolTip("Выделить крылья, наиболее соответствующие породе (тройная фильтрация по CI→DsA→HI)")
+        self.btn_best_bees.setToolTip(
+            "Найти и выделить золотым самые типичные для этой семьи крылья "
+            "(породное ядро, совпадающее сразу по трём промерам: CI, DsA и HI)"
+        )
         self.btn_best_bees.clicked.connect(self._highlight_best_bees)
         header.addWidget(self.btn_best_bees)
 
@@ -423,14 +427,26 @@ class AnalysisWidget(QWidget):
         stats_layout.setContentsMargins(8, 6, 8, 6)
         stats_layout.setSpacing(4)
 
-        self.lbl_results_stats_title = QLabel("📐 Сводная статистика по валидным крыльям (95% ДИ по Карташову)")
+        self.lbl_results_stats_title = QLabel("📐 Сводка по измеренным крыльям (обычный коридор для 95% пчёл семьи)")
         self.lbl_results_stats_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #2c5aa0;")
         stats_layout.addWidget(self.lbl_results_stats_title)
 
         self.results_stats_table = QTableWidget(4, 6)
         self.results_stats_table.setHorizontalHeaderLabels([
-            "Показатель", "Среднее", "СКО (σ)", "Kvar %", "95% ДИ Мин", "95% ДИ Макс"
+            "Показатель", "Среднее", "Отклонение (СКО)", "Разброс % (Kvar)", "Коридор 95% (от)", "Коридор 95% (до)"
         ])
+        stats_col_tips = [
+            "Название промера крыла",
+            "Среднее значение по всем измеренным крыльям семьи",
+            "Насколько сильно отдельные крылья отличаются от среднего (СКО)",
+            "Разброс в процентах от среднего (Kvar): чем меньше, тем ровнее семья",
+            "Нижняя граница обычного коридора для 95% пчёл семьи",
+            "Верхняя граница обычного коридора для 95% пчёл семьи",
+        ]
+        for col_idx, tip_txt in enumerate(stats_col_tips):
+            hdr_item = self.results_stats_table.horizontalHeaderItem(col_idx)
+            if hdr_item is not None:
+                hdr_item.setToolTip(tip_txt)
         self.results_stats_table.verticalHeader().setVisible(False)
         self.results_stats_table.verticalHeader().setDefaultSectionSize(28)
         self.results_stats_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -582,13 +598,13 @@ class AnalysisWidget(QWidget):
             if res.eval_breed and res.eval_breed != res.dominant_breed:
                 dom_pct = res.breed_probabilities.get(res.dominant_breed, 0.0) * 100.0
                 breed_line = (
-                    f"Превалирующая порода: {res.dominant_breed_ru} ({dom_pct:.1f}%) | "
-                    f"Оценка по заданной: {res.eval_breed_ru} ({res.breed_match_pct:.1f}%)"
+                    f"Основная порода: {res.dominant_breed_ru} ({dom_pct:.1f}%) | "
+                    f"Оценка по выбранной: {res.eval_breed_ru} ({res.breed_match_pct:.1f}%)"
                 )
             else:
-                breed_line = f"Превалирующая порода: {res.dominant_breed_ru} ({res.breed_match_pct:.1f}%)"
+                breed_line = f"Основная порода: {res.dominant_breed_ru} ({res.breed_match_pct:.1f}%)"
         else:
-            breed_line = "Превалирующая порода: Помесь / Бакфаст (вне стандарта) (0.0%)"
+            breed_line = "Основная порода: Помесь / Бакфаст (вне стандарта) (0.0%)"
 
         self.lbl_verdict_breed.setText(breed_line)
         self.lbl_verdict_breed.setStyleSheet(
@@ -611,7 +627,7 @@ class AnalysisWidget(QWidget):
             return
 
         self.lbl_results_stats_title.setText(
-            f"📐 Сводная статистика по валидным крыльям: N = {res.valid_count} (95% ДИ по Карташову)"
+            f"📐 Сводка по измеренным крыльям: N = {res.valid_count} (обычный коридор для 95% пчёл семьи)"
         )
 
         rows_spec = [
@@ -653,12 +669,12 @@ class AnalysisWidget(QWidget):
                     actual_range = f"{stat.min_val:.3f} .. {stat.max_val:.3f}"
 
                 tooltip = (
-                    f"{label} (N = {len(values)})\n"
-                    f"Фактические Мин .. Макс по выборке: {actual_range}\n"
-                    f"95% ДИ (среднее ± 1.96 * round(СКО, 3)): {lo_txt} .. {hi_txt}"
+                    f"{label} (измерено крыльев: {len(values)})\n"
+                    f"Самое маленькое и самое большое крыло в пробе: {actual_range}\n"
+                    f"Обычный коридор для 95% пчёл семьи (среднее ± 1.96 * СКО): {lo_txt} .. {hi_txt}"
                 )
                 if kind == "dsa" and abs(stat.mean) < 0.5:
-                    tooltip += f"\nKvar не выводится при |среднем| < 0.5° (расчётное: {stat.cv:.1f}%)"
+                    tooltip += f"\nРазброс % (Kvar) не показывается, когда среднее близко к 0° (расчётное: {stat.cv:.1f}%)"
                 cells = [label, mean_txt, std_txt, cv_txt, lo_txt, hi_txt]
             else:
                 tooltip = f"{label}: нет валидных данных"
@@ -906,23 +922,23 @@ class AnalysisWidget(QWidget):
 
         self._add_row(
             2,
-            "Неидентифицированные крылья (вне стандартов)",
+            "Крылья вне стандарта чистых пород",
             f"{res.not_identified} ({res.not_id_pct:.1f}%)",
             res.penalty_not_id,
             rule="-1 балл за каждые 5% (округление)",
             status_color=_penalty_status_color(res.penalty_not_id, res.total),
             tooltip=(
-                "Крылья, не попавшие по совокупности CI, DsA и HI в эталонные границы пород.\n"
-                "Правило Карташова в. 2.5: -1 балл за каждые 5% (с математическим округлением).\n"
+                "Крылья, которые по сочетанию CI, DsA и HI не попали ни в один стандарт чистых пород.\n"
+                "Правило Карташова в. 2.5: -1 балл за каждые 5% таких крыльев (с округлением).\n"
                 "0 б. = зелёный, -1..-2 б. = оранжевый, <= -3 б. = красный."
             ),
         )
 
         self._add_row(
             3,
-            "Морфометрические показатели (среднее ± ошибка):",
+            "Главные промеры крыла (среднее ± точность):",
             "",
-            rule="Среднее ± SE (стандартная ошибка)",
+            rule="Среднее ± точность среднего (SE)",
         )
         self._add_subrow(
             "кубитальный индекс (CI)",
@@ -971,74 +987,87 @@ class AnalysisWidget(QWidget):
             self._add_subrow(
                 format_breed_ru(breed_name),
                 res.breed_counts.get(breed_name, 0),
-                rule=f"Вероятность по 95% ДИ: {prob_pct:.1f}%",
+                rule=f"Вероятность (коридор 95%): {prob_pct:.1f}%",
                 tooltip=(
                     f"Эталон {format_breed_ru(breed_name)}: "
                     f"CI {br['CI'][0]:.2f}..{br['CI'][1]:.2f}, "
                     f"DsA {br['DsA'][0]:+.2f}°..{br['DsA'][1]:+.2f}°, "
                     f"HI {br['HI'][0]:.3f}..{br['HI'][1]:.3f}.\n"
-                    f"Вероятностное совпадение 95% ДИ семьи: {prob_pct:.1f}%."
+                    f"Вероятностное совпадение (коридор 95%): {prob_pct:.1f}%."
                 ),
             )
 
-        dominant_rule = "Макс. число крыльев (при равенстве - по вероятности)"
+        dominant_rule = "Порода с наибольшим числом крыльев (при равенстве - по совпадению)"
         if res.eval_breed and res.dominant_breed and res.eval_breed != res.dominant_breed:
-            dominant_rule = f"Оценка по заданной породе: {res.eval_breed_ru}"
+            dominant_rule = f"Оценка по выбранной породе: {res.eval_breed_ru}"
         self._add_row(
             5,
-            "Преобладающая порода",
+            "Основная порода",
             res.dominant_breed_ru if res.dominant_breed else "Помесь / Бакфаст (вне стандарта)",
             rule=dominant_rule,
         )
 
         id_pct_display = round(res.breed_match_pct, 1)
+        max_score_hint = getattr(res, "max_possible_score", 18)
+        has_90_pct_hint = (90.0 <= res.breed_match_pct < 100.0 and id_pct_display < 100.0)
+        hint_90_text = (
+            f"В Excel Карташова 5 баллов дают только за ровно 100%; "
+            f"при учёте >90% как 5 б. будет +5 (итого {res.total_score + 1} из {max_score_hint})"
+        )
+        breed_match_rule = "+5 за 100%, -1 за каждые 10% вниз"
+        if has_90_pct_hint:
+            breed_match_rule = f"{breed_match_rule} ({hint_90_text})"
+        breed_match_tooltip = (
+            "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
+            "попадает внутрь стандарта оцениваемой породы.\n"
+            "Формула Карташова в. 2.5: 100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., "
+            "70-79.9% = +2 б., 60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
+        )
+        if has_90_pct_hint:
+            breed_match_tooltip += f"\n\n{hint_90_text}."
         self._add_row(
             6,
-            "Вероятностная оценка соответствия породе",
+            "Совпадение с породой (вероятность)",
             f"{id_pct_display:.1f}%",
             res.breed_score,
-            rule="+5 за 100%, -1 за каждые 10% вниз",
+            rule=breed_match_rule,
             status_color=_breed_score_status_color(res.breed_score),
-            tooltip=(
-                "Доля объёма 95% доверительного параллелепипеда семьи (CI x DsA x HI), "
-                "попавшая внутрь границ оцениваемой породы.\n"
-                "Формула Карташова в. 2.5: 5 + ROUNDUP((P - 100%) / 10%, 0).\n"
-                "100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., 70-79.9% = +2 б., "
-                "60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
-            ),
+            tooltip=breed_match_tooltip,
         )
 
         self._add_row(
             7,
-            "Однородность (целостность) семьи по:",
+            "Однородность семьи (ровность признаков) по:",
             "",
-            rule="По коэффициенту вариации Kvar (СКО / среднее)",
+            rule="По разбросу крыльев (Kvar = СКО / среднее)",
         )
         if is_free_mated:
             ci_int_rule = "<12.5% = 2 б., 12.5-20% = 1 б., >20% = 0 б. (x1.15)"
             ci_int_tip = (
-                f"Однородность семьи по CI (Kvar = {res.ci.cv:.1f}%).\n"
-                "Режим свободноспаренной матки (поправка x1.15): "
-                "<14.4% = идеальная (2 б.), 14.4-23.0% = нормальная (1 б.), >23.0% = не обеспечена (0 б.)."
+                f"Насколько ровные крылья в семье по CI (разброс Kvar = {res.ci.cv:.1f}%).\n"
+                "Режим свободноспаренной матки (допуск x1.15): "
+                "<14.4% = идеальная (2 б.), 14.4-23.0% = нормальная (1 б.), "
+                ">23.0% = большой разброс (неоднородна) (0 б.)."
             )
             hi_int_rule = "<6.5% = 2 б., 6.5-7.5% = 1 б., >7.5% = 0 б. (x1.15)"
             hi_int_tip = (
-                f"Однородность семьи по HI (Kvar = {res.hi.cv:.1f}%).\n"
-                "Режим свободноспаренной матки (поправка x1.15): "
-                "<7.5% = идеальная (2 б.), 7.5-8.6% = нормальная (1 б.), >8.6% = не обеспечена (0 б.)."
+                f"Насколько ровные крылья в семье по HI (разброс Kvar = {res.hi.cv:.1f}%).\n"
+                "Режим свободноспаренной матки (допуск x1.15): "
+                "<7.5% = идеальная (2 б.), 7.5-8.6% = нормальная (1 б.), "
+                ">8.6% = большой разброс (неоднородна) (0 б.)."
             )
         else:
             ci_int_rule = "<12.5% = 2 б., 12.5-20% = 1 б., >20% = 0 б."
             ci_int_tip = (
-                f"Однородность семьи по CI (Kvar = {res.ci.cv:.1f}%).\n"
+                f"Насколько ровные крылья в семье по CI (разброс Kvar = {res.ci.cv:.1f}%).\n"
                 "Пороги Карташова в. 2.5: <12.5% = идеальная (2 б.), "
-                "12.5-20.0% = нормальная (1 б.), >20.0% = не обеспечена (0 б.)."
+                "12.5-20.0% = нормальная (1 б.), >20.0% = большой разброс (неоднородна) (0 б.)."
             )
             hi_int_rule = "<6.5% = 2 б., 6.5-7.5% = 1 б., >7.5% = 0 б."
             hi_int_tip = (
-                f"Однородность семьи по HI (Kvar = {res.hi.cv:.1f}%).\n"
+                f"Насколько ровные крылья в семье по HI (разброс Kvar = {res.hi.cv:.1f}%).\n"
                 "Пороги Карташова в. 2.5: <6.5% = идеальная (2 б.), "
-                "6.5-7.5% = нормальная (1 б.), >7.5% = не обеспечена (0 б.)."
+                "6.5-7.5% = нормальная (1 б.), >7.5% = большой разброс (неоднородна) (0 б.)."
             )
 
         self._add_subrow(
@@ -1052,11 +1081,11 @@ class AnalysisWidget(QWidget):
         self._add_subrow(
             "дискоидальному смещению",
             f"{res.dsa_integrity} (разброс {res.dsa.cv:.1f}%)",
-            rule="Информативно (в баллах не оценивается)",
+            rule="Для справки (в баллах не оценивается)",
             status_color="gray",
             tooltip=(
-                f"Коэффициент вариации DsA = {res.dsa.cv:.1f}% (информативный показатель, в итоговый балл не входит).\n"
-                "При среднем DsA вблизи 0° (|mean| < 0.5°) разброс не оценивается."
+                f"Разброс по DsA = {res.dsa.cv:.1f}% (показатель для справки, в итоговый балл не входит).\n"
+                "Когда среднее DsA близко к 0° (от -0.5° до +0.5°), процентный разброс не оценивается."
             ),
         )
         self._add_subrow(
@@ -1068,28 +1097,34 @@ class AnalysisWidget(QWidget):
             tooltip=hi_int_tip,
         )
 
-        self._add_row(
-            8,
-            "Степень чистопородности (отсутствие гибридизации) по:",
-            "",
-            rule="Критические классы 1-го и 2-го ранга (0-3 б.)",
-        )
-        hyb_rule = "Отсутств.=3, Несущ.=2, Допуст.=1, Гибрид=0"
         hyb_mode_note = (
-            " (для 1-го ранга применена поправка x1.15: <=8.6% / <=17.25%)"
+            " (для 1-го ранга применён допуск x1.15: <=8.6% / <=17.25%)"
             if is_free_mated
             else ""
         )
+        self._add_row(
+            8,
+            "Чистота породы (признаки помеси) по:",
+            "",
+            rule="Вылет крыльев за границы породы (1-й и 2-й ранг, 0-3 б.)",
+            tooltip=(
+                "Показывает, есть ли в семье крылья, вышедшие за границы стандарта породы.\n"
+                "1-й ранг = крылья чуть вышли за границу на 1-3 шага; "
+                "2-й ранг = сильный вылет далеко за границу, явная примесь."
+            ),
+        )
+        hyb_rule = "Отсутств.=3, Несущ.=2, Допуст.=1, Гибрид=0"
 
         def _hyb_tooltip(idx_name: str) -> str:
             return (
-                f"Оценка гибридизации по {idx_name} (методика Карташова в. 2.5){hyb_mode_note}:\n"
-                "Пороги 1-го ранга (до 3 классов за границей породы): 0% / <=7.5% / <=15%\n"
-                "Пороги 2-го ранга (дальше 3 классов): 0% / <=1% / <=2%\n"
+                f"Проверка признаков помеси по {idx_name} (методика Карташова в. 2.5){hyb_mode_note}:\n"
+                "1-й ранг = крылья чуть вышли за границу на 1-3 шага;\n"
+                "2-й ранг = сильный вылет далеко за границу, явная примесь.\n\n"
+                "Как ставятся баллы:\n"
                 "• Отсутствует (3 б.): 1-й ранг = 0% и 2-й ранг = 0%\n"
                 "• Несущественная (2 б.): 1-й ранг <= 7.5% и 2-й ранг <= 1%\n"
                 "• Допустимая (1 б.): 1-й ранг <= 15% и 2-й ранг <= 2%\n"
-                "• ГИБРИД (0 б.): превышение порогов 1-го (>15%) или 2-го (>2%) ранга."
+                "• ГИБРИД (0 б.): вылетов больше нормы (1-й ранг > 15% или 2-й ранг > 2%)."
             )
 
         self._add_subrow(
@@ -1121,9 +1156,9 @@ class AnalysisWidget(QWidget):
         max_score = getattr(res, "max_possible_score", 18)
         total_tooltip = (
             f"Итоговый балл = штраф ({res.penalty_not_id}) + порода ({res.breed_score}) + "
-            f"целостность CI ({res.ci_score}) + целостность HI ({res.hi_score}) + "
-            f"гибрид. CI ({res.ci_hyb_score}) + гибрид. DsA ({res.dsa_hyb_score}) + "
-            f"гибрид. HI ({res.hi_hyb_score}) = {res.total_score} из {max_score}."
+            f"однородность CI ({res.ci_score}) + однородность HI ({res.hi_score}) + "
+            f"чистота CI ({res.ci_hyb_score}) + чистота DsA ({res.dsa_hyb_score}) + "
+            f"чистота HI ({res.hi_hyb_score}) = {res.total_score} из {max_score}."
         )
         row = self._add_row(
             9,
@@ -1379,7 +1414,7 @@ class AnalysisWidget(QWidget):
         best_nums = [str(i + 1) for i in best]
         QMessageBox.information(
             self, "🏆 Лучшие пчёлы семьи",
-            f"Наиболее породные крылья (тройная фильтрация CI→DsA→HI):\n\n"
+            f"Самые типичные крылья семьи (тройной отбор по CI→DsA→HI):\n\n"
             f"Крылья №: {', '.join(best_nums)}\n"
             f"Всего: {len(best)} из {len(wings)}\n\n"
             f"Породное ядро семьи (средние по лучшим крыльям):\n"

@@ -156,7 +156,7 @@ class GraphsWidget(QWidget):
         self.combo_chart_style = QComboBox()
         self.combo_chart_style.addItems([
             "📊 Столбчатые гистограммы (классический вид)",
-            "📉 Гистограммы + плавная кривая плотности",
+            "📉 Столбики + плавная линия распределения",
             "📊 Как в Excel «Порода по крыльям» (Карташёв в. 2.5)",
             "🥧 Как в программе «Порода пчел» (Руттнер/Крубер + круговые)",
         ])
@@ -166,9 +166,9 @@ class GraphsWidget(QWidget):
         self.combo_chart_style.setMaximumWidth(580)
         self.combo_chart_style.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_chart_style.setToolTip(
-            "Выберите вариант визуализации графиков:\n"
+            "Выберите вариант отображения графиков:\n"
             "1) Классические столбчатые гистограммы\n"
-            "2) Гистограммы + плавная кривая плотности (KDE)\n"
+            "2) Столбики + плавная линия распределения\n"
             "3) Точный вид как в Excel-программе В. А. Карташёва «Порода по крыльям в. 2.5» "
             "(матрица 2x2 + частотные графики по классам с зелёными и красными границами)\n"
             "4) Стиль программы «Порода пчел»: 3 линейных графика по классам Руттнера/Крубера "
@@ -182,7 +182,7 @@ class GraphsWidget(QWidget):
         row1.addWidget(lbl_breed)
 
         self.combo_excel_breed = QComboBox()
-        self.combo_excel_breed.addItem("Авто (превалирующая порода)", "auto")
+        self.combo_excel_breed.addItem("Авто (определённая порода)", "auto")
         for b_key, b_name_ru in BREED_NAMES_RU.items():
             self.combo_excel_breed.addItem(b_name_ru, b_key)
         self.combo_excel_breed.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -190,8 +190,8 @@ class GraphsWidget(QWidget):
         self.combo_excel_breed.setMaximumWidth(300)
         self.combo_excel_breed.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.combo_excel_breed.setToolTip(
-            "Порода, для которой на графиках рисуются зелёные вертикальные границы стандарта "
-            "и красные границы 1-го ранга гибридизации (±3 класса)"
+            "Порода, для которой на графиках показаны зелёные вертикальные границы стандарта "
+            "и красные линии края допустимой примеси (±3 класса)"
         )
         self.combo_excel_breed.currentIndexChanged.connect(self._on_chart_options_changed)
         row1.addWidget(self.combo_excel_breed, 2)
@@ -418,7 +418,7 @@ class GraphsWidget(QWidget):
             alpha=0.14,
             linewidth=2.0,
             linestyle="--",
-            label="95% эллипс семьи",
+            label="Область семьи (95% крыльев)",
             zorder=4,
         )
         ax.add_patch(ell)
@@ -513,7 +513,7 @@ class GraphsWidget(QWidget):
 
         ax_g1.set_title("1. Фактическое и прогнозное распределение пчел по породам", fontsize=10.5, fontweight='bold')
         ax_g1.set_xticks(x_bars)
-        ax_g1.set_xticklabels(["Исследованная\nпроба пчел", "Прогнозная\nвероятностная оценка"], fontsize=9.0, fontweight='bold')
+        ax_g1.set_xticklabels(["Исследованная\nпроба пчел", "Прогноз\nпо всей семье"], fontsize=9.0, fontweight='bold')
         ax_g1.set_ylim(0, 100)
         ax_g1.set_yticks(range(0, 101, 10))
         ax_g1.set_yticklabels([f"{y}%" for y in range(0, 101, 10)], fontsize=8.5)
@@ -571,7 +571,7 @@ class GraphsWidget(QWidget):
             ax.scatter(
                 [means_map[x_key]], [means_map[y_key]],
                 marker='D', color='#0000FF', edgecolors='#ffffff', linewidth=0.8,
-                s=55, label='МО семьи', zorder=8
+                s=55, label='Среднее семьи (центр)', zorder=8
             )
 
             if y_key == "DsA":
@@ -675,7 +675,7 @@ class GraphsWidget(QWidget):
 
         fig.patch.set_facecolor('#ffffff')
         fig.suptitle(
-            "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (ЭТАЛОННЫЕ ЗОНЫ И ДОВЕРИТЕЛЬНЫЙ ЭЛЛИПС)",
+            "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (ГРАНИЦЫ ПОРОД И ОБЛАСТЬ 95% КРЫЛЬЕВ)",
             fontsize=15, color='#222222', fontweight='bold', y=0.97
         )
 
@@ -749,7 +749,7 @@ class GraphsWidget(QWidget):
             ax1.scatter(
                 [mean_dsa], [mean_ci], c='#d9480f', marker='X', s=110,
                 edgecolors='black', linewidth=1.0,
-                label=f'Центроид семьи ({mean_dsa:+.2f}°, {mean_ci:.2f})', zorder=7
+                label=f'Средняя точка семьи ({mean_dsa:+.2f}°, {mean_ci:.2f})', zorder=7
             )
             ax1.axvline(0.0, color='#666666', linestyle=':', linewidth=1.2)
             ax1.set_title("Дискоидальное смещение (DsA) ↔ Кубитальный индекс (CI)", fontsize=11.5, fontweight='bold')
@@ -765,7 +765,7 @@ class GraphsWidget(QWidget):
             ax2.scatter(
                 [mean_hi], [mean_ci], c='#d9480f', marker='X', s=110,
                 edgecolors='black', linewidth=1.0,
-                label=f'Центроид семьи ({mean_hi:.3f}, {mean_ci:.2f})', zorder=7
+                label=f'Средняя точка семьи ({mean_hi:.3f}, {mean_ci:.2f})', zorder=7
             )
             ax2.set_title("Гантельный индекс (HI) ↔ Кубитальный индекс (CI)", fontsize=11.5, fontweight='bold')
             ax2.set_xlabel("Гантельный индекс HI", fontsize=10.5)
@@ -989,7 +989,7 @@ class GraphsWidget(QWidget):
                 if class_nums[0] - 0.5 <= rx <= class_nums[-1] + 0.5:
                     ax.axvline(
                         rx, color='#FF0000', linestyle='-', linewidth=2.2,
-                        label='Граница 1-го ранга (±3 кл.)' if r_idx == 0 else None,
+                        label='Край допустимой примеси (±3 кл.)' if r_idx == 0 else None,
                         zorder=6
                     )
 
@@ -1135,7 +1135,7 @@ class GraphsWidget(QWidget):
                 if vis_classes[0] - 0.5 <= rx <= vis_classes[-1] + 0.5:
                     ax.axvline(
                         rx, color='#e03131', linestyle='--', linewidth=2.1,
-                        label='Граница 1-го ранга (±3 кл.)' if not red_labeled else None,
+                        label='Край допустимой примеси (±3 кл.)' if not red_labeled else None,
                         zorder=5
                     )
                     red_labeled = True
@@ -1339,7 +1339,7 @@ class GraphsWidget(QWidget):
             )
 
         _draw_pie(ax_left, left_entries, "Породный состав исследованного образца")
-        _draw_pie(ax_right, right_entries, "Породный состав семьи по вероятностной оценке")
+        _draw_pie(ax_right, right_entries, "Прогноз по всей семье (породный состав)")
 
         fig.subplots_adjust(left=0.04, right=0.96, top=0.84, bottom=0.25, wspace=0.18)
         buf = BytesIO()
@@ -1418,7 +1418,7 @@ class GraphsWidget(QWidget):
             kernels = np.exp(-0.5 * ((xs[None, :] - vals_arr) / bw) ** 2) / (bw * math.sqrt(2.0 * math.pi))
             ys = kernels.mean(axis=0) * len(values) * bin_w
             max_curve = float(np.max(ys)) if len(ys) > 0 else 0.0
-            ax.plot(xs, ys, color='#1864ab', linewidth=2.6, label='Плавная кривая плотности (KDE)', zorder=5)
+            ax.plot(xs, ys, color='#1864ab', linewidth=2.6, label='Плавная линия', zorder=5)
             ax.fill_between(xs, ys, 0, color='#1864ab', alpha=0.10, zorder=2)
 
         ax.set_ylim(0, max(max_bar, max_curve, 1.0) * 1.24 + 0.4)

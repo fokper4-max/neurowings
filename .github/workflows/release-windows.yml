@@ -163,12 +163,42 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python -m unittest discover -s tests -p "test_*.py" -v
 
+      - name: Generate embedded AI defaults from GitHub Secret
+        shell: pwsh
+        env:
+          NEUROWINGS_AI_API_KEY: ${{ secrets.NEUROWINGS_AI_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import os
+          from pathlib import Path
+
+          key = os.environ.get("NEUROWINGS_AI_API_KEY", "").strip()
+          out = Path("neurowings/core/_embedded_ai_defaults.py")
+          if key:
+              content = (
+                  '"""Auto-generated at build time from GitHub Actions Secret (git-ignored)."""\n'
+                  'EMBEDDED_AI_BASE_URL = "https://freshapplestudio.ru/uf-api/v1"\n'
+                  f'EMBEDDED_AI_API_KEY = {key!r}\n'
+                  'EMBEDDED_AI_PRIMARY_MODEL = "neurowings-morpho"\n'
+                  'EMBEDDED_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"\n'
+              )
+              out.write_text(content, encoding="utf-8")
+              print(f"Generated {out} (key_len={len(key)}, configured=True)")
+          else:
+              print("WARNING: NEUROWINGS_AI_API_KEY secret is empty; building without embedded AI key")
+          '@ | Set-Content -Path _gen_ai_defaults.py -Encoding UTF8
+          python _gen_ai_defaults.py
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate embedded AI defaults" }
+          Remove-Item -Force _gen_ai_defaults.py
+
       - name: Check version sync and build PyInstaller OneFile EXE
         shell: pwsh
         env:
           PYTHONUTF8: '1'
           YOLO_OFFLINE: 'true'
           YOLO_AUTOINSTALL: 'false'
+          NEUROWINGS_AI_API_KEY: ${{ secrets.NEUROWINGS_AI_API_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $constText = Get-Content -LiteralPath 'neurowings\core\constants.py' -Raw -Encoding UTF8
@@ -214,6 +244,7 @@ jobs:
           # Verify all 5 models, required data assets, and critical PYZ modules are embedded inside OneFile CArchive
           @'
           import json
+          import os
           import sys
           from pathlib import Path
           from PyInstaller.archive.readers import CArchiveReader
@@ -253,7 +284,11 @@ jobs:
               "openpyxl",
               "openpyxl.styles",
               "certifi",
+              "neurowings.core.ai_interpreter",
+              "neurowings.core.aek_io",
           ]
+          if os.environ.get("NEUROWINGS_AI_API_KEY", "").strip():
+              required_modules.append("neurowings.core._embedded_ai_defaults")
           missing_modules = [m for m in required_modules if m not in pyz_modules]
           if missing_modules:
               raise SystemExit(f"Required modules missing in {pyz_name}: {missing_modules}")

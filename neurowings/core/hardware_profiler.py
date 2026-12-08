@@ -6,7 +6,7 @@ NeuroWings - Профайлер аппаратных ресурсов и мен�
 Автоматически определяет ресурсы компьютера (ядра/потоки CPU, объём ОЗУ в ГБ,
 наличие GPU NVIDIA CUDA / Apple Silicon MPS и объём видеопамяти VRAM, разрешение экрана)
 и настраивает PyTorch, OpenCV, размер батчей, кэш изображений и Test-Time Augmentation (TTA)
-для максимальной скорости и точности распознавания на любом оборудовании —
+для максимальной скорости и точности распознавания на любом оборудовании -
 от слабых полевых ноутбуков (4 ГБ ОЗУ) до мощных рабочих станций с мониторами 5160x2160.
 """
 
@@ -24,10 +24,10 @@ from typing import Dict, Optional, Tuple
 logger = logging.getLogger("NeuroWings.Hardware")
 
 POWER_MODES: Dict[str, str] = {
-    "auto": "🚀 Авто (Максимум системы)",
-    "ultra_quality": "🎯 Ультра-точность (Макс. качество + TTA)",
-    "turbo_speed": "⚡ Турбо-скорость (Макс. батч)",
-    "eco": "🍃 Экономный (Слабый ноутбук)",
+    "auto": "🚀 Авто (рекомендуется)",
+    "ultra_quality": "🎯 Макс. точность (доп. проверка)",
+    "turbo_speed": "⚡ Быстрый режим (ускоренная обработка)",
+    "eco": "🍃 Экономный (для слабого ноутбука)",
 }
 
 
@@ -48,14 +48,15 @@ class HardwareSpecs:
     tier: str = "medium"      # 'extreme', 'high', 'medium', 'low'
 
     def short_summary_ru(self) -> str:
-        gpu_part = (
-            f"GPU: {self.gpu_name} ({self.vram_total_gb:.1f} ГБ VRAM)"
-            if self.accelerator == "cuda"
-            else (f"GPU: {self.gpu_name}" if self.accelerator == "mps" else "GPU: нет (CPU)")
-        )
+        if self.accelerator == "cuda":
+            accel_part = f"Ускорение: Видеокарта ({self.gpu_name}, {self.vram_total_gb:.1f} ГБ)"
+        elif self.accelerator == "mps":
+            accel_part = f"Ускорение: Видеокарта ({self.gpu_name})"
+        else:
+            accel_part = "Ускорение: Процессор"
         return (
-            f"{self.logical_cores} поток(ов) CPU ({self.physical_cores} ядер) | "
-            f"{self.ram_total_gb:.1f} ГБ ОЗУ | {gpu_part}"
+            f"Процессор: {self.physical_cores} ядер ({self.logical_cores} пот.) | "
+            f"ОЗУ: {self.ram_total_gb:.1f} ГБ | {accel_part}"
         )
 
 
@@ -82,40 +83,58 @@ class ComputeProfile:
     specs: HardwareSpecs = None
 
     def status_bar_text(self) -> str:
-        acc = self.device.upper()
-        tta_badge = " + TTA" if self.use_tta else ""
-        fp16_badge = " FP16" if self.use_fp16 else ""
+        accel_label = (
+            "Ускорение: Видеокарта"
+            if self.device in ("cuda", "mps")
+            else "Ускорение: Процессор"
+        )
         ram_gb = self.specs.ram_total_gb if self.specs else 0.0
+        extras = [f"батч {self.pose_batch_size}"]
+        if self.use_tta:
+            extras.append("доп. проверка")
+        details = ", ".join(extras)
         return (
-            f"⚡ {self.mode_label_ru} | "
-            f"CPU: {self.cpu_threads} пот. | ОЗУ: {ram_gb:.0f} ГБ | "
-            f"{acc}{fp16_badge} (батч {self.pose_batch_size}{tta_badge})"
+            f"⚡ {self.mode_label_ru} | {accel_label} | "
+            f"Потоки: {self.cpu_threads} | ОЗУ: {ram_gb:.0f} ГБ ({details})"
         )
 
     def detailed_tooltip_ru(self) -> str:
         s = self.specs
+        tier_ru_map = {
+            "extreme": "Очень мощный",
+            "high": "Мощный",
+            "medium": "Средний",
+            "low": "Экономный / слабый",
+        }
         lines = [
-            f"Активный профиль: {self.mode_label_ru}",
-            "─" * 42,
+            f"Активный режим: {self.mode_label_ru}",
+            "-" * 42,
         ]
         if s:
+            accel_ru = (
+                f"Видеокарта ({s.gpu_name})"
+                if s.accelerator in ("cuda", "mps")
+                else "Процессор (без видеокарты)"
+            )
             lines.extend([
                 f"Процессор: {s.cpu_name} ({s.physical_cores} ядер / {s.logical_cores} потоков)",
-                f"Оперативная память: {s.ram_total_gb:.1f} ГБ всего (~{s.ram_available_gb:.1f} ГБ доступно)",
-                f"Ускоритель ИИ: {s.gpu_name} [{s.accelerator.upper()}]",
+                f"Оперативная память (ОЗУ): {s.ram_total_gb:.1f} ГБ всего (~{s.ram_available_gb:.1f} ГБ свободно)",
+                f"Ускорение расчётов: {accel_ru}",
             ])
             if s.accelerator == "cuda":
-                lines.append(f"Видеопамять VRAM: {s.vram_total_gb:.1f} ГБ (CC {s.cuda_compute_capability[0]}.{s.cuda_compute_capability[1]})")
-            lines.append(f"Класс системы: {s.tier.upper()}")
-            lines.append("─" * 42)
+                lines.append(
+                    f"Видеопамять: {s.vram_total_gb:.1f} ГБ (CUDA {s.cuda_compute_capability[0]}.{s.cuda_compute_capability[1]})"
+                )
+            lines.append(f"Класс компьютера: {tier_ru_map.get(s.tier, s.tier)}")
+            lines.append("-" * 42)
         lines.extend([
-            f"Потоки PyTorch / OpenCV: {self.cpu_threads} / {self.cv2_threads}",
-            f"Потоки предзагрузки диска: {self.io_workers}",
-            f"Кэш сканов в ОЗУ: до {self.pixmap_cache_size} фото",
-            f"Разрешение детектора крыльев: {self.det_imgsz} px (conf={self.det_conf:.2f})",
-            f"Размер батча точек крыла: {self.pose_batch_size} кропов за проход",
-            f"Мульти-кроп ансамбль (TTA): {'ВКЛЮЧЕН ' + str(self.tta_scales) if self.use_tta else 'Выкл.'}",
-            f"Субпиксельная доводка жилки: {'ВКЛЮЧЕНА' if self.use_subpixel_vein_snap else 'Выкл.'}",
+            f"Потоки для расчётов и фото: {self.cpu_threads} / {self.cv2_threads}",
+            f"Потоки загрузки сканов с диска: {self.io_workers}",
+            f"Хранение сканов в памяти (кэш): до {self.pixmap_cache_size} фото",
+            f"Разрешение поиска крыльев: {self.det_imgsz} px (порог {self.det_conf:.2f})",
+            f"Крыльев за один проход (батч): {self.pose_batch_size}",
+            f"Дополнительная проверка в разных масштабах (TTA): {'ВКЛ ' + str(self.tta_scales) if self.use_tta else 'Выкл.'}",
+            f"Точная доводка точки по центру жилки: {'ВКЛ' if self.use_subpixel_vein_snap else 'Выкл.'}",
         ])
         return "\n".join(lines)
 

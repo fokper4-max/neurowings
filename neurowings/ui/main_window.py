@@ -5,6 +5,7 @@ NeuroWings - Главное окно приложения (v2.2.0)
 """
 
 import html
+import inspect
 import math
 import copy
 import os
@@ -12,9 +13,12 @@ import json
 import re
 import sys
 import tempfile
+import threading
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, List, Tuple
 from urllib.parse import urlparse
+from urllib.request import Request as UrlRequest, urlopen as url_urlopen
+from urllib.error import HTTPError as UrlHTTPError, URLError as UrlURLError
 
 from ..core import (
     APP_NAME, APP_VERSION, APP_AUTHOR, APP_MAX_URL, APP_TELEGRAM_LABEL, APP_TELEGRAM_URL,
@@ -62,6 +66,59 @@ from ..core.aek_io import (
 )
 from ..core.pdf_passport import generate_pdf_passport
 from ..core.hardware_profiler import HardwareProfiler, POWER_MODES
+try:
+    from ..core import ai_interpreter as _ai_interpreter_mod
+    DEFAULT_AI_BASE_URL = _ai_interpreter_mod.DEFAULT_AI_BASE_URL
+    DEFAULT_AI_PRIMARY_MODEL = _ai_interpreter_mod.DEFAULT_AI_PRIMARY_MODEL
+    DEFAULT_AI_FALLBACK_MODEL = _ai_interpreter_mod.DEFAULT_AI_FALLBACK_MODEL
+    resolve_effective_ai_config = _ai_interpreter_mod.resolve_effective_ai_config
+    request_ai_interpretation = _ai_interpreter_mod.request_ai_interpretation
+except Exception:
+    _ai_interpreter_mod = None
+    DEFAULT_AI_BASE_URL = "https://freshapplestudio.ru/uf-api/v1"
+    DEFAULT_AI_PRIMARY_MODEL = "neurowings-morpho"
+    DEFAULT_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"
+    resolve_effective_ai_config = None
+    request_ai_interpretation = None
+
+_ORIG_RESOLVE_AI_CONFIG = resolve_effective_ai_config
+_ORIG_REQUEST_AI_INTERP = request_ai_interpretation
+_DETACHED_AI_THREADS: List[object] = []
+
+
+def _sanitize_secret(text: str, secret: str) -> str:
+    """Убрать API-ключ из любых сообщений и логов, чтобы ключ никогда не раскрывался."""
+    out = str(text or "")
+    sec = str(secret or "").strip()
+    if sec and sec in out:
+        out = out.replace(sec, "***")
+    return out
+
+
+def _get_resolve_ai_config_fn():
+    if resolve_effective_ai_config is not _ORIG_RESOLVE_AI_CONFIG and resolve_effective_ai_config is not None:
+        return resolve_effective_ai_config
+    try:
+        from ..core import ai_interpreter as _mod
+        fn = getattr(_mod, "resolve_effective_ai_config", None)
+        if fn is not None:
+            return fn
+    except Exception:
+        pass
+    return resolve_effective_ai_config
+
+
+def _get_request_ai_interpretation_fn():
+    if request_ai_interpretation is not _ORIG_REQUEST_AI_INTERP and request_ai_interpretation is not None:
+        return request_ai_interpretation
+    try:
+        from ..core import ai_interpreter as _mod
+        fn = getattr(_mod, "request_ai_interpretation", None)
+        if fn is not None:
+            return fn
+    except Exception:
+        pass
+    return request_ai_interpretation
 
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -91,14 +148,304 @@ from ..workers import ProcessingWorker, UpdateCheckWorker, UpdateDownloadWorker
 from ..workers.split import SplitWorker
 
 
+class _AIConnectionTestWorker(QThread):
+    """Асинхронная проверка связи с ИИ (флагман + резервная модель) без заморозки окна."""
+
+    finished_result = pyqtSignal(bool, str)
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str,
+        primary_model: str,
+        fallback_model: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._api_key = str(api_key or "").strip()
+        self._base_url = str(base_url or DEFAULT_AI_BASE_URL).strip()
+        self._primary_model = str(primary_model or DEFAULT_AI_PRIMARY_MODEL).strip()
+        self._fallback_model = str(fallback_model or "").strip()
+        self._stop_event = threading.Event()
+
+    def stop(self):
+        self._stop_event.set()
+        try:
+            self.requestInterruption()
+        except Exception:
+            pass
+
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set() or self.isInterruptionRequested()
+
+    def _call_request_fn(self, req_fn):
+        test_payload = {
+            "sample_name": "Проверка связи НейроКрылья",
+            "wings_analyzed": 30,
+            "dominant_breed_ru": "Карника",
+            "target_breed_ru": "Карника",
+            "mating_mode": "purebred",
+            "total_score": 16,
+            "max_score": 18,
+            "verdict_title": "Чистопородная семья",
+            "ci_mean": 2.65,
+            "dsa_mean": 3.5,
+            "hi_mean": 1.05,
+            "id_wings_pct": 93.3,
+        }
+        models_list = [m for m in (self._primary_model, self._fallback_model) if m]
+        candidate_values = {
+            "payload": test_payload,
+            "data": test_payload,
+            "kind": "colony",
+            "prompt": "Коротко подтверди, что связь с ИИ работает (1 предложение).",
+            "user_prompt": "Коротко подтверди, что связь с ИИ работает (1 предложение).",
+            "api_key": self._api_key,
+            "base_url": self._base_url,
+            "primary_model": self._primary_model,
+            "model": self._primary_model,
+            "fallback_model": self._fallback_model,
+            "models": models_list,
+            "client": None,
+            "custom_client": None,
+            "force_refresh": True,
+            "timeout": 15.0,
+            "timeout_primary": 15.0,
+            "timeout_fallback": 15.0,
+            "timeout_sec": 15.0,
+            "timeout_s": 15.0,
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "stop_event": self._stop_event,
+            "cancel_event": self._stop_event,
+            "cancel_check": self.is_stopped,
+            "is_cancelled": self.is_stopped,
+        }
+        try:
+            sig = inspect.signature(req_fn)
+            params = sig.parameters
+        except (TypeError, ValueError):
+            params = {}
+
+        if not params or (
+            any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            and not any(name in params for name in ("payload", "api_key", "primary_model", "model"))
+        ):
+            return req_fn(
+                test_payload,
+                kind="colony",
+                api_key=self._api_key,
+                base_url=self._base_url,
+                primary_model=self._primary_model,
+                fallback_model=self._fallback_model,
+                custom_client=None,
+                force_refresh=True,
+                timeout_primary=15.0,
+                timeout_fallback=15.0,
+            )
+
+        pos_args = []
+        kw_args = {}
+        for name, param in params.items():
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                continue
+            if name in candidate_values:
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(candidate_values[name])
+                else:
+                    kw_args[name] = candidate_values[name]
+            elif param.default is inspect.Parameter.empty:
+                if name in ("scope", "kind"):
+                    val = "colony"
+                elif name in ("is_global", "global_mode"):
+                    val = False
+                else:
+                    val = ""
+                if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                    pos_args.append(val)
+                else:
+                    kw_args[name] = val
+        return req_fn(*pos_args, **kw_args)
+
+    def _probe_direct_http(self):
+        endpoint = self._base_url.rstrip("/") + "/chat/completions"
+        models_to_try = [self._primary_model]
+        if self._fallback_model and self._fallback_model != self._primary_model:
+            models_to_try.append(self._fallback_model)
+        last_error = "сервер не ответил"
+        for idx, model_name in enumerate(models_to_try):
+            if self.is_stopped():
+                return {"ok": False, "error": "Проверка отменена"}
+            body = json.dumps(
+                {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "Ответь одним словом: ОК"}],
+                    "max_tokens": 16,
+                    "temperature": 0.0,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = UrlRequest(
+                endpoint,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self._api_key}",
+                },
+                method="POST",
+            )
+            try:
+                with url_urlopen(req, timeout=15.0) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw)
+                actual_model = str(parsed.get("model") or model_name)
+                return {
+                    "ok": True,
+                    "model_used": actual_model,
+                    "used_fallback": idx > 0,
+                }
+            except UrlHTTPError as e:
+                last_error = f"HTTP {e.code} ({model_name})"
+            except UrlURLError as e:
+                last_error = f"нет связи с сервером ({getattr(e, 'reason', e)})"
+            except Exception as e:
+                last_error = str(e)
+        return {"ok": False, "error": last_error}
+
+    def _parse_response(self, res) -> Tuple[bool, str, bool, str]:
+        if isinstance(res, dict):
+            model_used = str(res.get("model_used") or res.get("model") or self._primary_model)
+            err = str(
+                res.get("error_ru")
+                or res.get("error")
+                or res.get("error_message")
+                or res.get("detail")
+                or ""
+            ).strip()
+            text = str(res.get("text") or res.get("content") or "").strip()
+            if "ok" in res:
+                ok = bool(res.get("ok"))
+            elif "status" in res:
+                ok = str(res.get("status")).lower() in ("ok", "success")
+            else:
+                ok = (not err) and bool(text)
+            used_fb = bool(
+                res.get("used_fallback")
+                or res.get("fallback_used")
+                or (
+                    self._fallback_model
+                    and model_used == self._fallback_model
+                    and self._primary_model != self._fallback_model
+                )
+            )
+            return ok, model_used, used_fb, err
+
+        if isinstance(res, tuple):
+            if len(res) >= 3 and isinstance(res[0], bool):
+                ok_v, msg_v, mdl_v = res[0], str(res[1] or ""), str(res[2] or self._primary_model)
+                used_fb = bool(self._fallback_model and mdl_v == self._fallback_model and self._primary_model != self._fallback_model)
+                return ok_v, mdl_v, used_fb, ("" if ok_v else msg_v)
+            if len(res) >= 2:
+                txt_v, mdl_v = str(res[0] or ""), str(res[1] or self._primary_model)
+                ok_v = bool(txt_v) and not txt_v.lower().startswith("ошибка")
+                used_fb = bool(self._fallback_model and mdl_v == self._fallback_model and self._primary_model != self._fallback_model)
+                return ok_v, mdl_v, used_fb, ("" if ok_v else txt_v)
+
+        if isinstance(res, str):
+            txt = res.strip()
+            ok_v = bool(txt) and not txt.lower().startswith("ошибка")
+            return ok_v, self._primary_model, False, ("" if ok_v else txt)
+
+        if res is not None:
+            model_used = str(
+                getattr(res, "model_used", None)
+                or getattr(res, "model", None)
+                or self._primary_model
+            )
+            err = str(
+                getattr(res, "error", None)
+                or getattr(res, "error_message", None)
+                or ""
+            ).strip()
+            text = str(
+                getattr(res, "text", None)
+                or getattr(res, "content", None)
+                or ""
+            ).strip()
+            ok_attr = getattr(res, "ok", None)
+            if ok_attr is not None:
+                ok = bool(ok_attr)
+            else:
+                status_attr = getattr(res, "status", None)
+                if status_attr is not None:
+                    ok = str(status_attr).lower() in ("ok", "success")
+                else:
+                    ok = (not err) and bool(text)
+            used_fb = bool(
+                getattr(res, "used_fallback", False)
+                or getattr(res, "fallback_used", False)
+                or (
+                    self._fallback_model
+                    and model_used == self._fallback_model
+                    and self._primary_model != self._fallback_model
+                )
+            )
+            return ok, model_used, used_fb, err
+
+        return False, self._primary_model, False, "пустой ответ от сервера"
+
+    def run(self):
+        if self.is_stopped():
+            return
+        try:
+            req_fn = _get_request_ai_interpretation_fn()
+            if req_fn is not None:
+                res = self._call_request_fn(req_fn)
+            else:
+                res = self._probe_direct_http()
+            if self.is_stopped():
+                return
+            ok, model_used, used_fb, err = self._parse_response(res)
+            model_clean = _sanitize_secret(model_used or self._primary_model, self._api_key)
+            err_clean = _sanitize_secret(err, self._api_key)
+            if ok:
+                fb_note = " (сработала резервная модель)" if used_fb else ""
+                self.finished_result.emit(
+                    True,
+                    f"✅ Связь работает! Ответила модель: {model_clean}{fb_note}",
+                )
+            else:
+                self.finished_result.emit(
+                    False,
+                    f"📡 Нет интернета / ошибка: {err_clean or 'сервер ИИ не ответил'}",
+                )
+        except Exception as exc:
+            if self.is_stopped():
+                return
+            err_clean = _sanitize_secret(str(exc), self._api_key)
+            self.finished_result.emit(
+                False,
+                f"📡 Нет интернета / ошибка: {err_clean or 'не удалось подключиться'}",
+            )
+
+
 class MainWindow(QMainWindow):
     """Главное окно приложения NeuroWings"""
 
     def __init__(self):
         super().__init__()
-        self._gpt_client = None
-        self._gpt_model = None
-        self._gpt_enabled = False
+        self._gpt_config_path = Path.home() / ".neuroWingHybrid_gpt.json"
+        self.gpt_client = None
+        self.gpt_api_key = ""
+        self._gpt_custom_key = ""
+        self.gpt_base_url = DEFAULT_AI_BASE_URL
+        self.gpt_model = DEFAULT_AI_PRIMARY_MODEL
+        self.gpt_fallback_model = DEFAULT_AI_FALLBACK_MODEL
+        self.gpt_enabled = False
+        self.gpt_auto_enabled = False
+        self.gpt_key_source = "none"
+        self.gpt_has_embedded_key = False
+        self._ai_test_workers: List[QThread] = []
         self._load_gpt_config()
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1500, 950)
@@ -357,7 +704,7 @@ class MainWindow(QMainWindow):
         split_row2 = QHBoxLayout()
         split_row2.setSpacing(6)
 
-        lbl_rot = QLabel("Поворот кропов:")
+        lbl_rot = QLabel("Поворот вырезанных фото:")
         lbl_rot.setStyleSheet("background: transparent;")
         split_row2.addWidget(lbl_rot)
 
@@ -526,7 +873,7 @@ class MainWindow(QMainWindow):
         self.chk_measurement.toggled.connect(lambda checked: self._on_display_toggle(checked))
         aux_layout.addWidget(self.chk_measurement)
 
-        self.chk_gt = QCheckBox("🟢 Исходные точки TPS")
+        self.chk_gt = QCheckBox("🟢 Исходные точки из файла (TPS)")
         self.chk_gt.setToolTip("Показать исходные эталонные точки из файла TPS")
         self.chk_gt.setChecked(False)
         self.chk_gt.toggled.connect(lambda checked: self._on_display_toggle(checked))
@@ -718,7 +1065,7 @@ class MainWindow(QMainWindow):
         self.act_expert_mode.setChecked(False)
         self.act_expert_mode.toggled.connect(self._toggle_expert_mode)
         view_menu.addAction(self.act_expert_mode)
-        view_menu.addAction("🤖 Настройки ИИ (OpenAI GPT)...", self._show_gpt_settings)
+        view_menu.addAction("🤖 ИИ-расшифровка (настройки)...", self._show_gpt_settings)
 
         help_menu = menubar.addMenu("Справка")
         help_menu.addAction("❓ Памятка пчеловода (Как пользоваться)", self._show_beekeeper_guide, "F1")
@@ -790,8 +1137,9 @@ class MainWindow(QMainWindow):
         self.act_mode_edit.triggered.connect(lambda: self._set_edit_mode(EditMode.EDIT))
         toolbar_canvas.addAction(self.act_mode_edit)
 
-        self.act_mode_add = QAction("➕ Точки", self)
+        self.act_mode_add = QAction("➕ Поставить точки", self)
         self.act_mode_add.setCheckable(True)
+        self.act_mode_add.setToolTip("Поставить 8 точек на крыле вручную кликами мыши (A)")
         self.act_mode_add.triggered.connect(lambda: self._set_edit_mode(EditMode.ADD))
         toolbar_canvas.addAction(self.act_mode_add)
 
@@ -837,15 +1185,22 @@ class MainWindow(QMainWindow):
         self.combo_power_mode = QComboBox()
         self.combo_power_mode.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         compact_power_labels = {
-            "auto": "🚀 Авто (Максимум)",
-            "ultra_quality": "🎯 Ультра-точность (+TTA)",
-            "turbo_speed": "⚡ Турбо-скорость",
-            "eco": "🍃 Экономный",
+            "auto": "🚀 Авто (рекомендуется)",
+            "ultra_quality": "🎯 Макс. точность (дольше)",
+            "turbo_speed": "⚡ Быстро",
+            "eco": "🍃 Экономный (слабый ПК)",
+        }
+        power_mode_tooltips = {
+            "auto": "Программа сама подбирает лучший баланс скорости и точности под ваш компьютер.",
+            "ultra_quality": "Максимальная точность расстановки точек (дополнительная проверка каждого крыла, работает дольше).",
+            "turbo_speed": "Ускоренная обработка больших папок со сканами при хорошей точности.",
+            "eco": "Бережный режим для слабых ноутбуков и ПК с небольшим объёмом памяти.",
         }
         for mode_key, mode_label in POWER_MODES.items():
             short_label = compact_power_labels.get(mode_key, mode_label)
+            tip_text = power_mode_tooltips.get(mode_key, mode_label)
             self.combo_power_mode.addItem(short_label, mode_key)
-            self.combo_power_mode.setItemData(self.combo_power_mode.count() - 1, mode_label, Qt.ToolTipRole)
+            self.combo_power_mode.setItemData(self.combo_power_mode.count() - 1, tip_text, Qt.ToolTipRole)
         self.combo_power_mode.setCurrentIndex(0)
         self.combo_power_mode.setToolTip(self.compute_profile.detailed_tooltip_ru())
         self.combo_power_mode.currentIndexChanged.connect(self._on_power_mode_changed)
@@ -1202,7 +1557,7 @@ class MainWindow(QMainWindow):
         """Загрузка моделей"""
         if not TORCH_AVAILABLE:
             self.statusBar().showMessage(
-                "⚠️ Модуль нейросетевого распознавания не загружен. Доступна работа с готовыми TPS и ручная разметка."
+                "🟠 Модуль нейросетевого распознавания не загружен. Доступна работа с готовыми TPS и ручная разметка."
             )
             return
 
@@ -3282,7 +3637,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Удаление точки",
                 f"Удалить точку №{point_idx + 1} с крыла №{wing_idx + 1}?\n\n"
-                f"Подсказка: чтобы поставить её заново, выберите инструмент «➕ Точки» и кликните в нужное место крыла "
+                f"Подсказка: чтобы поставить её заново, выберите инструмент «➕ Поставить точки» и кликните в нужное место крыла "
                 f"(или нажмите «🔄 Сбросить точки»).",
                 QMessageBox.Yes | QMessageBox.No
             )
@@ -3625,118 +3980,421 @@ class MainWindow(QMainWindow):
         self._update_interpretation_widgets()
         self._update_batch_widget()
 
+    @property
+    def _gpt_client(self):
+        return self.gpt_client
+
+    @_gpt_client.setter
+    def _gpt_client(self, value):
+        self.gpt_client = value
+
+    @property
+    def _gpt_model(self):
+        return self.gpt_model
+
+    @_gpt_model.setter
+    def _gpt_model(self, value):
+        self.gpt_model = value
+
+    @property
+    def _gpt_enabled(self):
+        return self.gpt_enabled
+
+    @_gpt_enabled.setter
+    def _gpt_enabled(self, value):
+        self.gpt_enabled = bool(value)
+
+    @property
+    def _gpt_api_key(self):
+        return self.gpt_api_key
+
+    @_gpt_api_key.setter
+    def _gpt_api_key(self, value):
+        self.gpt_api_key = value
+
+    @staticmethod
+    def _resolve_ai_effective(user_cfg: Optional[dict], user_key: str) -> dict:
+        resolver = _get_resolve_ai_config_fn()
+        if resolver is not None:
+            return resolver(user_cfg, user_key)
+        cfg = dict(user_cfg) if isinstance(user_cfg, dict) else {}
+        key = str(user_key or "").strip()
+        base_url = str(cfg.get("base_url") or DEFAULT_AI_BASE_URL).strip() or DEFAULT_AI_BASE_URL
+        primary = str(cfg.get("model") or DEFAULT_AI_PRIMARY_MODEL).strip() or DEFAULT_AI_PRIMARY_MODEL
+        fallback = str(cfg.get("fallback_model") or DEFAULT_AI_FALLBACK_MODEL).strip() or DEFAULT_AI_FALLBACK_MODEL
+        enabled = bool(cfg.get("enabled", False) and key)
+        auto_enabled = bool(cfg.get("auto_enabled", False) and enabled)
+        return {
+            "api_key": key,
+            "base_url": base_url,
+            "primary_model": primary,
+            "fallback_model": fallback,
+            "enabled": enabled,
+            "auto_enabled": auto_enabled,
+            "key_source": "custom" if key else "none",
+            "has_embedded_key": False,
+            "masked_key": "",
+        }
+
     def _load_gpt_config(self):
         self._gpt_config_path = Path.home() / ".neuroWingHybrid_gpt.json"
-        cfg = {"api_key": "", "model": "gpt-4o-mini", "enabled": False}
+        user_cfg: dict = {}
         if self._gpt_config_path.exists():
             try:
-                cfg.update(json.loads(self._gpt_config_path.read_text()))
+                parsed = json.loads(self._gpt_config_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    user_cfg = parsed
             except Exception:
-                pass
-        self._gpt_api_key = cfg.get("api_key", "")
-        if not self._gpt_api_key:
-            try:
-                from ..core.credential_store import read_key
-                self._gpt_api_key = read_key()
-            except Exception:
-                self._gpt_api_key = ""
-        self._gpt_model = cfg.get("model", "gpt-4o-mini")
-        self._gpt_enabled = bool(cfg.get("enabled", False) and self._gpt_api_key)
+                user_cfg = {}
+
+        user_key = ""
+        try:
+            from ..core.credential_store import read_key
+            user_key = str(read_key() or "").strip()
+        except Exception:
+            user_key = ""
+        if not user_key:
+            user_key = str(user_cfg.get("api_key") or "").strip()
+
+        eff = self._resolve_ai_effective(user_cfg, user_key)
+        self.gpt_api_key = str(eff.get("api_key") or "").strip()
+        self.gpt_base_url = str(eff.get("base_url") or DEFAULT_AI_BASE_URL).strip() or DEFAULT_AI_BASE_URL
+        self.gpt_model = str(eff.get("primary_model") or DEFAULT_AI_PRIMARY_MODEL).strip() or DEFAULT_AI_PRIMARY_MODEL
+        self.gpt_fallback_model = str(eff.get("fallback_model") or DEFAULT_AI_FALLBACK_MODEL).strip() or DEFAULT_AI_FALLBACK_MODEL
+        self.gpt_enabled = bool(eff.get("enabled", False))
+        self.gpt_auto_enabled = bool(eff.get("auto_enabled", False))
+        self.gpt_key_source = str(eff.get("key_source") or "none")
+        self.gpt_has_embedded_key = bool(eff.get("has_embedded_key", False))
+        self._gpt_custom_key = user_key
+
         self._init_gpt_client()
+        self._apply_gpt_to_widgets()
 
     def _save_gpt_config(self):
-        from ..core.credential_store import write_key
-        write_key(self._gpt_api_key)
-        cfg = {"model": self._gpt_model, "enabled": self._gpt_enabled}
+        self._gpt_config_path = getattr(self, "_gpt_config_path", None) or (
+            Path.home() / ".neuroWingHybrid_gpt.json"
+        )
+        custom_key = str(getattr(self, "_gpt_custom_key", "") or "").strip()
+        # НИКОГДА не записываем встроенный ключ в keyring или JSON!
+        if self.gpt_key_source == "embedded":
+            custom_key = ""
         try:
-            self._gpt_config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+            from ..core.credential_store import write_key
+            write_key(custom_key)
+        except Exception:
+            if custom_key:
+                raise
+
+        cfg = {
+            "base_url": self.gpt_base_url or DEFAULT_AI_BASE_URL,
+            "model": self.gpt_model or DEFAULT_AI_PRIMARY_MODEL,
+            "fallback_model": self.gpt_fallback_model or DEFAULT_AI_FALLBACK_MODEL,
+            "enabled": bool(self.gpt_enabled),
+            "auto_enabled": bool(self.gpt_auto_enabled),
+            "ai_v2_configured": True,
+        }
+        try:
+            self._gpt_config_path.write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
         except Exception as e:
-            print(f"Не удалось сохранить GPT конфиг: {e}")
+            print(f"Не удалось сохранить настройки ИИ: {e}")
 
     def _init_gpt_client(self):
+        self.gpt_client = None
+        if not (self.gpt_enabled and self.gpt_api_key):
+            return
         try:
-            if self._gpt_enabled and self._gpt_api_key:
-                from openai import OpenAI
-                self._gpt_client = OpenAI(api_key=self._gpt_api_key, timeout=15.0, max_retries=0)
-            else:
-                self._gpt_client = None
-        except Exception as e:
-            print(f"GPT инициализация не удалась: {e}")
-            self._gpt_client = None
+            from openai import OpenAI
+            kwargs = {
+                "api_key": self.gpt_api_key,
+                "timeout": 25.0,
+                "max_retries": 0,
+            }
+            if self.gpt_base_url:
+                kwargs["base_url"] = self.gpt_base_url
+            self.gpt_client = OpenAI(**kwargs)
+        except ImportError:
+            # Если пакет openai недоступен, ai_interpreter продолжает работать напрямую через urllib.
+            self.gpt_client = None
+        except Exception:
+            # Прямой HTTP-режим в ai_interpreter работает автономно без SDK openai.
+            self.gpt_client = None
 
     def _show_gpt_settings(self):
-        from PyQt5.QtWidgets import QFormLayout, QLineEdit
+        from PyQt5.QtWidgets import QFormLayout
+
         dlg = QDialog(self)
-        dlg.setWindowTitle("Настройки ИИ-комментариев (OpenAI GPT)")
-        layout = QFormLayout(dlg)
-        key_edit = QLineEdit(self._gpt_api_key)
-        key_edit.setEchoMode(QLineEdit.PasswordEchoOnEdit)
-        model_edit = QLineEdit(self._gpt_model or "gpt-4o-mini")
-        enabled_chk = QCheckBox("Включить кнопку комментария GPT во вкладке Интерпретация")
-        enabled_chk.setChecked(self._gpt_enabled)
-        layout.addRow("API ключ OpenAI:", key_edit)
-        layout.addRow("Модель:", model_edit)
-        layout.addRow("", enabled_chk)
+        dlg.setWindowTitle("🤖 ИИ-расшифровка (настройки)")
+        dlg.setMinimumWidth(620)
 
-        test_btn = QPushButton("Проверить ключ (таймаут 10 сек)")
+        root_layout = QVBoxLayout(dlg)
+        root_layout.setSpacing(10)
 
-        def _test_key():
-            key = key_edit.text().strip()
-            model_name = model_edit.text().strip() or "gpt-4o-mini"
-            if not key:
-                QMessageBox.warning(dlg, "GPT", "Введите API ключ.")
+        # 1. Понятная статусная плашка сверху
+        status_lbl = QLabel()
+        status_lbl.setWordWrap(True)
+
+        def _update_status_banner(source: str):
+            if source == "embedded":
+                status_lbl.setText(
+                    "✅ Подключён встроенный ключ НейроКрылья - ИИ-расшифровка работает автоматически "
+                    "при наличии интернета (ключ вводить не нужно)."
+                )
+                status_lbl.setStyleSheet(
+                    "background-color: #ebfbee; color: #2b8a3e; border: 1px solid #b2f2bb; "
+                    "border-radius: 6px; padding: 8px 10px; font-weight: 500;"
+                )
+            elif source == "custom":
+                status_lbl.setText("🔑 Используется ваш собственный API-ключ.")
+                status_lbl.setStyleSheet(
+                    "background-color: #e7f5ff; color: #1864ab; border: 1px solid #a5d8ff; "
+                    "border-radius: 6px; padding: 8px 10px; font-weight: 500;"
+                )
+            else:
+                status_lbl.setText(
+                    "⚪ Встроенный ключ недоступен - введите API-ключ, чтобы включить ИИ-расшифровку."
+                )
+                status_lbl.setStyleSheet(
+                    "background-color: #f8f9fa; color: #495057; border: 1px solid #dee2e6; "
+                    "border-radius: 6px; padding: 8px 10px;"
+                )
+
+        _update_status_banner(self.gpt_key_source)
+        root_layout.addWidget(status_lbl)
+
+        # 2. Основные переключатели
+        enabled_chk = QCheckBox("Включить ИИ-расшифровку результатов")
+        enabled_chk.setChecked(bool(self.gpt_enabled))
+        root_layout.addWidget(enabled_chk)
+
+        auto_chk = QCheckBox("Автоматически делать ИИ-расшифровку при наличии интернета")
+        auto_chk.setChecked(bool(self.gpt_auto_enabled))
+        auto_chk.setEnabled(enabled_chk.isChecked())
+        enabled_chk.toggled.connect(auto_chk.setEnabled)
+        root_layout.addWidget(auto_chk)
+
+        # 3. Модели ИИ
+        models_form = QFormLayout()
+        models_form.setSpacing(8)
+
+        model_edit = QLineEdit(self.gpt_model or DEFAULT_AI_PRIMARY_MODEL)
+        model_edit.setPlaceholderText(DEFAULT_AI_PRIMARY_MODEL)
+        models_form.addRow("Основная модель (флагман):", model_edit)
+
+        fallback_edit = QLineEdit(self.gpt_fallback_model or DEFAULT_AI_FALLBACK_MODEL)
+        fallback_edit.setPlaceholderText(DEFAULT_AI_FALLBACK_MODEL)
+        models_form.addRow("Резервная модель (если флагман недоступен):", fallback_edit)
+
+        root_layout.addLayout(models_form)
+
+        # 4. Блок «Свой ключ и сервер (необязательно)»
+        custom_group = QGroupBox("Свой ключ и сервер (необязательно)")
+        custom_form = QFormLayout(custom_group)
+        custom_form.setSpacing(8)
+
+        # ВАЖНО: никогда не подставляем встроенный ключ в поле ввода!
+        initial_custom_key = self._gpt_custom_key if self.gpt_key_source == "custom" else ""
+        key_edit = QLineEdit(initial_custom_key)
+        key_edit.setEchoMode(QLineEdit.Password)
+        key_edit.setPlaceholderText("Оставьте пустым (встроенный ключ НейроКрылья)")
+        custom_form.addRow("Свой API-ключ:", key_edit)
+
+        initial_url = (
+            self.gpt_base_url
+            if (self.gpt_base_url and self.gpt_base_url.rstrip("/") != DEFAULT_AI_BASE_URL.rstrip("/"))
+            else ""
+        )
+        url_edit = QLineEdit(initial_url)
+        url_edit.setPlaceholderText(DEFAULT_AI_BASE_URL)
+        custom_form.addRow("Адрес сервера API (URL):", url_edit)
+
+        def _on_key_text_changed(text: str):
+            if text.strip():
+                _update_status_banner("custom")
+            elif self.gpt_has_embedded_key:
+                _update_status_banner("embedded")
+            else:
+                _update_status_banner("none")
+
+        key_edit.textChanged.connect(_on_key_text_changed)
+        root_layout.addWidget(custom_group)
+
+        # 5. Асинхронная проверка связи с ИИ
+        test_row = QHBoxLayout()
+        test_btn = QPushButton("🔌 Проверить связь с ИИ")
+        test_row.addWidget(test_btn)
+        test_row.addStretch()
+        root_layout.addLayout(test_row)
+
+        test_status_lbl = QLabel("")
+        test_status_lbl.setWordWrap(True)
+        test_status_lbl.setVisible(False)
+        root_layout.addWidget(test_status_lbl)
+
+        active_test_ref = {"worker": None, "closed": False}
+
+        def _set_test_status(text: str, kind: str = "info"):
+            test_status_lbl.setText(text)
+            if kind == "ok":
+                test_status_lbl.setStyleSheet(
+                    "background-color: #ebfbee; color: #2b8a3e; border: 1px solid #b2f2bb; "
+                    "border-radius: 6px; padding: 7px 10px; font-weight: 500;"
+                )
+            elif kind == "error":
+                test_status_lbl.setStyleSheet(
+                    "background-color: #fff5f5; color: #c92a2a; border: 1px solid #ffc9c9; "
+                    "border-radius: 6px; padding: 7px 10px;"
+                )
+            else:
+                test_status_lbl.setStyleSheet(
+                    "background-color: #e7f5ff; color: #1864ab; border: 1px solid #a5d8ff; "
+                    "border-radius: 6px; padding: 7px 10px;"
+                )
+            test_status_lbl.setVisible(True)
+
+        def _test_connection():
+            prev_w = active_test_ref.get("worker")
+            if prev_w is not None and prev_w.isRunning():
                 return
-            try:
-                from openai import OpenAI
-            except ImportError:
-                QMessageBox.warning(
-                    dlg,
-                    "GPT",
-                    "Модуль интеграции с OpenAI недоступен в данной сборке.",
+
+            typed_key = key_edit.text().strip()
+            typed_url = url_edit.text().strip()
+            typed_primary = model_edit.text().strip() or DEFAULT_AI_PRIMARY_MODEL
+            typed_fallback = fallback_edit.text().strip() or DEFAULT_AI_FALLBACK_MODEL
+
+            probe_cfg = {
+                "base_url": typed_url,
+                "model": typed_primary,
+                "fallback_model": typed_fallback,
+                "enabled": True,
+                "auto_enabled": False,
+                "ai_v2_configured": True,
+            }
+            eff = self._resolve_ai_effective(probe_cfg, typed_key)
+            effective_key = str(eff.get("api_key") or "").strip()
+            if not effective_key:
+                _set_test_status(
+                    "⚪ Встроенный ключ недоступен - введите свой API-ключ, чтобы проверить связь.",
+                    "error",
                 )
                 return
-            try:
-                QApplication.setOverrideCursor(Qt.WaitCursor)
-                client = OpenAI(api_key=key, timeout=10.0, max_retries=0)
-                client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": "ping"}],
-                    max_tokens=5,
-                    temperature=0.0,
-                )
-                QApplication.restoreOverrideCursor()
-                QMessageBox.information(dlg, "GPT", "✅ Ключ успешно проверен и работает!")
-            except Exception as e:
-                QApplication.restoreOverrideCursor()
-                QMessageBox.critical(dlg, "GPT", f"Ошибка проверки ключа:\n{e}")
 
-        test_btn.clicked.connect(_test_key)
-        layout.addRow("", test_btn)
+            test_btn.setEnabled(False)
+            test_btn.setText("⏳ Проверяю связь с ИИ...")
+            _set_test_status("⏳ Отправляю тестовый запрос (основная + резервная модель)...", "info")
 
+            worker = _AIConnectionTestWorker(
+                api_key=effective_key,
+                base_url=str(eff.get("base_url") or typed_url or DEFAULT_AI_BASE_URL),
+                primary_model=str(eff.get("primary_model") or typed_primary),
+                fallback_model=str(eff.get("fallback_model") or typed_fallback),
+                parent=self,
+            )
+            active_test_ref["worker"] = worker
+            self._ai_test_workers.append(worker)
+
+            def _on_result(ok: bool, msg: str):
+                if active_test_ref["closed"]:
+                    return
+                test_btn.setEnabled(True)
+                test_btn.setText("🔌 Проверить связь с ИИ")
+                _set_test_status(msg, "ok" if ok else "error")
+
+            def _on_worker_finished(w=worker):
+                if active_test_ref.get("worker") is w:
+                    active_test_ref["worker"] = None
+                if w in self._ai_test_workers:
+                    self._ai_test_workers.remove(w)
+                w.deleteLater()
+
+            worker.finished_result.connect(_on_result)
+            worker.finished.connect(_on_worker_finished)
+            worker.start()
+
+        def _on_dialog_finished(_code: int):
+            active_test_ref["closed"] = True
+            w = active_test_ref.get("worker")
+            if w is not None and w.isRunning():
+                w.stop()
+
+        test_btn.clicked.connect(_test_connection)
+        dlg.finished.connect(_on_dialog_finished)
+
+        # 6. Кнопки Сохранить / Отмена
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btn_save = buttons.button(QDialogButtonBox.Save)
+        if btn_save is not None:
+            btn_save.setText("Сохранить")
+        btn_cancel = buttons.button(QDialogButtonBox.Cancel)
+        if btn_cancel is not None:
+            btn_cancel.setText("Отмена")
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
-        layout.addRow(buttons)
+        root_layout.addWidget(buttons)
+
         if dlg.exec_():
-            self._gpt_api_key = key_edit.text().strip()
-            self._gpt_model = model_edit.text().strip() or "gpt-4o-mini"
-            self._gpt_enabled = enabled_chk.isChecked() and bool(self._gpt_api_key)
+            new_custom_key = key_edit.text().strip()
+            new_cfg = {
+                "base_url": url_edit.text().strip(),
+                "model": model_edit.text().strip() or DEFAULT_AI_PRIMARY_MODEL,
+                "fallback_model": fallback_edit.text().strip() or DEFAULT_AI_FALLBACK_MODEL,
+                "enabled": enabled_chk.isChecked(),
+                "auto_enabled": auto_chk.isChecked(),
+                "ai_v2_configured": True,
+            }
+            eff = self._resolve_ai_effective(new_cfg, new_custom_key)
+            self._gpt_custom_key = new_custom_key
+            self.gpt_api_key = str(eff.get("api_key") or "").strip()
+            self.gpt_base_url = str(eff.get("base_url") or DEFAULT_AI_BASE_URL).strip() or DEFAULT_AI_BASE_URL
+            self.gpt_model = str(eff.get("primary_model") or DEFAULT_AI_PRIMARY_MODEL).strip() or DEFAULT_AI_PRIMARY_MODEL
+            self.gpt_fallback_model = str(eff.get("fallback_model") or DEFAULT_AI_FALLBACK_MODEL).strip() or DEFAULT_AI_FALLBACK_MODEL
+            self.gpt_enabled = bool(eff.get("enabled", False))
+            self.gpt_auto_enabled = bool(eff.get("auto_enabled", False))
+            self.gpt_key_source = str(eff.get("key_source") or "none")
+            self.gpt_has_embedded_key = bool(eff.get("has_embedded_key", False))
+
             try:
                 self._save_gpt_config()
             except Exception as exc:
-                QMessageBox.warning(self, "GPT", f"Не удалось сохранить ключ в системном хранилище: {exc}")
-                self._gpt_enabled = False
+                safe_err = _sanitize_secret(str(exc), new_custom_key)
+                QMessageBox.warning(
+                    self,
+                    "Настройки ИИ",
+                    f"Не удалось сохранить свой API-ключ в системном хранилище: {safe_err}",
+                )
                 return
             self._init_gpt_client()
             self._apply_gpt_to_widgets()
 
     def _apply_gpt_to_widgets(self):
-        if self._gpt_client and self._gpt_enabled:
-            self.interpretation_widget.set_llm(self._gpt_client, self._gpt_model, True)
-            self.global_interpretation_widget.set_llm(self._gpt_client, self._gpt_model, True)
-        else:
-            self.interpretation_widget.set_llm(None, None, False)
-            self.global_interpretation_widget.set_llm(None, None, False)
+        effective_enabled = bool(self.gpt_enabled and (self.gpt_api_key or self.gpt_client))
+        effective_auto = bool(effective_enabled and self.gpt_auto_enabled)
+        client = self.gpt_client if effective_enabled else None
+        for widget in (
+            getattr(self, "interpretation_widget", None),
+            getattr(self, "global_interpretation_widget", None),
+        ):
+            if widget is None or not hasattr(widget, "set_llm"):
+                continue
+            try:
+                widget.set_llm(
+                    client,
+                    self.gpt_model,
+                    effective_enabled,
+                    fallback_model=self.gpt_fallback_model,
+                    auto_enabled=effective_auto,
+                    base_url=self.gpt_base_url,
+                    api_key=self.gpt_api_key if effective_enabled else "",
+                    key_source=self.gpt_key_source,
+                )
+            except TypeError:
+                widget.set_llm(
+                    client,
+                    self.gpt_model if effective_enabled else None,
+                    effective_enabled,
+                )
 
     @staticmethod
     def _derive_merged_colony_name(paths: List[Path]) -> str:
@@ -4815,7 +5473,7 @@ class MainWindow(QMainWindow):
         same_bin = str(rel_info.get("same_binary_as") or "").lstrip("vV").strip()
         if same_bin:
             html_parts.append(
-                f"<p style='color:#495057;'><b>Примечание:</b> бинарный файл этой версии идентичен v{html.escape(same_bin)}.</p>"
+                f"<p style='color:#495057;'><b>Примечание:</b> файл программы такой же, как в v{html.escape(same_bin)}.</p>"
             )
         if notes:
             html_parts.append("<p><b>Список изменений:</b></p><ul>")
@@ -4942,7 +5600,7 @@ class MainWindow(QMainWindow):
 
         same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
         if same_bin:
-            hint_parts.append(f"Бинарный файл совпадает с v{same_bin}.")
+            hint_parts.append(f"Файл программы совпадает с v{same_bin}.")
 
         try:
             is_legacy = compare_versions(ver, "2.2.0") < 0
@@ -5034,7 +5692,7 @@ class MainWindow(QMainWindow):
         same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
         if same_bin:
             lines.append("")
-            lines.append(f"Примечание: бинарный файл этой версии идентичен v{same_bin}.")
+            lines.append(f"Примечание: файл программы такой же, как в v{same_bin}.")
 
         try:
             is_legacy = compare_versions(ver, "2.2.0") < 0
@@ -5468,7 +6126,7 @@ class MainWindow(QMainWindow):
 
         label = QLabel(
             f"<h2>{html.escape(APP_NAME)} v{html.escape(APP_VERSION)}</h2>"
-            f"<p>Автоматическая морфометрия крыльев пчёл и генерация PDF-Паспортов семей</p>"
+            f"<p>Автоматическое определение породы пчёл по крыльям, ИИ-расшифровка и создание PDF-паспорта семьи</p>"
             f"<p><b>Автор:</b> {html.escape(APP_AUTHOR)}</p>"
             f"<p><b>MAX:</b> <a href='{html.escape(APP_MAX_URL)}'>{html.escape(APP_MAX_URL)}</a></p>"
             f"<p><b>Telegram:</b> <a href='{html.escape(APP_TELEGRAM_URL)}'>"
@@ -5494,10 +6152,45 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """Закрытие окна с безопасным таймаутом ожидания фоновых потоков"""
         if self._skip_unsaved_prompt or self._confirm_close():
-            split_w = getattr(self, 'split_worker', None)
+            interp_w = getattr(self, "interpretation_widget", None)
+            global_interp_w = getattr(self, "global_interpretation_widget", None)
+            ai_workers = []
+            for w in (interp_w, global_interp_w):
+                if w is None:
+                    continue
+                for timer_attr in ("_auto_ai_timer", "_auto_timer", "_debounce_timer", "_llm_timer"):
+                    t = getattr(w, timer_attr, None)
+                    if t is not None and hasattr(t, "stop"):
+                        try:
+                            t.stop()
+                        except Exception:
+                            pass
+                req = getattr(w, "_request", None)
+                if req is not None:
+                    ai_workers.append(req)
+                for retired_req in list(getattr(w, "_retired_requests", []) or []):
+                    if retired_req is not None:
+                        ai_workers.append(retired_req)
+                if hasattr(w, "_cancel_active_request") and callable(w._cancel_active_request):
+                    try:
+                        w._cancel_active_request()
+                    except Exception:
+                        pass
+                if hasattr(w, "stop_llm") and callable(w.stop_llm):
+                    try:
+                        w.stop_llm()
+                    except Exception:
+                        pass
+            for test_w in list(getattr(self, "_ai_test_workers", []) or []):
+                if test_w is not None:
+                    ai_workers.append(test_w)
+
+            split_w = getattr(self, "split_worker", None)
+            ai_worker_ids = {id(w) for w in ai_workers if w is not None}
             seen_workers = set()
             for worker in (
-                getattr(self, 'worker', None),
+                *ai_workers,
+                getattr(self, "worker", None),
                 split_w,
                 self._update_check_worker,
                 self._update_download_worker,
@@ -5505,11 +6198,37 @@ class MainWindow(QMainWindow):
             ):
                 if worker and id(worker) not in seen_workers:
                     seen_workers.add(id(worker))
+                    is_ai_worker = (
+                        id(worker) in ai_worker_ids
+                        or type(worker).__name__ in ("InterpretationRequest", "_AIConnectionTestWorker")
+                    )
                     if worker.isRunning():
-                        if hasattr(worker, 'stop'):
-                            worker.stop()
-                        wait_ms = 10000 if worker is split_w else 2000
-                        worker.wait(wait_ms)
+                        if hasattr(worker, "stop"):
+                            try:
+                                worker.stop()
+                            except Exception:
+                                pass
+                        if is_ai_worker:
+                            try:
+                                worker.requestInterruption()
+                            except Exception:
+                                pass
+                            if not worker.wait(250) and worker.isRunning():
+                                try:
+                                    worker.setParent(None)
+                                except Exception:
+                                    pass
+                                _DETACHED_AI_THREADS.append(worker)
+                                try:
+                                    worker.finished.connect(
+                                        lambda w=worker: _DETACHED_AI_THREADS.remove(w)
+                                        if w in _DETACHED_AI_THREADS else None
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            wait_ms = 10000 if worker is split_w else 2000
+                            worker.wait(wait_ms)
             event.accept()
             return
         event.ignore()

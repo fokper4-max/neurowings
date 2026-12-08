@@ -9,7 +9,7 @@ NeuroWings - Расчёт морфометрических индексов (п�
   DsA=-0.728874236276   <- ПРАВИЛЬНО (как в 58.xlsm)
 
 ВАЖНО:
-- calculate_dsa_excel() возвращает (DsA, proj), где proj = (x,y) — проекция P3 на линию P1-P2.
+- calculate_dsa_excel() возвращает (DsA, proj), где proj = (x,y) - проекция P3 на линию P1-P2.
 - Это именно тот формат, который UI использует для отрисовки "дискоидального" (линия P3->proj).
 """
 
@@ -54,7 +54,7 @@ def project_point_to_line(p: Point, a: Point, b: Point) -> Point:
         vy = by - ay
         vv = vx * vx + vy * vy
         if vv < 1e-12:
-            logger.debug("Вырожденная линия при проекции (точки a и b совпадают)")
+            logger.debug("Точки a и b стоят слишком близко или совпадают (проекция невозможна)")
             return (0.0, 0.0)
 
         t = ((px - ax) * vx + (py - ay) * vy) / vv
@@ -213,14 +213,14 @@ def check_wing_orientation(points: List[Point]) -> Dict[str, object]:
     - порядок точек кубитальной ячейки P5 -> P6 -> P7 вдоль оси P1 -> P2.
     """
     if not isinstance(points, (list, tuple)) or len(points) != 8:
-        return {"is_standard": False, "is_swapped_p3_p4": False, "is_inverted_cubital": False, "warning": "Неполный набор точек"}
+        return {"is_standard": False, "is_swapped_p3_p4": False, "is_inverted_cubital": False, "warning": "Не хватает точек крыла (нужно 8)"}
 
     p1, p2, p3, p4, p5, p6, p7, p8 = points
     vx = p2[0] - p1[0]
     vy = p2[1] - p1[1]
     vv = vx * vx + vy * vy
     if vv < 1e-6:
-        return {"is_standard": False, "is_swapped_p3_p4": False, "is_inverted_cubital": False, "warning": "Вырожденная базовая ось P1-P2"}
+        return {"is_standard": False, "is_swapped_p3_p4": False, "is_inverted_cubital": False, "warning": "Точки 1 и 2 стоят слишком близко или совпадают"}
 
     def _proj_t(pt: Point) -> float:
         return ((pt[0] - p1[0]) * vx + (pt[1] - p1[1]) * vy) / vv
@@ -237,7 +237,7 @@ def check_wing_orientation(points: List[Point]) -> Dict[str, object]:
     if swapped_p3_p4:
         warnings.append("Возможно, перепутаны точки 3 и 4")
     if inverted_cubital:
-        warnings.append("Инвертирован порядок точек кубитальной ячейки (5–6–7)")
+        warnings.append("Точки 5, 6, 7 стоят в обратном порядке")
 
     return {
         "is_standard": not (swapped_p3_p4 or inverted_cubital),
@@ -486,7 +486,7 @@ def calculate_hybridization_score(
                 if v < breed_min:
                     rank2 += 1
     else:
-        # Для дополнительных пород (Carpatica, Ukrainian, FarEast) — отсчёт 3 классов от границ породы
+        # Для дополнительных пород (Carpatica, Ukrainian, FarEast) - отсчёт 3 классов от границ породы
         min_idx = 0
         for i, b in enumerate(bounds):
             if b >= breed_min - 1e-9:
