@@ -168,10 +168,13 @@ def _clean_binary_mask(mask: np.ndarray) -> np.ndarray:
     return mask & (acc >= 12)
 
 
-def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, int]]:
-    """Найти устойчивые полосы контента вдоль 1D-профиля плотности и расширить их в зазоры."""
+def _extract_profile_bands_with_raw(
+    profile: np.ndarray,
+    side: int,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+    """Найти устойчивые полосы контента вдоль 1D-профиля: (до расширения, после расширения)."""
     if side <= 0 or profile.size == 0:
-        return []
+        return [], []
 
     win = max(3, int(round(side * 0.008)))
     kernel = np.ones(win, dtype=np.float32) / float(win)
@@ -180,7 +183,7 @@ def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, in
     nonzero = smoothed[smoothed > 0.002]
     peak = float(np.percentile(nonzero, 95)) if nonzero.size > 0 else 0.0
     if peak <= 0.004:
-        return []
+        return [], []
 
     # Адаптивный порог отсекает одиночные задние крылышки и пыль в межсемейных зазорах
     thr = max(0.004, min(0.05, peak * 0.08))
@@ -200,7 +203,7 @@ def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, in
         raw_segs.append([start, int(active.size)])
 
     if not raw_segs:
-        return []
+        return [], []
 
     # Отбрасываем короткие малоплотные выбросы ДО слияния, чтобы они не склеивали семьи
     strong_segs: List[List[int]] = []
@@ -226,7 +229,7 @@ def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, in
     # Отфильтровываем мелкие выбросы (< 4.5% стороны)
     filtered = [(a, b) for a, b in merged if (b - a) >= side * 0.045]
     if not filtered:
-        return []
+        return [], []
 
     # Расширяем границы каждой полосы в середину белого зазора (не более 20% её высоты)
     expanded: List[Tuple[int, int]] = []
@@ -250,6 +253,12 @@ def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, in
         eb = min(side, b + pad_after)
         expanded.append((ea, eb))
 
+    return filtered, expanded
+
+
+def _extract_profile_bands(profile: np.ndarray, side: int) -> List[Tuple[int, int]]:
+    """Найти устойчивые полосы контента вдоль 1D-профиля плотности и расширить их в зазоры."""
+    _, expanded = _extract_profile_bands_with_raw(profile, side)
     return expanded
 
 
@@ -409,13 +418,58 @@ def _connected_components(clean_mask: np.ndarray) -> List[Tuple[int, int, int, i
     return results
 
 
+def _filter_wing_components(
+    rgb: np.ndarray,
+    components: List[Tuple[int, int, int, int, int, np.ndarray]],
+) -> List[Tuple[int, int, int, int, int, np.ndarray]]:
+    """Оставить только не-синие связные компоненты (крылья без синих этикеток)."""
+    wing_comps: List[Tuple[int, int, int, int, int, np.ndarray]] = []
+    for comp in components:
+        x, y, bw, bh, _area, sub_mask = comp
+        sub_rgb = rgb[y:y + bh, x:x + bw][sub_mask].astype(np.float32)
+        if sub_rgb.size == 0:
+            continue
+        mean_r = float(sub_rgb[:, 0].mean())
+        mean_b = float(sub_rgb[:, 2].mean())
+        if mean_r >= mean_b - 10.0:
+            wing_comps.append(comp)
+    return wing_comps
+
+
+def _is_single_wing_grid_split(
+    raw_bands: List[Tuple[int, int]],
+    wing_comps: List[Tuple[int, int, int, int, int, np.ndarray]],
+    axis: str,
+) -> bool:
+    """Отклонить ось, если полосы соответствуют одиночным рядам/колонкам крыльев одной семьи."""
+    if len(raw_bands) < 2 or len(wing_comps) < 5:
+        return False
+
+    wing_dim = float(np.median([c[3] if axis == "y" else c[2] for c in wing_comps]))
+    if wing_dim <= 0.0:
+        return False
+
+    spans = [b - a for a, b in raw_bands]
+    gaps = [raw_bands[i + 1][0] - raw_bands[i][1] for i in range(len(raw_bands) - 1)]
+    med_span = float(np.median(spans))
+    min_span = float(min(spans))
+    med_gap = float(np.median(gaps))
+
+    return (
+        (med_span < wing_dim * 1.65 and med_gap < wing_dim * 0.70)
+        or (min_span < wing_dim * 1.35 and med_gap < wing_dim * 0.45)
+    )
+
+
 def _detect_wing_orientation(
     rgb: np.ndarray,
     gray: np.ndarray,
     clean_mask: np.ndarray,
+    components: Optional[List[Tuple[int, int, int, int, int, np.ndarray]]] = None,
 ) -> Tuple[str, str]:
     """Определить рекомендованный поворот и текстовую подсказку по форме крыльев."""
-    components = _connected_components(clean_mask)
+    if components is None:
+        components = _connected_components(clean_mask)
     if not components:
         return "none", ""
 
@@ -536,12 +590,29 @@ def detect_family_regions(src_path: Path, min_bands: int = 2) -> Dict[str, objec
     mask = (gray < thresh) | (rgb.min(axis=2) < (thresh - 5.0))
     clean_mask = _clean_binary_mask(mask)
 
-    y_bands = _extract_profile_bands(clean_mask.mean(axis=1), prev_h)
-    x_bands = _extract_profile_bands(clean_mask.mean(axis=0), prev_w)
+    raw_y_bands, y_bands = _extract_profile_bands_with_raw(clean_mask.mean(axis=1), prev_h)
+    raw_x_bands, x_bands = _extract_profile_bands_with_raw(clean_mask.mean(axis=0), prev_w)
 
-    # Не режем этикетку отдельно от блока крыльев
-    valid_y = [] if _is_label_plus_wings_split(y_bands, prev_h, rgb, clean_mask, "y") else y_bands
-    valid_x = [] if _is_label_plus_wings_split(x_bands, prev_w, rgb, clean_mask, "x") else x_bands
+    components = _connected_components(clean_mask)
+    wing_comps = _filter_wing_components(rgb, components)
+
+    # Не режем этикетку отдельно от блока крыльев и не режем одну семью на колонки/ряды крыльев
+    valid_y = (
+        []
+        if (
+            _is_label_plus_wings_split(y_bands, prev_h, rgb, clean_mask, "y")
+            or _is_single_wing_grid_split(raw_y_bands, wing_comps, "y")
+        )
+        else y_bands
+    )
+    valid_x = (
+        []
+        if (
+            _is_label_plus_wings_split(x_bands, prev_w, rgb, clean_mask, "x")
+            or _is_single_wing_grid_split(raw_x_bands, wing_comps, "x")
+        )
+        else x_bands
+    )
 
     min_b = max(1, int(min_bands))
     has_y = len(valid_y) >= min_b
@@ -593,7 +664,9 @@ def detect_family_regions(src_path: Path, min_bands: int = 2) -> Dict[str, objec
             )
         )
 
-    suggested_rotation, orientation_hint = _detect_wing_orientation(rgb, gray, clean_mask)
+    suggested_rotation, orientation_hint = _detect_wing_orientation(
+        rgb, gray, clean_mask, components=components
+    )
     if orientation_hint and not orientation_hint.endswith("."):
         orientation_hint = f"{orientation_hint}."
 
@@ -768,7 +841,12 @@ def split_image_regions(
             if should_stop is not None and should_stop():
                 break
             x1, y1, x2, y2 = reg.normalized(orig_w, orig_h)
-            if (x2 - x1) < 15 or (y2 - y1) < 15:
+            rw = x2 - x1
+            rh = y2 - y1
+            min_side = min(rw, rh)
+            max_side = max(rw, rh)
+            min_allowed = max(32, int(round(min(orig_w, orig_h) * 0.015)))
+            if min_side < min_allowed or (min_side < 64 and max_side / max(1, min_side) > 25.0):
                 if progress_cb is not None:
                     progress_cb(idx, total, "")
                 continue

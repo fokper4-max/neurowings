@@ -14,7 +14,8 @@ from .models import (
 
 from .constants import (
     APP_NAME, APP_VERSION, APP_AUTHOR, APP_MAX_URL, APP_TELEGRAM_LABEL, APP_TELEGRAM_URL,
-    APP_GITHUB_REPO, APP_GITHUB_RELEASES_API_URL, APP_GITHUB_RELEASES_HTML_URL, APP_UPDATE_FEED_URL,
+    APP_GITHUB_REPO, APP_GITHUB_RELEASES_API_URL, APP_GITHUB_RELEASES_LIST_API_URL,
+    APP_GITHUB_RELEASES_HTML_URL, APP_UPDATE_FEED_URL,
     NUM_POINTS,
     COLOR_NORMAL, COLOR_PROBLEM, COLOR_SELECTED,
     COLOR_WING_LABEL, COLOR_WING_OK, COLOR_WING_PROBLEM,
@@ -48,6 +49,17 @@ from .hardware_profiler import (
 
 from .image_split import SplitRegion
 
+from .update_manager import (
+    parse_semver,
+    compare_versions,
+    classify_version_relation,
+    fetch_available_releases,
+    fetch_update_bundle,
+    resolve_release_sha256,
+    load_update_prefs,
+    save_update_prefs,
+)
+
 __all__ = [
     # models (torch first)
     'TORCH_AVAILABLE', 'TORCH_IMPORT_ERROR',
@@ -55,8 +67,8 @@ __all__ = [
     'get_device', 'load_stage2_model', 'load_stage2_portable_model', 'load_subpixel_model',
     # constants
     'APP_NAME', 'APP_VERSION', 'APP_AUTHOR', 'APP_MAX_URL', 'APP_TELEGRAM_LABEL', 'APP_TELEGRAM_URL',
-    'APP_GITHUB_REPO', 'APP_GITHUB_RELEASES_API_URL', 'APP_GITHUB_RELEASES_HTML_URL',
-    'APP_UPDATE_FEED_URL', 'NUM_POINTS',
+    'APP_GITHUB_REPO', 'APP_GITHUB_RELEASES_API_URL', 'APP_GITHUB_RELEASES_LIST_API_URL',
+    'APP_GITHUB_RELEASES_HTML_URL', 'APP_UPDATE_FEED_URL', 'NUM_POINTS',
     'COLOR_NORMAL', 'COLOR_PROBLEM', 'COLOR_SELECTED',
     'COLOR_WING_LABEL', 'COLOR_WING_OK', 'COLOR_WING_PROBLEM',
     'COLOR_YOLO', 'COLOR_STAGE1', 'COLOR_STAGE2', 'COLOR_GT',
@@ -79,4 +91,8 @@ __all__ = [
     'HardwareProfiler', 'HardwareSpecs', 'ComputeProfile', 'POWER_MODES',
     # image_split
     'SplitRegion',
+    # update_manager
+    'parse_semver', 'compare_versions', 'classify_version_relation',
+    'fetch_available_releases', 'fetch_update_bundle', 'resolve_release_sha256',
+    'load_update_prefs', 'save_update_prefs',
 ]

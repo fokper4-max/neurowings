@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-НейроКрылья - RUN (v2.2.0)
+НейроКрылья - RUN (v2.4.0)
 
 Точка входа десктопного приложения:
 - Ротируемое логирование (RotatingFileHandler, 2 МБ, 3 файла резервных копий)
 - Предзагрузка PyTorch до инициализации Qt
 - Перехват необработанных исключений в слотах/событиях Qt (SafeApplication)
-- Поддержка пакетного CLI режима (--recognize)
+- Поддержка пакетного CLI режима (--recognize) и smoke-проверки экспорта (--smoke-export)
 """
 
 import sys
@@ -140,6 +140,23 @@ def _import_torch() -> bool:
 
 
 def main():
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    os.environ.setdefault("KMP_INIT_AT_FORK", "FALSE")
+
+    for _idx, _arg in enumerate(sys.argv[1:], start=1):
+        if _arg == "--smoke-export" or _arg.startswith("--smoke-export="):
+            if "=" in _arg:
+                _out_dir = _arg.split("=", 1)[1].strip()
+            elif _idx + 1 < len(sys.argv):
+                _out_dir = sys.argv[_idx + 1].strip()
+            else:
+                _out_dir = ""
+            if not _out_dir:
+                print("Usage: --smoke-export <output_dir>", file=sys.stderr)
+                sys.exit(2)
+            from neurowings.batch_cli import run_smoke_export
+            sys.exit(run_smoke_export(_out_dir))
+
     if "--recognize" in sys.argv:
         from neurowings.batch_cli import main as batch_main
         return batch_main(sys.argv[1:])

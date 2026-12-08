@@ -75,7 +75,7 @@ class ColonyAnalysisResult:
     breed_distances: Dict[str, float] = field(default_factory=dict)
 
     dominant_breed: Optional[str] = None
-    dominant_breed_str: str = "—"
+    dominant_breed_str: str = "-"
     dominant_breed_ru: str = "Помесь / Бакфаст (вне стандарта)"
     closest_breed: Optional[str] = None
     eval_breed: Optional[str] = None
@@ -98,7 +98,7 @@ class ColonyAnalysisResult:
     hi_hybrid: str = "ГИБРИД"
 
     total_score: int = 0
-    max_possible_score: int = 17
+    max_possible_score: int = 18
     verdict_title: str = "Нет данных"
     verdict_recommendation: str = ""
     verdict_level: str = "neutral"  # 'elite', 'good', 'warn', 'bad', 'neutral'
@@ -128,7 +128,7 @@ class ColonyAnalysisResult:
             "cv_hi": self.hi.cv,
             "breed": self.dominant_breed_str,
             "breed_ru": self.dominant_breed_ru,
-            "eval_breed": self.eval_breed or "—",
+            "eval_breed": self.eval_breed or "-",
             "eval_breed_ru": self.eval_breed_ru,
             "score": self.total_score,
             "verdict_title": self.verdict_title,
@@ -142,7 +142,7 @@ def _compute_index_stats(values: List[float], abs_mean_for_cv: bool = True) -> I
         return IndexStats()
     mean = float(np.mean(clean))
     std = float(np.std(clean, ddof=1)) if len(clean) > 1 else 0.0
-    # В Excel (Карташев в. 2.5, лист «Индексы» строки 103–104 и лист «Анализ» строки 6–8):
+    # В Excel (Карташев в. 2.5, лист «Индексы» строки 103-104 и лист «Анализ» строки 6-8):
     # СКО = ROUND(STDEV(...), 3), SE = СКО / SQRT(N), Квар = ROUND(СКО / МО, 3) * 100%
     std_rounded = round(std, 3)
     sem = float(std_rounded / math.sqrt(len(clean))) if clean else 0.0
@@ -195,13 +195,13 @@ def _build_verdict(
     if score >= 17:
         return (
             f"Элита породы: {eval_breed_ru}{mode_tag}",
-            "Эталонная чистопородная семья (17 баллов). Рекомендуется как родоначальница линии и для племенного вывода маток.",
+            "Эталонная чистопородная семья (17-18 баллов). Рекомендуется как родоначальница линии и для племенного вывода маток.",
             "elite",
         )
     if score >= 15:
         return (
             f"Чистопородная семья: {eval_breed_ru}{mode_tag}",
-            "Отличное качество семьи (15–16 баллов). Полностью подходит для репродукции и вывода племенных маток.",
+            "Отличное качество семьи (15-16 баллов). Полностью подходит для репродукции и вывода племенных маток.",
             "good",
         )
     if is_free and score >= 11 and means_in_expanded_breed:
@@ -212,14 +212,14 @@ def _build_verdict(
         )
     if score >= 10:
         return (
-            f"Хорошая семья ({eval_breed_ru}) — пригодна для селекции{mode_tag}",
-            "Хорошая породность (10–14 баллов), имеется небольшая неоднородность или следы примеси. Подходит для селекционной работы и контроля трутневого фона.",
+            f"Хорошая семья ({eval_breed_ru}) - пригодна для селекции{mode_tag}",
+            "Хорошая породность (10-14 баллов), имеется небольшая неоднородность или следы примеси. Подходит для селекционной работы и контроля трутневого фона.",
             "warn",
         )
     if score >= 5:
         return (
             f"Пользовательная семья ({eval_breed_ru} с примесью){mode_tag}",
-            "Заметная гибридизация (5–9 баллов). Семья пригодна для товарного медосбора («для себя»), но не рекомендуется для вывода маток.",
+            "Заметная гибридизация (5-9 баллов). Семья пригодна для товарного медосбора («для себя»), но не рекомендуется для вывода маток.",
             "warn",
         )
     return (
@@ -252,7 +252,7 @@ class ColonyAnalysisService:
 
         if res.total == 0:
             res.verdict_title, res.verdict_recommendation, res.verdict_level = _build_verdict(
-                0, "—", 0, 0, mating_mode=mating_mode
+                0, "-", 0, 0, mating_mode=mating_mode
             )
             return res
 
@@ -309,7 +309,7 @@ class ColonyAnalysisService:
                         breed_counts[b] += 1
         res.breed_counts = breed_counts
 
-        # Вероятность соответствия породе — по ВСЕМ валидным активным крыльям пробы (без selection bias!)
+        # Вероятность соответствия породе - по ВСЕМ валидным активным крыльям пробы (без selection bias!)
         breed_probabilities: Dict[str, float] = {}
         breed_distances: Dict[str, float] = {}
         for breed_name in BREEDS:
@@ -344,7 +344,7 @@ class ColonyAnalysisService:
             res.dominant_breed_ru = format_breed_ru(all_max)
         else:
             res.dominant_breed = None
-            res.dominant_breed_str = "—"
+            res.dominant_breed_str = "-"
             res.dominant_breed_ru = format_breed_ru(None)
 
         # Определяем целевую породу для оценки (eval_breed)
@@ -456,16 +456,15 @@ class ColonyAnalysisService:
         res.dsa_hybrid = HYBRIDIZATION_LABELS.get(res.dsa_hyb_score, "ГИБРИД")
         res.hi_hybrid = HYBRIDIZATION_LABELS.get(res.hi_hyb_score, "ГИБРИД")
 
-        # 7. Итого баллов (максимум по шкале 17 баллов)
-        res.total_score = min(
-            17,
+        # 7. Итого баллов (честная сумма 7 слагаемых по Карташову v2.5, максимум 18 баллов)
+        res.total_score = (
             res.penalty_not_id
             + res.breed_score
             + res.ci_score
             + res.hi_score
             + res.ci_hyb_score
             + res.dsa_hyb_score
-            + res.hi_hyb_score,
+            + res.hi_hyb_score
         )
 
         res.verdict_title, res.verdict_recommendation, res.verdict_level = _build_verdict(

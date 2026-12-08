@@ -5,16 +5,16 @@ NeuroWings - Виджет сводной таблицы по пасеке (v2.2.
 """
 
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 import numpy as np
 
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLabel, QPushButton, QHeaderView, QFileDialog, QMessageBox
 )
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QFont
 
-from ..core.constants import format_breed_ru
+from ..core.constants import BREEDS, format_breed_ru
 from ..core.data_models import ImageData
 from ..core.colony_analysis import ColonyAnalysisService
 
@@ -51,17 +51,49 @@ class BatchResultsWidget(QWidget):
         self.batch_table.setColumnCount(10)
         self.batch_table.setHorizontalHeaderLabels([
             "Файл", "Крыльев", "Идент.", "% соответствия",
-            "Кубитальный индекс", "% Алпатова", "Дискоид. смещение", "Гантельный индекс",
-            "Породность", "Баллы (из 17)"
+            "Кубит. (CI)", "% Алпатова", "Диск. (DsA)", "Гантел. (HI)",
+            "Породность", "Баллы (из 18)"
         ])
-        self.batch_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.batch_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        table_header = self.batch_table.horizontalHeader()
+        table_header.setMinimumSectionSize(55)
+        table_header.setDefaultSectionSize(220)
+        table_header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        table_header.setSectionResizeMode(0, QHeaderView.Stretch)
         self.batch_table.setAlternatingRowColors(True)
         layout.addWidget(self.batch_table)
 
         self.info_label = QLabel("Откройте папку со сканами или перетащите файлы крыльев в окно")
         self.info_label.setStyleSheet("color: #444444; font-style: italic;")
         layout.addWidget(self.info_label)
+
+    def _adjust_file_column_width(self):
+        """Гарантировать минимальную ширину колонки «Файл» (>= 220 px), сохраняя Stretch на широком экране."""
+        if not self.isVisible():
+            return
+        table_header = self.batch_table.horizontalHeader()
+        vp_w = self.batch_table.viewport().width()
+        if vp_w <= 0:
+            return
+        other_w = sum(
+            max(self.batch_table.columnWidth(c), self.batch_table.sizeHintForColumn(c))
+            for c in range(1, self.batch_table.columnCount())
+        )
+        min_file_w = min(max(220, self.batch_table.sizeHintForColumn(0) + 12), 340)
+        if vp_w - other_w >= min_file_w:
+            if table_header.sectionResizeMode(0) != QHeaderView.Stretch:
+                table_header.setSectionResizeMode(0, QHeaderView.Stretch)
+        else:
+            if table_header.sectionResizeMode(0) != QHeaderView.Interactive:
+                table_header.setSectionResizeMode(0, QHeaderView.Interactive)
+            self.batch_table.setColumnWidth(0, min_file_w)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._adjust_file_column_width()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._adjust_file_column_width()
 
     def set_refresh_callback(self, callback):
         """Установить callback для обновления"""
@@ -72,21 +104,83 @@ class BatchResultsWidget(QWidget):
         if self._refresh_callback:
             self._refresh_callback()
 
-    def update_batch_results(self, images: Dict[str, ImageData]):
-        """Обновить результаты по всем изображениям через единый ColonyAnalysisService"""
+    def update_batch_results(self, images: Dict[str, ImageData], merged_entry: Optional[dict] = None):
+        """Обновить результаты по всем изображениям через единый ColonyAnalysisService."""
         self.batch_results = {}
 
-        with_wings = [(path, img) for path, img in images.items() if img.wings]
+        with_wings = [(path, img) for path, img in (images or {}).items() if img and img.wings]
+        has_merged = bool(isinstance(merged_entry, dict) and merged_entry.get("wings"))
 
-        if not with_wings:
+        if not with_wings and not has_merged:
             self.batch_table.setRowCount(0)
             self.info_label.setText("Нет данных")
             return
 
-        self.info_label.setText(f"Проб (семей): {len(with_wings)}")
-        self.batch_table.setRowCount(len(with_wings))
+        total_rows = (1 if has_merged else 0) + len(with_wings)
+        self.batch_table.setRowCount(total_rows)
 
-        for row, (path, img_data) in enumerate(with_wings):
+        row_offset = 0
+        if has_merged:
+            m_wings = list(merged_entry.get("wings") or [])
+            for w in m_wings:
+                if getattr(w, "analysis", None) is None and hasattr(w, "analyze"):
+                    w.analyze()
+            m_target_breed = merged_entry.get("target_breed")
+            m_res = ColonyAnalysisService.analyze_wings(m_wings, target_breed=m_target_breed)
+
+            m_name = (merged_entry.get("name") or "Сводная проба").strip()
+            m_files = int(merged_entry.get("files_count") or len(with_wings) or 0)
+            merged_title = f"🔗 ИТОГО: {m_name} ({m_files} ф.)"
+            m_breed_display = (
+                format_breed_ru(m_res.dominant_breed)
+                if m_res.dominant_breed
+                else "Помесь / вне стандарта"
+            )
+
+            self.batch_table.setItem(0, 0, QTableWidgetItem(merged_title))
+            self.batch_table.setItem(0, 1, QTableWidgetItem(str(m_res.total)))
+            self.batch_table.setItem(0, 2, QTableWidgetItem(str(m_res.identified)))
+            self.batch_table.setItem(0, 3, QTableWidgetItem(f"{m_res.breed_match_pct:.1f}%"))
+            self.batch_table.setItem(0, 4, QTableWidgetItem(f"{m_res.ci.mean:.3f}"))
+            self.batch_table.setItem(0, 5, QTableWidgetItem(f"{m_res.alpatov_pct:.1f}%"))
+            self.batch_table.setItem(0, 6, QTableWidgetItem(f"{m_res.dsa.mean:.2f}"))
+            self.batch_table.setItem(0, 7, QTableWidgetItem(f"{m_res.hi.mean:.3f}"))
+            self.batch_table.setItem(0, 8, QTableWidgetItem(m_breed_display))
+            self.batch_table.setItem(0, 9, QTableWidgetItem(str(m_res.total_score)))
+
+            merged_bg = QColor("#e7f5ff")
+            merged_fg = QColor("#1a1a1a")
+            bold_font = QFont()
+            bold_font.setBold(True)
+            for col in range(10):
+                item = self.batch_table.item(0, col)
+                if item:
+                    item.setBackground(merged_bg)
+                    item.setForeground(merged_fg)
+                    item.setFont(bold_font)
+
+            self.batch_results["__merged__"] = {
+                'filename': merged_title,
+                'total': m_res.total,
+                'identified': m_res.identified,
+                'breed_match_pct': m_res.breed_match_pct,
+                'mean_ci': m_res.ci.mean,
+                'alpatov_pct': m_res.alpatov_pct,
+                'mean_dsa': m_res.dsa.mean,
+                'mean_hi': m_res.hi.mean,
+                'breed': m_breed_display,
+                'breed_key': m_res.dominant_breed_str,
+                'score': m_res.total_score,
+            }
+            self.info_label.setText(
+                f"Объединённая семья: {m_files} ф. ({m_res.total} кр.) | Отдельных сканов: {len(with_wings)}"
+            )
+            row_offset = 1
+        else:
+            self.info_label.setText(f"Проб (семей): {len(with_wings)}")
+
+        for idx, (path, img_data) in enumerate(with_wings):
+            row = row_offset + idx
             res = ColonyAnalysisService.analyze_image(img_data, reanalyze_wings=True)
             analysis_results = img_data.analysis_results
 
@@ -98,7 +192,12 @@ class BatchResultsWidget(QWidget):
             mean_dsa = analysis_results.get('mean_dsa', res.dsa.mean)
             mean_hi = analysis_results.get('mean_hi', res.hi.mean)
             breed_key = analysis_results.get('breed', res.dominant_breed_str)
-            breed_display = format_breed_ru(breed_key) if breed_key != "—" else "Помесь / вне стандарта"
+            if res.dominant_breed:
+                breed_display = format_breed_ru(res.dominant_breed)
+            elif breed_key in BREEDS:
+                breed_display = format_breed_ru(breed_key)
+            else:
+                breed_display = "Помесь / вне стандарта"
             score = analysis_results.get('score', res.total_score)
 
             self.batch_table.setItem(row, 0, QTableWidgetItem(Path(path).name))
@@ -140,9 +239,11 @@ class BatchResultsWidget(QWidget):
                 'score': score,
             }
 
+        self._adjust_file_column_width()
+
     def _calc_score(self, total, identified, mean_ci, mean_dsa, mean_hi, cv_ci, cv_hi):
         """
-        Рассчитать балл по унифицированной 17-балльной шкале (для обратной совместимости).
+        Рассчитать балл по унифицированной 18-балльной шкале (для обратной совместимости).
         """
         if total <= 0 or identified <= 0:
             return -int(np.ceil(100.0 / 5.0)) if total > 0 else 0
@@ -221,7 +322,7 @@ class BatchResultsWidget(QWidget):
             headers = [
                 "Файл", "Крыльев", "Идент.", "% соответствия",
                 "Кубитальный индекс", "% Алпатова", "Дискоид. смещение", "Гантельный индекс",
-                "Породность", "Баллы"
+                "Породность", "Баллы (из 18)"
             ]
             for col, h in enumerate(headers, 1):
                 cell = ws.cell(1, col, h)

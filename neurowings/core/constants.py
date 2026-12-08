@@ -12,13 +12,14 @@ from PyQt5.QtGui import QColor
 # =============================================================================
 
 APP_NAME = "НейроКрылья"
-APP_VERSION = "2.3.0"  # Инструмент «Ножницы» для сканов 5-10 семей, авто-поиск семей, поворот -90°, поддержка 432+ МП сканов, удаление файлов из списка
+APP_VERSION = "2.4.0"  # Автообновление с откатом версий, надёжный перезапуск Windows OneFile, история релизов GitHub
 APP_AUTHOR = "Дмитрий Дубровский"
 APP_MAX_URL = "https://max.ru/u/f9LHodD0cOIbZcReW1B_n2lDumCww_8mo2-Kjv_3dok65ZPHlJWUNkq-MVo"
 APP_TELEGRAM_LABEL = "@NeuroWings_bee"
 APP_TELEGRAM_URL = "https://t.me/NeuroWings_bee"
 APP_GITHUB_REPO = "fokper4-max/neurowings"
 APP_GITHUB_RELEASES_API_URL = "https://api.github.com/repos/fokper4-max/neurowings/releases/latest"
+APP_GITHUB_RELEASES_LIST_API_URL = "https://api.github.com/repos/fokper4-max/neurowings/releases?per_page=20"
 APP_GITHUB_RELEASES_HTML_URL = "https://github.com/fokper4-max/neurowings/releases"
 APP_UPDATE_FEED_URL = "https://193-124-117-175.nip.io/downloads/neurowings/update-feed.json"
 NUM_POINTS = 8
@@ -97,13 +98,13 @@ def format_breed_ru(breed_key, short: bool = False) -> str:
     if not breed_key:
         return "Помесь / вне стандарта" if short else "Помесь / Бакфаст (вне стандарта)"
     if isinstance(breed_key, (list, tuple)):
-        valid = [b for b in breed_key if b and b != "—"]
+        valid = [b for b in breed_key if b and b != "\u2014"]
         if not valid:
             return "Помесь / вне стандарта" if short else "Помесь / Бакфаст (вне стандарта)"
         mapping = BREED_SHORT_NAMES_RU if short else BREED_NAMES_RU
         return ", ".join(mapping.get(b, str(b)) for b in valid)
     s = str(breed_key).strip()
-    if not s or s in ("—", "-", "None", "Помесь / Бакфаст (вне стандарта)"):
+    if not s or s in ("\u2014", "-", "None", "Помесь / Бакфаст (вне стандарта)"):
         return "Помесь / вне стандарта" if short else "Помесь / Бакфаст (вне стандарта)"
     if "," in s:
         parts = [p.strip() for p in s.split(",") if p.strip()]

@@ -64,10 +64,43 @@ hiddenimports = [
     'ultralytics',
     'openai',
     'psutil',
-    'openpyxl',
     'keyring',
     'keyring.backends.Windows',
+    # Matplotlib (PNG + PDF-Паспорт)
+    'matplotlib',
+    'matplotlib.pyplot',
+    'matplotlib.gridspec',
+    'matplotlib.patches',
+    'matplotlib.ticker',
+    'matplotlib.font_manager',
+    'matplotlib.ft2font',
+    'matplotlib._type1font',
+    'matplotlib._afm',
     'matplotlib.backends.backend_agg',
+    'matplotlib.backends.backend_pdf',
+    'matplotlib.backends._backend_pdf_ps',
+    'matplotlib.backends.backend_mixed',
+    # fontTools для TrueType сабсеттинга кириллицы (DejaVuSans)
+    'fontTools',
+    'fontTools.subset',
+    'fontTools.ttLib',
+    # Excel экспорт
+    'openpyxl',
+    'openpyxl.styles',
+    'openpyxl.workbook',
+    'openpyxl.worksheet',
+    'openpyxl.cell._writer',
+    'et_xmlfile',
+    # SSL, PIL, GPT, CLI
+    'certifi',
+    'PIL.Image',
+    'PIL.ImageDraw',
+    'PIL.ImageFont',
+    'PIL.ImageOps',
+    'httpx',
+    'httpcore',
+    'anyio._backends._asyncio',
+    'neurowings.batch_cli',
     # PyTorch зависимости
     'torch.nn',
     'torch.nn.functional',
@@ -87,7 +120,18 @@ hiddenimports = [
     'ultralytics.nn',
     'ultralytics.utils',
 ]
-for _opt_mod in ('torchvision._C_stable', 'torchvision.image_stable'):
+try:
+    from PyInstaller.utils.hooks import collect_submodules as _collect_submodules
+    hiddenimports.extend(_collect_submodules('fontTools.ttLib.tables'))
+except Exception:
+    pass
+for _opt_mod in (
+    'torchvision._C_stable',
+    'torchvision.image_stable',
+    'PIL._imagingft',
+    'win32ctypes.core',
+    'win32ctypes.core.ctypes',
+):
     try:
         if _ilu.find_spec(_opt_mod) is not None:
             hiddenimports.append(_opt_mod)
@@ -117,7 +161,11 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
-    hooksconfig={},
+    hooksconfig={
+        'matplotlib': {
+            'backends': ['Agg', 'pdf'],
+        },
+    },
     runtime_hooks=[str(base_dir / 'installer' / 'runtime_hook_torch_dll.py')],
     excludes=[
         'scipy',       # Если не используется

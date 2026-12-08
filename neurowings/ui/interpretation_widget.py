@@ -5,7 +5,10 @@ NeuroWings - Виджет экспертной интерпретации дан
 """
 
 import html
+import inspect
+import re
 from pathlib import Path
+from typing import List, Optional
 import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -17,6 +20,95 @@ from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.data_models import ImageData
 from ..core.colony_analysis import analyze_colony
 from ..core.pdf_passport import generate_pdf_passport
+
+
+def _plural_ru(n: int, form1: str, form2: str, form5: str) -> str:
+    """Склонение существительного после числа в русском языке."""
+    n_abs = abs(int(n))
+    mod100 = n_abs % 100
+    mod10 = n_abs % 10
+    if 11 <= mod100 <= 14:
+        word = form5
+    elif mod10 == 1:
+        word = form1
+    elif 2 <= mod10 <= 4:
+        word = form2
+    else:
+        word = form5
+    return f"{n} {word}"
+
+
+def _plural_scans(n: int) -> str:
+    """Склонение слова «скан» (1 скан, 2-4 скана, 5-20 сканов)."""
+    return _plural_ru(n, "скан", "скана", "сканов")
+
+
+def _plural_files(n: int) -> str:
+    """Склонение слова «файл» (1 файл, 2-4 файла, 5-20 файлов)."""
+    return _plural_ru(n, "файл", "файла", "файлов")
+
+
+def _sanitize_filename(name: str, fallback: str = "Паспорт_пчелосемьи") -> str:
+    """Очистить строку для безопасного использования в имени файла."""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned or fallback
+
+
+def _extract_source_paths(meta: Optional[dict]) -> List[Path]:
+    """Извлечь список путей исходных файлов из aggregate_meta."""
+    if not isinstance(meta, dict):
+        return []
+    raw_paths = (
+        meta.get("source_paths")
+        or meta.get("source_files")
+        or meta.get("files")
+        or meta.get("paths")
+        or []
+    )
+    paths = [Path(p) for p in raw_paths if p]
+    if paths:
+        return paths
+    wing_sources = meta.get("wing_sources") or []
+    seen = []
+    seen_set = set()
+    for src in wing_sources:
+        if not src:
+            continue
+        p_str = str(src[0])
+        if p_str not in seen_set:
+            seen_set.add(p_str)
+            seen.append(Path(p_str))
+    return seen
+
+
+def _format_source_files_preview(source_paths: List[Path], limit: int = 5) -> str:
+    """Компактный список имён объединённых файлов."""
+    names = [p.name for p in source_paths]
+    if len(names) <= limit:
+        return ", ".join(names)
+    return ", ".join(names[:limit]) + "..."
+
+
+def _call_generate_pdf_passport(data, path, sample_name, target_breed, analysis_result, subtitle: Optional[str] = None):
+    """Вызвать generate_pdf_passport с поддержкой опционального аргумента subtitle."""
+    kwargs = {
+        "sample_name": sample_name,
+        "target_breed": target_breed,
+        "analysis_result": analysis_result,
+    }
+    if subtitle:
+        try:
+            params = inspect.signature(generate_pdf_passport).parameters
+            accepts_subtitle = (
+                "subtitle" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_subtitle = True
+        if accepts_subtitle:
+            kwargs["subtitle"] = subtitle
+    return generate_pdf_passport(data, path, **kwargs)
 
 
 class InterpretationRequest(QThread):
@@ -55,6 +147,8 @@ def start_interpretation(widget):
 
     def ready(text):
         if widget._last_payload == snapshot:
+            if hasattr(widget, '_last_llm_text'):
+                widget._last_llm_text = text
             base = widget.text_edit.toHtml().split('<hr')[0]
             widget.text_edit.setHtml(base + widget._render_llm_block(text))
 
@@ -75,8 +169,11 @@ class InterpretationWidget(QWidget):
         self.llm_model = None
         self.llm_enabled = False
         self._last_payload = None
+        self._last_llm_text = ""
+        self._rendered_sample_name = None
         self._current_data = None
         self._last_result = None
+        self.aggregate_meta = None
         self.target_breed = "auto"
         self.mating_mode = "purebred"
         self._setup_ui()
@@ -95,7 +192,7 @@ class InterpretationWidget(QWidget):
 
         self.btn_pdf = QPushButton("📄 PDF-Паспорт")
         self.btn_pdf.setToolTip("Сохранить одностраничный сертификат (паспорт) пчелосемьи в PDF")
-        self.btn_pdf.clicked.connect(self._export_pdf)
+        self.btn_pdf.clicked.connect(lambda _checked=False: self._export_pdf())
         header_row1.addWidget(self.btn_pdf)
         header.addLayout(header_row1)
 
@@ -164,13 +261,13 @@ class InterpretationWidget(QWidget):
         self.target_breed = self.breed_combo.currentData() or "auto"
         self.target_breed_changed.emit(self.target_breed)
         if self._current_data is not None:
-            self.update_interpretation(self._current_data)
+            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
 
     def _on_mating_mode_changed(self, _index: int):
         """Переключение режима Чистопородная / Свободноспаренная."""
         self.mating_mode = self.mating_combo.currentData() or "purebred"
         if self._current_data is not None:
-            self.update_interpretation(self._current_data)
+            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
 
     def get_mating_mode(self) -> str:
         """Вернуть текущий режим: 'purebred' или 'free_mated'."""
@@ -183,6 +280,18 @@ class InterpretationWidget(QWidget):
             self.breed_combo.setCurrentIndex(idx)
             self.breed_combo.blockSignals(False)
         self.target_breed = breed_key or "auto"
+
+    def set_merged_sample_name(self, name: str):
+        """Обновить название объединённой семьи в метаданных (для бейджа и PDF-Паспорта)."""
+        cleaned = (name or "").strip()
+        if isinstance(self.aggregate_meta, dict):
+            self.aggregate_meta["sample_name"] = cleaned
+            if (
+                self._last_result is not None
+                and isinstance(self._current_data, list)
+                and self._rendered_sample_name != cleaned
+            ):
+                self._render_result(self._last_result, preserve_llm=True)
 
     def set_message(self, msg: str):
         self._last_payload = None
@@ -229,18 +338,19 @@ class InterpretationWidget(QWidget):
         if lo <= val <= hi:
             return f"Укладывается в границы породы {breed_ru}{mode_hint} (норма {range_str}, ближе к краю диапазона)", "good"
         if (lo - margin_outer) <= val <= (hi + margin_outer):
-            return f"Небольшое отклонение от стандарта {breed_ru}{mode_hint} (норма {range_str}) — возможна лёгкая примесь", "warn"
+            return f"Небольшое отклонение от стандарта {breed_ru}{mode_hint} (норма {range_str}) - возможна лёгкая примесь", "warn"
         return f"Выходит за пределы стандарта породы {breed_ru}{mode_hint} (норма {range_str})", "bad"
 
-    def update_data(self, image_data, target_breed: str = None):
+    def update_data(self, image_data, target_breed: str = None, aggregate_meta: Optional[dict] = None):
         """Алиас для update_interpretation."""
-        return self.update_interpretation(image_data, target_breed=target_breed)
+        return self.update_interpretation(image_data, target_breed=target_breed, aggregate_meta=aggregate_meta)
 
-    def update_interpretation(self, image_data, target_breed: str = None):
+    def update_interpretation(self, image_data, target_breed: str = None, aggregate_meta: Optional[dict] = None):
         """Обновить интерпретацию для изображения или списка крыльев."""
         if target_breed is not None:
             self.set_target_breed(target_breed)
         self._current_data = image_data
+        self.aggregate_meta = aggregate_meta if isinstance(image_data, list) else None
 
         if not image_data or (isinstance(image_data, ImageData) and not image_data.wings):
             self._last_payload = None
@@ -267,11 +377,16 @@ class InterpretationWidget(QWidget):
             mating_mode=self.mating_mode,
         )
         self._last_result = res
+        self._last_llm_text = ""
 
         if not res.ci.values:
             self.text_edit.setText("Недостаточно данных для анализа")
             return
 
+        self._render_result(res, preserve_llm=False)
+
+    def _render_result(self, res, preserve_llm: bool = False):
+        """Отрисовать HTML-карточку интерпретации по рассчитанному ColonyAnalysisResult."""
         eval_breed = res.eval_breed or res.closest_breed
         eval_breed_ru = format_breed_ru(res.eval_breed) if res.eval_breed else (
             f"Помесь / Бакфаст (ближайший профиль: {format_breed_ru(res.closest_breed, short=True)})"
@@ -317,9 +432,30 @@ class InterpretationWidget(QWidget):
                 other_breeds_list.append(f"{format_breed_ru(b_key, short=True)}: <b>{cnt}</b> кр.")
         breeds_breakdown_html = ", ".join(other_breeds_list) if other_breeds_list else "крылья не попали в чистые эталоны"
 
+        agg_badge_html = ""
+        self._rendered_sample_name = None
+        if isinstance(self.aggregate_meta, dict):
+            source_paths = _extract_source_paths(self.aggregate_meta)
+            n_files = len(source_paths) or int(self.aggregate_meta.get("files_count", 0) or 0)
+            files_preview = _format_source_files_preview(source_paths, limit=5) if source_paths else ""
+            sample_name = (self.aggregate_meta.get("sample_name") or "").strip()
+            self._rendered_sample_name = sample_name
+            detail_parts = []
+            if sample_name:
+                detail_parts.append(f"<b>{html.escape(sample_name)}</b>")
+            if files_preview:
+                detail_parts.append(html.escape(files_preview))
+            details_suffix = f": {' - '.join(detail_parts)}" if detail_parts else ""
+            agg_badge_html = (
+                f'<p style="margin:0 0 8px 0; padding:5px 8px; background-color:#e7f5ff; '
+                f'border:1px solid #74c0fc; border-radius:4px; color:#1864ab; font-size:12px;">'
+                f'🔗 Объединено {_plural_scans(n_files)} ({res.total} крыльев){details_suffix}</p>'
+            )
+
         text = f"""
 <div style="background-color:{bg_hex}; border:2px solid {border_hex}; border-radius:8px; padding:12px; margin-bottom:12px;">
-  <h3 style="margin:0 0 6px 0; color:{border_hex};">{badge_icon} {html.escape(res.verdict_title)} — {res.total_score} из {res.max_possible_score} баллов</h3>
+  {agg_badge_html}
+  <h3 style="margin:0 0 6px 0; color:{border_hex};">{badge_icon} {html.escape(res.verdict_title)} - {res.total_score} из {res.max_possible_score} баллов</h3>
   <p style="margin:4px 0; font-size:14px;"><b>Определённая / оцениваемая порода:</b> {html.escape(eval_breed_ru)}</p>
   <p style="margin:4px 0;"><b>Рекомендация пасечнику:</b> {html.escape(res.verdict_recommendation)}</p>
 </div>
@@ -335,10 +471,10 @@ class InterpretationWidget(QWidget):
 
 <h4>🔬 Оценка морфометрических индексов семьи:</h4>
 <ul>
-  <li><b>Кубитальный индекс (CI):</b> <b>{res.ci.mean:.3f} ± {res.ci.sem:.3f}</b> ({res.alpatov_pct:.1f}% Алпатова, разброс {res.ci.cv:.1f}%) — {icon(ci_state)} {ci_txt} <i>(целостность: +{res.ci_score}, чистота: +{res.ci_hyb_score})</i></li>
-  <li><b>Дискоидальное смещение (DsA):</b> <b>{res.dsa.mean:+.2f}° ± {res.dsa.sem:.2f}°</b> — {icon(dsa_state)} {dsa_txt} <i>(чистота: +{res.dsa_hyb_score})</i><br>
+  <li><b>Кубитальный индекс (CI):</b> <b>{res.ci.mean:.3f} ± {res.ci.sem:.3f}</b> ({res.alpatov_pct:.1f}% Алпатова, разброс {res.ci.cv:.1f}%) - {icon(ci_state)} {ci_txt} <i>(целостность: +{res.ci_score}, чистота: +{res.ci_hyb_score})</i></li>
+  <li><b>Дискоидальное смещение (DsA):</b> <b>{res.dsa.mean:+.2f}° ± {res.dsa.sem:.2f}°</b> - {icon(dsa_state)} {dsa_txt} <i>(чистота: +{res.dsa_hyb_score})</i><br>
       <span style="color:#444444;">Распределение по классам Руттнера: {rutt_html}</span></li>
-  <li><b>Гантельный индекс (HI):</b> <b>{res.hi.mean:.3f} ± {res.hi.sem:.3f}</b> (разброс {res.hi.cv:.1f}%) — {icon(hi_state)} {hi_txt} <i>(целостность: +{res.hi_score}, чистота: +{res.hi_hyb_score})</i></li>
+  <li><b>Гантельный индекс (HI):</b> <b>{res.hi.mean:.3f} ± {res.hi.sem:.3f}</b> (разброс {res.hi.cv:.1f}%) - {icon(hi_state)} {hi_txt} <i>(целостность: +{res.hi_score}, чистота: +{res.hi_hyb_score})</i></li>
 </ul>
 """
 
@@ -355,30 +491,46 @@ class InterpretationWidget(QWidget):
             "dsa_state": dsa_state,
             "hi_state": hi_state,
         }
-        self.text_edit.setHtml(text + self._render_llm_block())
+        llm_content = self._last_llm_text if preserve_llm else ""
+        self.text_edit.setHtml(text + self._render_llm_block(llm_content))
 
     def _export_pdf(self):
-        if not self._current_data:
+        wings = self._current_data if isinstance(self._current_data, list) else getattr(self._current_data, "wings", None)
+        if not self._current_data or not wings:
             QMessageBox.warning(self, "PDF-Паспорт", "Нет данных для формирования PDF-Паспорта.")
             return
+
+        subtitle = None
         if isinstance(self._current_data, ImageData):
             default_path = str(self._current_data.path.with_name(f"{self._current_data.path.stem}_паспорт.pdf"))
             sample_name = self._current_data.path.stem
+        elif isinstance(self.aggregate_meta, dict):
+            sample_name = (self.aggregate_meta.get("sample_name") or "").strip() or "Сводная проба"
+            safe_name = _sanitize_filename(sample_name, fallback="Паспорт_пчелосемьи")
+            source_paths = _extract_source_paths(self.aggregate_meta)
+            raw_dir = self.aggregate_meta.get("default_dir")
+            default_dir = Path(raw_dir) if raw_dir else (source_paths[0].parent if source_paths else Path.cwd())
+            default_path = str(default_dir / f"{safe_name}_паспорт.pdf")
+            if source_paths:
+                names_preview = _format_source_files_preview(source_paths, limit=5)
+                subtitle = f"Объединено {_plural_files(len(source_paths))}: {names_preview}"
         else:
             default_path = "Паспорт_пчелосемьи.pdf"
             sample_name = "Сводная проба"
+
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить PDF-Паспорт пчелосемьи", default_path, "PDF Документ (*.pdf)"
         )
         if not path:
             return
         try:
-            generate_pdf_passport(
+            _call_generate_pdf_passport(
                 self._current_data,
                 path,
                 sample_name=sample_name,
                 target_breed=self.target_breed,
                 analysis_result=self._last_result,
+                subtitle=subtitle,
             )
             QMessageBox.information(self, "PDF-Паспорт готов", f"PDF-Паспорт успешно сохранён:\n{path}")
         except Exception as exc:
@@ -468,7 +620,11 @@ class GlobalInterpretationWidget(QWidget):
 
     def update_global(self, images: dict, single_mode: bool = False):
         if single_mode:
-            self.set_message("Режим одиночного крыла (1 фото = 1 крыло): сводный результат смотрите во вкладках «📊 Анализ результатов» и «🐝 Интерпретация».")
+            self.set_message(
+                "Включён режим «🔗 Объединить в 1 семью»: сейчас все выбранные файлы анализируются вместе как одна семья.\n\n"
+                "Сводный результат смотрите во вкладках «📊 Анализ результатов» и «🐝 Интерпретация».\n"
+                "Чтобы сравнить несколько семей между собой, снимите галочку «🔗 Объединить в 1 семью» в верхней панели."
+            )
             return
         if not images:
             self.set_message("Нет данных для интерпретации.")
@@ -482,13 +638,14 @@ class GlobalInterpretationWidget(QWidget):
             if not res.ci.values:
                 continue
             issues = []
-            issues += [f"CI — {p}" for p in self._detect_shape(res.ci.values)]
-            issues += [f"DsA — {p}" for p in self._detect_shape(res.dsa.values)]
-            issues += [f"HI — {p}" for p in self._detect_shape(res.hi.values)]
+            issues += [f"CI - {p}" for p in self._detect_shape(res.ci.values)]
+            issues += [f"DsA - {p}" for p in self._detect_shape(res.dsa.values)]
+            issues += [f"HI - {p}" for p in self._detect_shape(res.hi.values)]
             summaries.append({
                 "name": Path(path_str).name if hasattr(Path(path_str), 'name') else str(path_str),
                 "breed_ru": res.dominant_breed_ru,
                 "score": res.total_score,
+                "max_score": getattr(res, "max_possible_score", 18),
                 "verdict": res.verdict_title,
                 "ci": res.ci.mean,
                 "dsa": res.dsa.mean,
@@ -509,8 +666,8 @@ class GlobalInterpretationWidget(QWidget):
         def fmt_item(s):
             probs = "; ".join(s["issues"]) if s["issues"] else "однородное распределение"
             return (
-                f"<b>{html.escape(s['name'])}</b> — порода: <b>{html.escape(s['breed_ru'])}</b>, "
-                f"балл: <b>{s['score']}/17</b> ({html.escape(s['verdict'])}), "
+                f"<b>{html.escape(s['name'])}</b> - порода: <b>{html.escape(s['breed_ru'])}</b>, "
+                f"балл: <b>{s['score']}/{s.get('max_score', 18)}</b> ({html.escape(s['verdict'])}), "
                 f"CI {s['ci']:.3f}, DsA {s['dsa']:+.2f}°, HI {s['hi']:.3f}, "
                 f"в стандарте {s['id_pct']:.1f}%, распределение: {html.escape(probs)}"
             )

@@ -211,7 +211,7 @@ jobs:
           "EXE_SIZE_BYTES=$sizeBytes" >> $env:GITHUB_ENV
           Write-Host "Built $targetName ($sizeBytes bytes), SHA256=$sha"
 
-          # Verify all 5 models are embedded inside OneFile CArchive
+          # Verify all 5 models, required data assets, and critical PYZ modules are embedded inside OneFile CArchive
           @'
           import json
           import sys
@@ -221,11 +221,48 @@ jobs:
           exe_path = sys.argv[1]
           manifest = json.loads(Path("neurowings/core/model_manifest.json").read_text(encoding="utf-8"))
           reader = CArchiveReader(exe_path)
-          names = {Path(str(k).replace("\\", "/")).name for k in reader.toc.keys()}
+          toc_keys = list(reader.toc.keys())
+          names = {Path(str(k).replace("\\", "/")).name for k in toc_keys}
           missing = [m for m in manifest if m not in names]
           if missing:
               raise SystemExit(f"Models missing in EXE: {missing}")
-          print("CArchive verification OK: all 5 models embedded.")
+
+          required_assets = [
+              "DejaVuSans.ttf",
+              "DejaVuSans-Bold.ttf",
+              "cacert.pem",
+          ]
+          missing_assets = [a for a in required_assets if a not in names]
+          if missing_assets:
+              raise SystemExit(f"Required data assets missing in EXE CArchive: {missing_assets}")
+
+          pyz_entries = [k for k in toc_keys if str(k).lower().endswith(".pyz")]
+          if not pyz_entries:
+              raise SystemExit("No embedded PYZ archive found in EXE CArchive")
+          pyz_name = "PYZ-00.pyz" if "PYZ-00.pyz" in reader.toc else pyz_entries[0]
+          pyz_reader = reader.open_embedded_archive(pyz_name)
+          pyz_modules = set(pyz_reader.toc.keys())
+
+          required_modules = [
+              "matplotlib.backends.backend_pdf",
+              "matplotlib.backends.backend_agg",
+              "matplotlib.backends._backend_pdf_ps",
+              "matplotlib.gridspec",
+              "fontTools.subset",
+              "fontTools.ttLib.tables._c_m_a_p",
+              "openpyxl",
+              "openpyxl.styles",
+              "certifi",
+          ]
+          missing_modules = [m for m in required_modules if m not in pyz_modules]
+          if missing_modules:
+              raise SystemExit(f"Required modules missing in {pyz_name}: {missing_modules}")
+
+          print(
+              f"CArchive verification OK: 5 models, {len(required_assets)} assets "
+              f"({', '.join(required_assets)}), and {len(required_modules)} critical modules "
+              f"embedded in {pyz_name} ({len(pyz_modules)} total modules)."
+          )
           '@ | Set-Content -Path _verify_exe.py -Encoding UTF8
           python _verify_exe.py $targetExe
           if ($LASTEXITCODE -ne 0) { throw "CArchive verification failed" }
@@ -252,7 +289,29 @@ jobs:
             throw "OneFile CLI smoke test did not produce points.json"
           }
 
-          # 2. Native Windows GUI window startup & clean shutdown smoke test
+          # 2. CLI --smoke-export test: verifies 18-score Carnica analysis, PDF passport, Excel, certifi, keyring
+          $expOut = Join-Path $smokeDir 'smoke_export'
+          Write-Host "Running OneFile CLI --smoke-export test..."
+          $expLog = & $env:EXE_PATH --smoke-export $expOut 2>&1
+          $expExit = $LASTEXITCODE
+          Write-Host ($expLog -join "`n")
+          if ($expExit -ne 0) { throw "OneFile CLI --smoke-export failed with exit $expExit" }
+          $smokePdf = Join-Path $expOut 'smoke_passport.pdf'
+          $smokeXlsx = Join-Path $expOut 'smoke_analysis.xlsx'
+          if (-not (Test-Path $smokePdf)) {
+            throw "OneFile CLI --smoke-export did not produce smoke_passport.pdf"
+          }
+          $pdfSize = (Get-Item -LiteralPath $smokePdf).Length
+          if ($pdfSize -le 5000) {
+            throw "OneFile CLI --smoke-export produced too small PDF ($pdfSize bytes)"
+          }
+          if (-not (Test-Path $smokeXlsx)) {
+            throw "OneFile CLI --smoke-export did not produce smoke_analysis.xlsx"
+          }
+          $xlsxSize = (Get-Item -LiteralPath $smokeXlsx).Length
+          Write-Host "OneFile CLI --smoke-export OK: PDF=$pdfSize bytes, XLSX=$xlsxSize bytes"
+
+          # 3. Native Windows GUI window startup & clean shutdown smoke test
           Write-Host "Running OneFile native GUI smoke test..."
           $stdoutLog = Join-Path $smokeDir 'gui.stdout.log'
           $stderrLog = Join-Path $smokeDir 'gui.stderr.log'

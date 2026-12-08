@@ -192,7 +192,7 @@ class Regression(unittest.TestCase):
   unidentified_wings = [self._make_analyzed_wing(0.75, -15.0, 0.40) for _ in range(5)]
   summary_zero = analyze_colony(unidentified_wings, target_breed="auto", reanalyze_wings=False)
   self.assertEqual(summary_zero.identified, 0)
-  self.assertEqual(summary_zero.dominant_breed_str, "—")
+  self.assertEqual(summary_zero.dominant_breed_str, "-")
   self.assertEqual(summary_zero.ci_hyb_score + summary_zero.dsa_hyb_score + summary_zero.hi_hyb_score, 0)
   self.assertLessEqual(summary_zero.total_score, 0)
 
@@ -596,54 +596,55 @@ class Regression(unittest.TestCase):
   )
 
   # 1. Парсинг ответа GitHub Releases API (с полем digest у ассета .exe и markdown body)
+  from neurowings.core.constants import APP_VERSION
   sample_sha = "a077e85583a22be9fb8348fb8c635bd22d2deff705fd355fa35fa675fa0b7db8"
   gh_payload = {
    "url": "https://api.github.com/repos/fokper4-max/neurowings/releases/999",
-   "html_url": "https://github.com/fokper4-max/neurowings/releases/tag/v2.4.0",
-   "tag_name": "v2.4.0",
-   "name": "НейроКрылья v2.4.0 - Автообновление с GitHub",
-   "published_at": "2026-11-05T18:30:00Z",
-   "body": "### Что нового в v2.4.0\n- **Автообновление** с GitHub Releases\n- Вкладка «🔄 Обновление» в главном окне\n",
+   "html_url": "https://github.com/fokper4-max/neurowings/releases/tag/v2.5.0",
+   "tag_name": "v2.5.0",
+   "name": "НейроКрылья v2.5.0 - Автообновление с GitHub",
+   "published_at": "2026-12-10T18:30:00Z",
+   "body": "### Что нового в v2.5.0\n- **Автообновление** с GitHub Releases\n- Вкладка «🔄 Обновление» в главном окне\n",
    "assets": [
     {
-     "name": "NeuroWings-2.4.0.exe",
+     "name": "NeuroWings-2.5.0.exe",
      "size": 150000000,
-     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NeuroWings-2.4.0.exe",
+     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
      "digest": f"sha256:{sample_sha}",
     }
    ],
   }
   info = normalize_update_info(gh_payload, "https://api.github.com/repos/fokper4-max/neurowings/releases/latest")
-  self.assertEqual(info["version"], "2.4.0")
-  self.assertTrue(is_newer_version(info["version"], "2.3.0"))
+  self.assertEqual(info["version"], "2.5.0")
+  self.assertTrue(is_newer_version(info["version"], APP_VERSION))
   self.assertEqual(
    info["download_url"],
-   "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NeuroWings-2.4.0.exe",
+   "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
   )
   self.assertEqual(info["sha256"], sample_sha)
-  self.assertEqual(info["published_at"], "2026-11-05")
+  self.assertEqual(info["published_at"], "2026-12-10")
   self.assertEqual(info["source"], "github")
   self.assertIn("Автообновление с GitHub Releases", info["notes"])
 
   # 2. Извлечение SHA256 из текста body релиза, если поле digest отсутствует
   gh_payload_body_sha = {
-   "tag_name": "v2.4.1",
+   "tag_name": "v2.5.1",
    "body": f"- Исправления ошибок\nSHA256: `{sample_sha.upper()}`",
    "assets": [
     {
-     "name": "NeuroWings-2.4.1.exe",
-     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.1/NeuroWings-2.4.1.exe",
+     "name": "NeuroWings-2.5.1.exe",
+     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.1/NeuroWings-2.5.1.exe",
     }
    ],
   }
   info_body_sha = normalize_update_info(gh_payload_body_sha)
-  self.assertEqual(info_body_sha["version"], "2.4.1")
+  self.assertEqual(info_body_sha["version"], "2.5.1")
   self.assertEqual(info_body_sha["sha256"], sample_sha)
 
   # 3. fetch_update_feed пробует GitHub API и при ошибке переключается на резервный update-feed.json
   fallback_payload = {
-   "version": "2.3.5",
-   "url": "https://193-124-117-175.nip.io/downloads/neurowings/NeuroWings-2.3.5.exe",
+   "version": "2.4.5",
+   "url": "https://193-124-117-175.nip.io/downloads/neurowings/NeuroWings-2.4.5.exe",
    "sha256": sample_sha,
    "notes": ["Резервный канал обновлений"],
   }
@@ -661,7 +662,7 @@ class Regression(unittest.TestCase):
 
   with patch("neurowings.core.update_manager.urlopen", side_effect=fake_urlopen):
    fb_info = fetch_update_feed("")
-  self.assertEqual(fb_info["version"], "2.3.5")
+  self.assertEqual(fb_info["version"], "2.4.5")
   self.assertGreaterEqual(len(call_urls), 2)
   self.assertIn("api.github.com", call_urls[0])
 
@@ -680,7 +681,7 @@ class Regression(unittest.TestCase):
    dest1 = Path(t) / "NeuroWings-sha.exe"
    with patch("neurowings.core.update_manager.urlopen", side_effect=fake_dl_open):
     out1 = download_update(
-     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NW.exe", "sha256": fake_sha},
+     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NW.exe", "sha256": fake_sha},
      dest1,
     )
    self.assertTrue(out1.exists())
@@ -690,7 +691,7 @@ class Regression(unittest.TestCase):
    dest2 = Path(t) / "NeuroWings-nosha.exe"
    with patch("neurowings.core.update_manager.urlopen", side_effect=fake_dl_open):
     out2 = download_update(
-     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NW.exe", "sha256": ""},
+     {"download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NW.exe", "sha256": ""},
      dest2,
     )
    self.assertTrue(out2.exists())
@@ -721,41 +722,45 @@ class Regression(unittest.TestCase):
     self.assertTrue(mock_run.called)
 
   # 6. Проверка вкладки «🔄 Обновление» и всплывающего окна Да/Нет в MainWindow
-  with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
-   win = MainWindow()
+  with tempfile.TemporaryDirectory() as home_tmp:
+   with patch.object(Path, "home", return_value=Path(home_tmp)), \
+        patch.object(MainWindow, "_load_models"), \
+        patch.object(MainWindow, "_load_gpt_config"):
+    win = MainWindow()
+    try:
+     tab_idx = win.tab_widget.indexOf(win.update_tab)
+     self.assertGreaterEqual(tab_idx, 0)
+     self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
+     self.assertFalse(win.btn_install_update.isEnabled())
 
-  tab_idx = win.tab_widget.indexOf(win.update_tab)
-  self.assertGreaterEqual(tab_idx, 0)
-  self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
-  self.assertFalse(win.btn_install_update.isEnabled())
+     # Симулируем приход новой версии v2.5.0 (новее APP_VERSION == 2.4.0) и ответ «Нет»
+     info_new = dict(info)
+     info_new["update_available"] = True
+     with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as mock_q:
+      win._on_update_check_finished(info_new, manual=True)
+      self.assertTrue(mock_q.called)
 
-  # Симулируем приход новой версии v2.4.0 и ответ «Нет» во всплывающем окне (пользователь решил обновиться позже)
-  info_new = dict(info)
-  info_new["update_available"] = True
-  with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as mock_q:
-   win._on_update_check_finished(info_new, manual=True)
-   self.assertTrue(mock_q.called)
+     # Вкладка обновилась, получила индикатор 🔴, кнопка скачивания стала активной!
+     self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление 🔴")
+     self.assertTrue(win.btn_install_update.isEnabled())
+     self.assertIn("2.5.0", win.lbl_update_latest_ver.text())
+     self.assertIn("Автообновление с GitHub Releases", win.txt_update_notes.toPlainText())
 
-  # Вкладка обновилась, получила индикатор 🔴, кнопка скачивания стала активной!
-  self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление 🔴")
-  self.assertTrue(win.btn_install_update.isEnabled())
-  self.assertIn("2.4.0", win.lbl_update_latest_ver.text())
-  self.assertIn("Автообновление с GitHub Releases", win.txt_update_notes.toPlainText())
+     # Проверка прогресс-бара на вкладке «🔄 Обновление»
+     win.update_tab_progress_box.setVisible(True)
+     win._on_update_download_progress(50 * 1024 * 1024, 100 * 1024 * 1024)
+     self.assertEqual(win.update_tab_progress_bar.value(), 50)
+     self.assertIn("50%", win.lbl_update_progress_status.text())
 
-  # Проверка прогресс-бара на вкладке «🔄 Обновление»
-  win.update_tab_progress_box.setVisible(True)
-  win._on_update_download_progress(50 * 1024 * 1024, 100 * 1024 * 1024)
-  self.assertEqual(win.update_tab_progress_bar.value(), 50)
-  self.assertIn("50%", win.lbl_update_progress_status.text())
-
-  # Симулируем проверку, когда установлена актуальная версия
-  info_same = dict(info)
-  info_same["version"] = "2.3.0"
-  info_same["update_available"] = False
-  win._on_update_check_finished(info_same, manual=False)
-  self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
-  self.assertFalse(win.btn_install_update.isEnabled())
-  win.close()
+     # Симулируем проверку, когда установлена актуальная версия (APP_VERSION == 2.4.0)
+     info_same = dict(info)
+     info_same["version"] = APP_VERSION
+     info_same["update_available"] = False
+     win._on_update_check_finished(info_same, manual=False)
+     self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
+     self.assertFalse(win.btn_install_update.isEnabled())
+    finally:
+     win.close()
 
  def test_tps_tpsdig2_excel_sync_and_p4_p5_p7_calibration(self):
   """Проверка 100% сквозной синхронизации NeuroWings <-> TPS <-> tpsDig2 <-> Excel в. 2.5 и калибровки точек 4, 5, 7, 8."""
@@ -1364,6 +1369,720 @@ class Regression(unittest.TestCase):
    worker_stopped.stop()
    worker_stopped.run()
    self.assertEqual(stopped_finished, [[]])
+
+ # === НОВЫЕ ТЕСТЫ v2.4.0 ===
+
+ def test_18_point_kartashov_score_and_batch_header(self):
+  """Эталонная семья Карники (30 крыльев) набирает 18 из 18 баллов, а BatchResultsWidget показывает заголовок 'Баллы (из 18)'."""
+  from neurowings.core.colony_analysis import analyze_colony
+  from neurowings.ui.batch_widget import BatchResultsWidget
+  from neurowings.ui.interpretation_widget import InterpretationWidget
+
+  # 30 эталонных крыльев Carnica с минимальным разбросом и 100% соответствием породе
+  wings = [
+   self._make_analyzed_wing(
+    round(2.82 + (i % 4) * 0.04, 4),
+    round(3.40 + (i % 5) * 0.25, 4),
+    round(1.050 + (i % 5) * 0.010, 4),
+   )
+   for i in range(30)
+  ]
+  summary = analyze_colony(wings, target_breed="Carnica", reanalyze_wings=False)
+  self.assertEqual(summary.max_possible_score, 18)
+  self.assertEqual(summary.total_score, 18)
+  self.assertIn("(17-18 баллов)", summary.verdict_recommendation)
+
+  interp = InterpretationWidget()
+  interp.set_target_breed("Carnica")
+  interp.update_data(wings)
+  interp_text = interp.text_edit.toPlainText()
+  self.assertIn("(17-18 баллов)", interp_text)
+  self.assertIn("18 из 18", interp_text)
+
+  batch_w = BatchResultsWidget()
+  headers = [
+   batch_w.batch_table.horizontalHeaderItem(c).text()
+   for c in range(batch_w.batch_table.columnCount())
+  ]
+  self.assertIn("Баллы (из 18)", headers)
+  self.assertEqual(headers[-1], "Баллы (из 18)")
+
+ def test_version_rollback_semver_prefs_and_ui(self):
+  """SemVer, откат версий, дедупликация бинарников, update prefs и вкладка обновлений в MainWindow."""
+  import json
+  from unittest.mock import patch, MagicMock
+  from PyQt5.QtWidgets import QMessageBox
+  from neurowings.ui.main_window import MainWindow
+  from neurowings.core.update_manager import (
+   parse_semver,
+   compare_versions,
+   classify_version_relation,
+   normalize_update_info,
+   fetch_available_releases,
+   fetch_update_bundle,
+   resolve_release_sha256,
+   load_update_prefs,
+   save_update_prefs,
+  )
+
+  # 1. parse_semver, compare_versions, classify_version_relation
+  self.assertEqual(parse_semver("v2.4.0"), (2, 4, 0))
+  self.assertEqual(parse_semver("2.0.4rc1"), (2, 0, 4))
+  self.assertIsNone(parse_semver("2026-03-06"))
+  self.assertIsNone(parse_semver("hotfix-onefile-2026-03-06"))
+
+  self.assertEqual(compare_versions("2.0.4rc1", "2.0.4"), -1)
+  self.assertEqual(compare_versions("2.4.0", "2.3.0"), 1)
+  self.assertEqual(compare_versions("v2.4.0", "2.4.0"), 0)
+
+  self.assertEqual(classify_version_relation("2.5.0", "2.4.0"), "upgrade")
+  self.assertEqual(classify_version_relation("2.4.0", "2.4.0"), "same")
+  self.assertEqual(classify_version_relation("2.3.0", "2.4.0"), "downgrade")
+
+  # 2. normalize_update_info: извлечение версии из имени .exe при не-semver теге, пропуск draft и без .exe
+  hotfix_payload = {
+   "tag_name": "hotfix-onefile-2026-03-06",
+   "name": "Hotfix onefile",
+   "published_at": "2026-03-06T12:00:00Z",
+   "assets": [
+    {
+     "name": "NeuroWings-2.0.4.exe",
+     "size": 120_000_000,
+     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/hotfix-onefile-2026-03-06/NeuroWings-2.0.4.exe",
+    }
+   ],
+  }
+  norm_hotfix = normalize_update_info(hotfix_payload)
+  self.assertIsNotNone(norm_hotfix)
+  self.assertEqual(norm_hotfix["version"], "2.0.4")
+  self.assertEqual(norm_hotfix["tag_name"], "hotfix-onefile-2026-03-06")
+
+  draft_payload = dict(hotfix_payload, draft=True)
+  self.assertIsNone(normalize_update_info(draft_payload))
+
+  models_only_payload = {
+   "tag_name": "models-v1.0",
+   "name": "Models pack",
+   "assets": [
+    {
+     "name": "stage2_best.pth",
+     "size": 45_000_000,
+     "browser_download_url": "https://github.com/fokper4-max/neurowings/releases/download/models-v1.0/stage2_best.pth",
+    }
+   ],
+  }
+  self.assertIsNone(normalize_update_info(models_only_payload))
+
+  # 3. fetch_available_releases, fetch_update_bundle, same_binary_as, fallback и resolve_release_sha256
+  sha_240 = "a" * 64
+  sha_222 = "b" * 64
+  sha_230 = "c" * 64
+
+  def _mk_gh_rel(tag, exe_name, pub, sha="", sha_asset_name=""):
+   assets = [
+    {
+     "name": exe_name,
+     "size": 140_000_000,
+     "browser_download_url": f"https://github.com/fokper4-max/neurowings/releases/download/{tag}/{exe_name}",
+    }
+   ]
+   if sha:
+    assets[0]["digest"] = f"sha256:{sha}"
+   if sha_asset_name:
+    assets.append({
+     "name": sha_asset_name,
+     "size": 128,
+     "browser_download_url": f"https://github.com/fokper4-max/neurowings/releases/download/{tag}/{sha_asset_name}",
+    })
+   return {
+    "tag_name": tag,
+    "name": f"Release {tag}",
+    "published_at": pub,
+    "assets": assets,
+   }
+
+  raw_list = [
+   _mk_gh_rel("v2.2.0", "NeuroWings-2.2.0.exe", "2026-10-01T10:00:00Z", sha=sha_222),
+   _mk_gh_rel("v2.4.0", "NeuroWings-2.4.0.exe", "2026-12-08T10:00:00Z", sha="", sha_asset_name="NeuroWings-2.4.0.exe.sha256"),
+   _mk_gh_rel("v2.2.2", "NeuroWings-2.2.2.exe", "2026-10-10T10:00:00Z", sha=sha_222),
+   _mk_gh_rel("v2.2.1", "NeuroWings-2.2.1.exe", "2026-10-05T10:00:00Z", sha=sha_222),
+   _mk_gh_rel("v2.3.0", "NeuroWings-2.3.0.exe", "2026-11-20T10:00:00Z", sha=sha_230),
+   models_only_payload,
+   draft_payload,
+  ]
+
+  def fake_releases_urlopen(req, timeout=12, context=None):
+   url = req.full_url if hasattr(req, "full_url") else str(req)
+   resp = MagicMock()
+   if url.endswith(".sha256"):
+    resp.read.return_value = f"{sha_240}  NeuroWings-2.4.0.exe\n".encode("utf-8")
+   else:
+    resp.read.return_value = json.dumps(raw_list).encode("utf-8")
+   resp.__enter__.return_value = resp
+   resp.__exit__.return_value = False
+   return resp
+
+  with patch("neurowings.core.update_manager.urlopen", side_effect=fake_releases_urlopen):
+   rels = fetch_available_releases()
+   self.assertEqual([r["version"] for r in rels], ["2.4.0", "2.3.0", "2.2.2", "2.2.1", "2.2.0"])
+   by_ver = {r["version"]: r for r in rels}
+   self.assertEqual(by_ver["2.2.2"]["same_binary_as"], "")
+   self.assertEqual(by_ver["2.2.1"]["same_binary_as"], "2.2.2")
+   self.assertEqual(by_ver["2.2.0"]["same_binary_as"], "2.2.2")
+
+   # resolve_release_sha256 подтягивает sha256 из доверенного .sha256 ассета
+   resolved_240 = resolve_release_sha256(by_ver["2.4.0"])
+   self.assertEqual(resolved_240["sha256"], sha_240)
+
+   # fetch_update_bundle возвращает latest + отсортированный releases и резолвит sha256 у latest
+   bundle = fetch_update_bundle("")
+   self.assertEqual(bundle["source"], "github")
+   self.assertEqual(bundle["latest"]["version"], "2.4.0")
+   self.assertEqual(bundle["latest"]["sha256"], sha_240)
+   self.assertEqual(len(bundle["releases"]), 5)
+
+  # Fallback fetch_update_bundle -> fetch_update_feed при падении списка GitHub
+  fb_feed = {
+   "version": "2.4.0",
+   "url": "https://193-124-117-175.nip.io/downloads/neurowings/NeuroWings-2.4.0.exe",
+   "sha256": sha_240,
+  }
+  with patch("neurowings.core.update_manager.fetch_available_releases", side_effect=OSError("rate limit")), \
+       patch("neurowings.core.update_manager.fetch_update_feed", return_value=normalize_update_info(fb_feed, source="feed")) as mock_fb:
+   fb_bundle = fetch_update_bundle("")
+   self.assertTrue(mock_fb.called)
+   self.assertEqual(fb_bundle["latest"]["version"], "2.4.0")
+   self.assertEqual(len(fb_bundle["releases"]), 1)
+
+  # 4. load_update_prefs / save_update_prefs и MainWindow UI с изолированным Path.home
+  with tempfile.TemporaryDirectory() as home_tmp:
+   with patch.object(Path, "home", return_value=Path(home_tmp)):
+    self.assertEqual(load_update_prefs(), {})
+    save_update_prefs({"ignored_version": "2.4.9"})
+    self.assertEqual(load_update_prefs().get("ignored_version"), "2.4.9")
+    save_update_prefs({})
+    self.assertEqual(load_update_prefs(), {})
+
+    with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
+     win = MainWindow()
+    try:
+     rel_240 = {
+      "version": "2.4.0",
+      "tag_name": "v2.4.0",
+      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.4.0/NeuroWings-2.4.0.exe",
+      "asset_size": 150_000_000,
+      "published_at": "2026-12-08",
+      "source": "github",
+      "notes": ["Текущая версия 2.4.0"],
+      "same_binary_as": "",
+     }
+     rel_230 = {
+      "version": "2.3.0",
+      "tag_name": "v2.3.0",
+      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.3.0/NeuroWings-2.3.0.exe",
+      "asset_size": 145_000_000,
+      "published_at": "2026-11-20",
+      "source": "github",
+      "notes": ["Версия 2.3.0"],
+      "same_binary_as": "",
+     }
+     rel_221 = {
+      "version": "2.2.1",
+      "tag_name": "v2.2.1",
+      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.2.1/NeuroWings-2.2.1.exe",
+      "asset_size": 140_000_000,
+      "published_at": "2026-10-05",
+      "source": "github",
+      "notes": ["Версия 2.2.1"],
+      "same_binary_as": "2.2.2",
+     }
+     rel_204 = {
+      "version": "2.0.4",
+      "tag_name": "hotfix-onefile-2026-03-06",
+      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/hotfix-onefile-2026-03-06/NeuroWings-2.0.4.exe",
+      "asset_size": 120_000_000,
+      "published_at": "2026-03-06",
+      "source": "github",
+      "notes": ["Старая сборка 2.0.4"],
+      "same_binary_as": "",
+     }
+
+     check_info = dict(rel_240)
+     check_info["update_available"] = False
+     check_info["available_releases"] = [rel_240, rel_230, rel_221, rel_204]
+     win._on_update_check_finished(check_info, manual=False)
+
+     self.assertEqual(win.combo_update_versions.count(), 4)
+     self.assertFalse(win.btn_install_update.isEnabled())
+
+     # Выбор 2.3.0 -> текст кнопки содержит "Откат"
+     win.combo_update_versions.setCurrentIndex(1)
+     self.assertIn("Откат", win.btn_install_selected_version.text())
+     self.assertTrue(win.btn_install_selected_version.isEnabled())
+
+     # Выбор 2.2.1 -> подсказка про совпадение бинарника с 2.2.2
+     win.combo_update_versions.setCurrentIndex(2)
+     self.assertIn("2.2.2", win.lbl_selected_version_hint.text())
+
+     # Выбор 2.0.4 -> предупреждение про версии ниже v2.2.0
+     win.combo_update_versions.setCurrentIndex(3)
+     self.assertIn("2.2.0", win.lbl_selected_version_hint.text())
+     self.assertIn("Внимание", win.lbl_selected_version_hint.text())
+
+     # Игнорирование 2.5.0: auto-check (manual=False) не ставит 🔴, manual=True показывает обновление
+     save_update_prefs({"ignored_version": "2.5.0"})
+     info_250 = {
+      "version": "2.5.0",
+      "tag_name": "v2.5.0",
+      "download_url": "https://github.com/fokper4-max/neurowings/releases/download/v2.5.0/NeuroWings-2.5.0.exe",
+      "asset_size": 155_000_000,
+      "published_at": "2026-12-20",
+      "source": "github",
+      "notes": ["Новая версия 2.5.0"],
+      "same_binary_as": "",
+      "update_available": True,
+      "available_releases": [rel_240],
+     }
+     tab_idx = win.tab_widget.indexOf(win.update_tab)
+     win._on_update_check_finished(info_250, manual=False)
+     self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление")
+     self.assertNotIn("🔴", win.tab_widget.tabText(tab_idx))
+
+     with patch.object(QMessageBox, "question", return_value=QMessageBox.No) as mock_q:
+      win._on_update_check_finished(info_250, manual=True)
+      self.assertTrue(mock_q.called)
+     self.assertEqual(win.tab_widget.tabText(tab_idx), "🔄 Обновление 🔴")
+     self.assertTrue(win.btn_install_update.isEnabled())
+    finally:
+     win.close()
+
+ def test_windows_onefile_relaunch_env_and_script(self):
+  """Очистка PyInstaller env, генерация PowerShell-скрипта перезапуска и ветки launch_windows_update_script."""
+  from unittest.mock import patch
+  from neurowings.core.update_manager import (
+   _build_clean_windows_env,
+   create_windows_update_script,
+   launch_windows_update_script,
+  )
+
+  # 1. _build_clean_windows_env удаляет _PYI_*, _MEIPASS2 и _MEI* из PATH и выставляет PYINSTALLER_RESET_ENVIRONMENT=1
+  dirty_env = {
+   "_PYI_ARCHIVE_FILE": r"C:\Apps\NeuroWings.exe",
+   "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI12345",
+   "_PYI_PARENT_PROCESS_LEVEL": "1",
+   "_MEIPASS2": r"C:\Temp\_MEI12345",
+   "PATH": r"C:\Temp\_MEI12345;C:\Windows",
+   "SYSTEMROOT": r"C:\Windows",
+  }
+  with patch.dict(os.environ, dirty_env, clear=True):
+   clean = _build_clean_windows_env()
+  for forbidden_key in ("_PYI_ARCHIVE_FILE", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "_MEIPASS2"):
+   self.assertNotIn(forbidden_key, clean)
+  self.assertFalse(any(k.upper().startswith("_PYI_") for k in clean))
+  self.assertNotIn("_MEI12345", clean.get("PATH", ""))
+  self.assertIn(r"C:\Windows", clean.get("PATH", ""))
+  self.assertEqual(clean.get("SYSTEMROOT"), r"C:\Windows")
+  self.assertEqual(clean.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+
+  # 2. create_windows_update_script с parent_pid_to_wait
+  with tempfile.TemporaryDirectory() as t:
+   src = Path(t) / "NeuroWings-2.4.0.exe"
+   dst = Path(t) / "NeuroWings.exe"
+   with patch("neurowings.core.update_manager.tempfile.gettempdir", return_value=t):
+    ps1 = create_windows_update_script(src, dst, 11111, parent_pid_to_wait=22222)
+   ps1_text = ps1.read_text(encoding="utf-8-sig")
+   for token in (
+    "updater.log",
+    "_PYI_*",
+    "PYINSTALLER_RESET_ENVIRONMENT",
+    "Unblock-File",
+    "-WorkingDirectory",
+    "backedUp",
+    "parentPidToWait = 22222",
+    "for ($attempt = 1; $attempt -le 40; $attempt++)",
+    "Start-Sleep -Milliseconds 1200",
+   ):
+    self.assertIn(token, ps1_text)
+
+   # 3. launch_windows_update_script: без UAC и с UAC (путь с пробелами)
+   spaced_dir = Path(t) / "dir with spaces"
+   spaced_dir.mkdir(parents=True, exist_ok=True)
+   spaced_script = spaced_dir / "apply update.ps1"
+   spaced_script.write_text("# test", encoding="utf-8")
+
+   with patch.dict(os.environ, dirty_env, clear=True), \
+        patch("neurowings.core.update_manager.os.access", return_value=True), \
+        patch("neurowings.core.update_manager.subprocess.Popen") as mock_popen, \
+        patch("neurowings.core.update_manager.subprocess.run") as mock_run:
+    launch_windows_update_script(spaced_script, dst)
+    self.assertTrue(mock_popen.called)
+    self.assertFalse(mock_run.called)
+    popen_kwargs = mock_popen.call_args.kwargs
+    passed_env = popen_kwargs.get("env", {})
+    self.assertEqual(passed_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+    self.assertNotIn("_PYI_ARCHIVE_FILE", passed_env)
+    creationflags = int(popen_kwargs.get("creationflags", 0))
+    self.assertEqual(creationflags & 0x00000008, 0)
+
+   with patch("neurowings.core.update_manager.os.access", return_value=False), \
+        patch("neurowings.core.update_manager.subprocess.Popen") as mock_popen, \
+        patch("neurowings.core.update_manager.subprocess.run") as mock_run:
+    launch_windows_update_script(spaced_script, dst)
+    self.assertFalse(mock_popen.called)
+    self.assertTrue(mock_run.called)
+    run_cmd = mock_run.call_args.args[0]
+    cmd_str = " ".join(str(part) for part in run_cmd)
+    self.assertIn(f'-File "{spaced_script}"', cmd_str)
+
+ def test_temp_add_point_context_menu_and_delete(self):
+  """Временные точки режима ADD (temp_add): zValue=210, удаление по индексу, отмена и приоритет _find_context_target."""
+  from unittest.mock import patch
+  from PIL import Image
+  from PyQt5.QtWidgets import QGraphicsScene
+  from neurowings.ui.graphics_items import PointItem
+  from neurowings.ui.graphics_view import ZoomableGraphicsView
+  from neurowings.ui.main_window import MainWindow
+
+  pts = [
+   (40.0, 220.0), (260.0, 220.0), (140.0, 200.0), (90.0, 200.0),
+   (130.0, 150.0), (170.0, 130.0), (185.0, 138.0), (130.0, 80.0),
+  ]
+
+  with tempfile.TemporaryDirectory() as t:
+   img_p = Path(t) / "wing_add.jpg"
+   Image.new("RGB", (400, 300), color=(240, 240, 240)).save(img_p)
+
+   with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
+    win = MainWindow()
+   try:
+    win._load_file_paths([img_p])
+    w0 = Wing(points=[WingPoint(x, y, True) for x, y in pts], point_sources=["manual"] * 8)
+    win.current_image.wings = [w0]
+    win.current_image.analyze_all_wings()
+    win._update_display()
+
+    win._set_edit_mode(EditMode.ADD)
+    win._on_scene_clicked(60.0, 70.0)
+    win._on_scene_clicked(95.0, 85.0)
+
+    self.assertEqual(len(win.adding_points), 2)
+    self.assertEqual(len(win.temp_add_items), 2)
+    for idx, item in enumerate(win.temp_add_items):
+     self.assertEqual(item.source_type, "temp_add")
+     self.assertEqual(item.zValue(), 210)
+     self.assertEqual(item.point_idx, idx)
+     self.assertEqual(item.label.text(), str(idx + 1))
+
+    # Удаляем 1-ю временную точку -> остается 1 точка с point_idx == 0 и подписью "1"
+    win._on_point_delete(1, 0)
+    self.assertEqual(len(win.adding_points), 1)
+    self.assertEqual(len(win.temp_add_items), 1)
+    self.assertEqual(win.temp_add_items[0].point_idx, 0)
+    self.assertEqual(win.temp_add_items[0].label.text(), "1")
+    self.assertEqual(win.adding_points[0], (95.0, 85.0))
+
+    # Отмена добавления нового крыла через point_idx == -1
+    win._on_point_delete(1, -1)
+    self.assertEqual(len(win.adding_points), 0)
+    self.assertEqual(len(win.temp_add_items), 0)
+   finally:
+    win.close()
+
+  # Приоритет ZoomableGraphicsView._find_context_target: temp_add важнее обычной точки в тех же координатах
+  scene = QGraphicsScene(0, 0, 400, 400)
+  view = ZoomableGraphicsView(scene)
+  view.resize(400, 400)
+  view.show()
+  app.processEvents()
+  try:
+   normal_pt = PointItem(200.0, 200.0, global_idx=0, wing_idx=0, point_idx=0, radius=2.0, source_type="active")
+   temp_pt = PointItem(200.0, 200.0, global_idx=8, wing_idx=1, point_idx=0, radius=2.0, source_type="temp_add")
+   scene.addItem(normal_pt)
+   scene.addItem(temp_pt)
+   app.processEvents()
+
+   vp_pos = view.mapFromScene(200.0, 200.0)
+   self.assertIs(view._find_context_target(vp_pos), temp_pt)
+
+   # Даже если обычную точку поднять по Z выше, приоритет остается за temp_add
+   normal_pt.setZValue(300)
+   self.assertIs(view._find_context_target(vp_pos), temp_pt)
+  finally:
+   view.close()
+
+ def test_tiled_display_and_split_21px_filter_and_delete_key(self):
+  """Тайловый рендер read_display_tiles (нативный и прокси), фильтр 21px полоски, _is_single_wing_grid_split и Delete в SPLIT."""
+  import numpy as np
+  from PIL import Image
+  from PyQt5.QtCore import Qt, QEvent
+  from PyQt5.QtGui import QKeyEvent
+  from PyQt5.QtWidgets import QGraphicsScene
+  from neurowings.core.image_io import read_display_tiles, clear_image_cache
+  from neurowings.core.image_split import SplitRegion, split_image_regions, _is_single_wing_grid_split
+  from neurowings.ui.graphics_items import SplitRegionItem
+  from neurowings.ui.graphics_view import ZoomableGraphicsView
+
+  with tempfile.TemporaryDirectory() as t:
+   strip_p = Path(t) / "tall_strip.png"
+   Image.new("RGB", (400, 9000), color=(240, 240, 240)).save(strip_p)
+   clear_image_cache()
+
+   # 1. Нативный тайловый рендер 400 x 9000 -> 3 тайла без масштабирования
+   tiles, orig_w, orig_h, sx, sy = read_display_tiles(strip_p)
+   self.assertEqual((orig_w, orig_h), (400, 9000))
+   self.assertEqual(sx, 1.0)
+   self.assertEqual(sy, 1.0)
+   self.assertEqual(len(tiles), 3)
+   self.assertEqual([(x, y) for x, y, _ in tiles], [(0.0, 0.0), (0.0, 4096.0), (0.0, 8192.0)])
+   for _, _, pm in tiles:
+    self.assertFalse(pm.isNull())
+
+   # 2. Прокси-ветка read_display_tiles с ограничением пикселей
+   proxy_tiles, p_w, p_h, psx, psy = read_display_tiles(
+    strip_p, native_max_pixels=1_000_000, proxy_target_pixels=500_000
+   )
+   self.assertEqual((p_w, p_h), (400, 9000))
+   self.assertGreater(psx, 1.0)
+   self.assertGreater(psy, 1.0)
+   decoded_area = sum(pm.width() * pm.height() for _, _, pm in proxy_tiles)
+   self.assertLessEqual(decoded_area, 600_000)
+
+   # 3. split_image_regions отбрасывает вырожденную полоску 21px и сохраняет нормальный регион
+   out_dir = Path(t) / "split_out"
+   created = split_image_regions(
+    strip_p,
+    [
+     SplitRegion(0, 0, 21, 9000, name="thin_strip"),
+     SplitRegion(0, 0, 400, 3000, name="good_colony"),
+    ],
+    rotation_mode="none",
+    output_dir=out_dir,
+   )
+   self.assertEqual(len(created), 1)
+   out_path, _ = created[0]
+   self.assertIn("good_colony", out_path.name)
+   self.assertEqual(image_size(out_path), (400, 3000))
+
+  # 4. _is_single_wing_grid_split отклоняет 3 столбца одной семьи и пропускает 5 семей с широкими зазорами
+  dummy_mask = np.ones((10, 10), dtype=bool)
+  cols_wings = [(10, 10, 80, 190, 12000, dummy_mask) for _ in range(15)]
+  three_cols_bands = [(40, 130), (155, 245), (270, 360)]
+  self.assertTrue(_is_single_wing_grid_split(three_cols_bands, cols_wings, "x"))
+
+  five_fam_wings = [(10, 10, 45, 110, 4000, dummy_mask) for _ in range(25)]
+  five_fam_bands = [(70, 370), (500, 800), (930, 1230), (1360, 1660), (1790, 2090)]
+  self.assertFalse(_is_single_wing_grid_split(five_fam_bands, five_fam_wings, "y"))
+
+  # 5. Клавиша Qt.Key_Delete в EditMode.SPLIT на выделенной SplitRegionItem испускает split_region_delete_requested
+  scene = QGraphicsScene(0, 0, 600, 400)
+  view = ZoomableGraphicsView(scene)
+  view.resize(600, 400)
+  view.set_edit_mode(EditMode.SPLIT)
+  r0 = SplitRegionItem(10, 10, 280, 180, region_idx=0, name="Семья_1")
+  r1 = SplitRegionItem(10, 200, 280, 380, region_idx=1, name="Семья_2")
+  scene.addItem(r0)
+  scene.addItem(r1)
+  r1.setSelected(True)
+
+  deleted_indices = []
+  view.split_region_delete_requested.connect(lambda idx: deleted_indices.append(idx))
+  view.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+  self.assertEqual(deleted_indices, [1])
+  view.close()
+
+ def test_merged_multi_scan_colony_checked_subset_and_exports(self):
+  """Объединение отмеченных файлов в 1 семью, переход по клику к исходному файлу, пересчет при снятии галочки, Excel, PDF и smoke-export."""
+  import contextlib
+  import io
+  from unittest.mock import patch
+  import openpyxl
+  from PIL import Image
+  from PyQt5.QtCore import Qt
+  from neurowings.batch_cli import run_smoke_export
+  from neurowings.core.pdf_passport import generate_pdf_passport
+  from neurowings.ui.main_window import MainWindow
+
+  # Реальная геометрия крыла Carnica (CI~2.63, DsA~+4.09, HI~1.126), валидная при wing.analyze()
+  carnica_pts = [
+   (40.0, 220.0), (260.0, 220.0), (140.0, 200.0), (90.0, 200.0),
+   (130.0, 150.0), (170.0, 130.0), (185.0, 138.0), (130.0, 80.0),
+  ]
+
+  def _make_five_carnica_wings():
+   out = []
+   for k in range(5):
+    shift = float(k * 2)
+    w = Wing(
+     points=[WingPoint(x + shift, y, True) for x, y in carnica_pts],
+     point_sources=["manual"] * 8,
+     is_enabled=True,
+    )
+    w.analyze(image_height=300, image_width=400)
+    self.assertTrue(w.analysis.is_valid)
+    self.assertIn("Carnica", w.analysis.breeds)
+    out.append(w)
+   return out
+
+  with tempfile.TemporaryDirectory() as t:
+   paths = []
+   for idx in range(1, 5):
+    p = Path(t) / f"colony8_scan{idx}.jpg"
+    Image.new("RGB", (400, 300), color=(240, 240, 240)).save(p)
+    paths.append(p)
+
+   with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
+    win = MainWindow()
+   try:
+    win._load_file_paths(paths)
+    for p in paths:
+     win.images[str(p)].wings = _make_five_carnica_wings()
+     win.images[str(p)].analyze_all_wings()
+
+    # Отмечаем галочками только первые 3 файла (15 крыльев)
+    for row in range(3):
+     win.file_list.item(row).setCheckState(Qt.Checked)
+    win.file_list.item(3).setCheckState(Qt.Unchecked)
+
+    win._toggle_single_wing_mode(True)
+    app.processEvents()
+
+    self.assertIsNotNone(win.analysis_widget.last_result)
+    self.assertEqual(win.analysis_widget.last_result.total, 15)
+    self.assertEqual(win.analysis_widget.results_table.rowCount(), 15)
+    self.assertEqual(win.analysis_widget.results_table.columnCount(), 8)
+    self.assertEqual(win.analysis_widget.results_table.horizontalHeaderItem(7).text(), "Источник")
+    self.assertTrue(win.batch_widget.batch_table.item(0, 0).text().startswith("🔗 ИТОГО:"))
+
+    # Клик по строке #11 (0-based row=10 -> 1-е крыло 3-го файла) испускает goto_source_wing_signal и переключает MainWindow
+    self.assertEqual(Path(win.current_image.path), paths[0])
+    goto_events = []
+    win.analysis_widget.goto_source_wing_signal.connect(lambda p_str, w_idx: goto_events.append((p_str, w_idx)))
+    self.assertEqual(win.analysis_widget.results_table.item(10, 0).text(), "11")
+    win.analysis_widget.results_table.cellClicked.emit(10, 0)
+    app.processEvents()
+
+    self.assertEqual(len(goto_events), 1)
+    self.assertEqual(Path(goto_events[0][0]), paths[2])
+    self.assertEqual(goto_events[0][1], 0)
+    self.assertEqual(Path(win.current_image.path), paths[2])
+    self.assertEqual(win.file_list.currentRow(), 2)
+
+    # Снятие галочки с 1 файла пересчитывает total == 10
+    win.file_list.item(2).setCheckState(Qt.Unchecked)
+    app.processEvents()
+    self.assertEqual(win.analysis_widget.last_result.total, 10)
+    self.assertEqual(win.analysis_widget.results_table.rowCount(), 10)
+
+    # Экспорт Excel: лист "Крылья" с 10 строками (11 с заголовком) и 8 колонками
+    xlsx_path = Path(t) / "merged_colony.xlsx"
+    win.analysis_widget._do_export(xlsx_path)
+    self.assertTrue(xlsx_path.exists())
+    wb = openpyxl.load_workbook(xlsx_path)
+    try:
+     self.assertIn("Крылья", wb.sheetnames)
+     ws_wings = wb["Крылья"]
+     self.assertEqual(ws_wings.max_row, 11)
+     self.assertEqual(ws_wings.max_column, 8)
+     self.assertEqual(ws_wings.cell(1, 8).value, "Источник")
+    finally:
+     wb.close()
+
+    # Генерация PDF-паспорта с subtitle
+    pdf_path = Path(t) / "merged_passport.pdf"
+    merged_wings = list(win.analysis_widget.current_data)
+    out_pdf = generate_pdf_passport(
+     merged_wings,
+     pdf_path,
+     sample_name="Семья 8 (объединенная)",
+     target_breed="Carnica",
+     subtitle=f"Объединено 2 файла: {paths[0].name}, {paths[1].name}",
+    )
+    self.assertTrue(out_pdf.exists())
+    self.assertEqual(out_pdf.read_bytes()[:5], b"%PDF-")
+    self.assertGreater(out_pdf.stat().st_size, 5000)
+
+    # Smoke-экспорт (PDF + XLSX)
+    smoke_dir = Path(t) / "smoke_export"
+    stdout_buf = io.StringIO()
+    with contextlib.redirect_stdout(stdout_buf):
+     exit_code = run_smoke_export(str(smoke_dir))
+    self.assertEqual(exit_code, 0)
+    smoke_pdf = smoke_dir / "smoke_passport.pdf"
+    smoke_xlsx = smoke_dir / "smoke_analysis.xlsx"
+    self.assertTrue(smoke_pdf.exists())
+    self.assertEqual(smoke_pdf.read_bytes()[:5], b"%PDF-")
+    self.assertGreater(smoke_pdf.stat().st_size, 5000)
+    self.assertTrue(smoke_xlsx.exists())
+    wb_smoke = openpyxl.load_workbook(smoke_xlsx)
+    try:
+     self.assertIn("Анализ", wb_smoke.sheetnames)
+     self.assertEqual(wb_smoke["Анализ"]["B1"].value, 18)
+    finally:
+     wb_smoke.close()
+   finally:
+    win.close()
+
+ def test_detection_voronoi_reinhard_and_ray_snap_guards(self):
+  """Равномерные тайлы _make_even_spans, Reinhard-нормализация _normalize_crop_for_stage2 и гарды _snap_vein_ray_intersection."""
+  import math
+  import cv2
+  import numpy as np
+  from neurowings.workers.processing import ProcessingWorker
+
+  # 1. _make_even_spans(9136, 3800, 900) -> 3 равных интервала с перекрытием >= 900 и покрытием 0..9136
+  spans, actual_ov = ProcessingWorker._make_even_spans(9136, 3800, 900)
+  self.assertEqual(len(spans), 3)
+  self.assertEqual(spans[0][0], 0)
+  self.assertEqual(spans[-1][1], 9136)
+  self.assertGreaterEqual(actual_ov, 900.0)
+  for s, e in spans:
+   self.assertEqual(e - s, 3800)
+  for i in range(len(spans) - 1):
+   self.assertGreaterEqual(spans[i][1] - spans[i + 1][0], 900)
+
+  # 2. _normalize_crop_for_stage2: теплый кроп без изменений, холодный нормализуется (растет R - B)
+  warm_crop = np.empty((64, 64, 3), dtype=np.uint8)
+  warm_crop[:, :, 0] = 140  # B
+  warm_crop[:, :, 1] = 190  # G
+  warm_crop[:, :, 2] = 205  # R
+  out_warm = ProcessingWorker._normalize_crop_for_stage2(warm_crop)
+  self.assertTrue(np.array_equal(out_warm, warm_crop))
+
+  cold_crop = np.empty((64, 64, 3), dtype=np.uint8)
+  cold_crop[:, :, 0] = 195  # B
+  cold_crop[:, :, 1] = 195  # G
+  cold_crop[:, :, 2] = 198  # R
+  out_cold = ProcessingWorker._normalize_crop_for_stage2(cold_crop)
+  rb_before = float(cold_crop[:, :, 2].mean()) - float(cold_crop[:, :, 0].mean())
+  rb_after = float(out_cold[:, :, 2].mean()) - float(out_cold[:, :, 0].mean())
+  self.assertGreater(rb_after, rb_before + 20.0)
+
+  # 3. _snap_vein_ray_intersection: черный, белый, краевой кроп и синтетическая Y-развилка в пределах max_shift
+  max_shift = 7.0
+  black_crop = np.zeros((100, 100, 3), dtype=np.uint8)
+  white_crop = np.full((100, 100, 3), 255, dtype=np.uint8)
+
+  for crop, (px, py) in [
+   (black_crop, (50.0, 50.0)),
+   (white_crop, (50.0, 50.0)),
+   (white_crop, (4.0, 4.0)),
+   (white_crop, (96.0, 96.0)),
+  ]:
+   nx, ny = ProcessingWorker._snap_vein_ray_intersection(crop, px, py, max_shift=max_shift)
+   self.assertTrue(math.isfinite(nx) and math.isfinite(ny))
+   self.assertLessEqual(math.hypot(nx - px, ny - py), max_shift + 1e-6)
+
+  # Контрастная Y-развилка (3 темных луча из центра (53, 52))
+  fork_crop = np.full((120, 120, 3), 235, dtype=np.uint8)
+  cx, cy = 53, 52
+  for ang_deg in (20, 150, 275):
+   rad = math.radians(ang_deg)
+   ex = int(round(cx + 35 * math.cos(rad)))
+   ey = int(round(cy + 35 * math.sin(rad)))
+   cv2.line(fork_crop, (cx, cy), (ex, ey), (30, 30, 30), thickness=3)
+  sx, sy = ProcessingWorker._snap_vein_ray_intersection(fork_crop, 50.0, 50.0, max_shift=max_shift)
+  self.assertTrue(math.isfinite(sx) and math.isfinite(sy))
+  self.assertLessEqual(math.hypot(sx - 50.0, sy - 50.0), max_shift + 1e-6)
 
 if __name__=='__main__':
  unittest.main()

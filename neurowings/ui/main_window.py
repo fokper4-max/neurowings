@@ -9,6 +9,7 @@ import math
 import copy
 import os
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -28,13 +29,18 @@ from ..core import (
     TORCHVISION_MODELS_IMPORT_ERROR
 )
 from ..core.update_manager import (
+    classify_version_relation,
+    compare_versions,
     create_windows_update_script,
     is_direct_download_url,
     launch_windows_update_script,
+    load_update_prefs,
+    save_update_prefs,
 )
 from ..core.image_io import (
     read_pixmap,
     read_pixmap_for_display,
+    read_display_tiles,
     evict_image_cache,
     clear_image_cache,
     image_size,
@@ -116,6 +122,8 @@ class MainWindow(QMainWindow):
         self._ui_font_px = 13
 
         # Состояние UI
+        self.pixmap_items: List[QGraphicsPixmapItem] = []
+        self.pixmap_item: Optional[QGraphicsPixmapItem] = None
         self.point_items: List[PointItem] = []
         self.wing_labels = []
         self.bbox_items = []
@@ -131,6 +139,9 @@ class MainWindow(QMainWindow):
         self.adding_points: List[Tuple[float, float]] = []
         self.temp_add_items = []
         self._updating_wings_table = False
+        self._last_checked_paths: Tuple[str, ...] = ()
+        self._merged_colony_custom_name: str = ""
+        self._merged_colony_sources_key: Tuple[str, ...] = ()
 
         # Настройки точек
         self.point_color = COLOR_NORMAL
@@ -146,6 +157,10 @@ class MainWindow(QMainWindow):
         self.show_measurement_lines = False
         self.expert_mode = False
         self._update_info = None
+        self._available_releases: List[dict] = []
+        self._selected_release_info: Optional[dict] = None
+        self._latest_remote_version: str = ""
+        self._updating_version_selector: bool = False
         self._update_check_worker = None
         self._update_download_worker = None
         self._update_progress_dialog = None
@@ -245,6 +260,7 @@ class MainWindow(QMainWindow):
         self.file_list = QListWidget()
         self.file_list.itemClicked.connect(self._on_file_clicked)
         self.file_list.currentRowChanged.connect(self._on_file_row_changed)
+        self.file_list.itemChanged.connect(self._on_file_item_changed)
         self.file_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.file_list.customContextMenuRequested.connect(self._show_file_list_context_menu)
         left_layout.addWidget(self.file_list)
@@ -354,7 +370,7 @@ class MainWindow(QMainWindow):
 
         self.lbl_split_hint = QLabel(
             "Обведите каждую семью прямоугольником на скане или нажмите «✨ Авто-поиск семей». "
-            "Двойной клик по рамке - переименовать семью."
+            "Двойной клик по рамке - переименовать семью; лишнюю рамку можно удалить через ПКМ или клавишей Delete."
         )
         self.lbl_split_hint.setStyleSheet("font-size: 11px; color: #1864ab; background: transparent;")
         self.lbl_split_hint.setWordWrap(True)
@@ -405,6 +421,10 @@ class MainWindow(QMainWindow):
         # Вкладка анализа
         self.analysis_widget = AnalysisWidget(self)
         self.analysis_widget.goto_wing_signal.connect(self._goto_wing)
+        if hasattr(self.analysis_widget, "goto_source_wing_signal"):
+            self.analysis_widget.goto_source_wing_signal.connect(self._goto_source_wing)
+        if hasattr(self.analysis_widget, "merged_name_changed"):
+            self.analysis_widget.merged_name_changed.connect(self._on_merged_name_changed)
         self.analysis_widget.save_tps_callback = self._save_tps
         self.tab_widget.addTab(self.analysis_widget, "📊 Анализ результатов")
 
@@ -447,11 +467,17 @@ class MainWindow(QMainWindow):
 
         self.wings_table = QTableWidget()
         self.wings_table.setColumnCount(4)
-        self.wings_table.setHorizontalHeaderLabels(["№", "Порода", "Кубит. (CI)", "✓"])
-        self.wings_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.wings_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.wings_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.wings_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.wings_table.setHorizontalHeaderLabels(["№", "Порода", "CI", "✓"])
+        self.wings_table.verticalHeader().setVisible(False)
+        ci_hdr_item = self.wings_table.horizontalHeaderItem(2)
+        if ci_hdr_item is not None:
+            ci_hdr_item.setToolTip("Кубитальный индекс (CI)")
+        wings_hdr = self.wings_table.horizontalHeader()
+        wings_hdr.setMinimumSectionSize(28)
+        wings_hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        wings_hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        wings_hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        wings_hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.wings_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.wings_table.itemClicked.connect(self._on_wing_selected)
         self.wings_table.itemChanged.connect(self._on_wings_table_item_changed)
@@ -722,9 +748,11 @@ class MainWindow(QMainWindow):
         top_spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         toolbar_top.addWidget(top_spacer)
 
-        self.chk_single_wing = QCheckBox("1 фото = 1 крыло")
+        self.chk_single_wing = QCheckBox("🔗 Объединить в 1 семью")
         self.chk_single_wing.setToolTip(
-            "Режим микроскопа (1 фото = 1 крыло): объединить все открытые одиночные фото крыльев в одну общую пробу улья"
+            "Объединить несколько сканов одной семьи или одиночные фото с микроскопа в одну общую пробу.\n"
+            "Если слева отмечены галочками ✓ нужные файлы - объединяются только они;\n"
+            "если галочки не стоят - объединяются все открытые файлы."
         )
         self.chk_single_wing.setChecked(False)
         self.chk_single_wing.toggled.connect(self._toggle_single_wing_mode)
@@ -792,11 +820,17 @@ class MainWindow(QMainWindow):
         toolbar_canvas.addWidget(lbl_power)
 
         self.combo_power_mode = QComboBox()
-        self.combo_power_mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.combo_power_mode.setMinimumContentsLength(16)
-        self.combo_power_mode.setMaximumWidth(235)
+        self.combo_power_mode.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        compact_power_labels = {
+            "auto": "🚀 Авто (Максимум)",
+            "ultra_quality": "🎯 Ультра-точность (+TTA)",
+            "turbo_speed": "⚡ Турбо-скорость",
+            "eco": "🍃 Экономный",
+        }
         for mode_key, mode_label in POWER_MODES.items():
-            self.combo_power_mode.addItem(mode_label, mode_key)
+            short_label = compact_power_labels.get(mode_key, mode_label)
+            self.combo_power_mode.addItem(short_label, mode_key)
+            self.combo_power_mode.setItemData(self.combo_power_mode.count() - 1, mode_label, Qt.ToolTipRole)
         self.combo_power_mode.setCurrentIndex(0)
         self.combo_power_mode.setToolTip(self.compute_profile.detailed_tooltip_ru())
         self.combo_power_mode.currentIndexChanged.connect(self._on_power_mode_changed)
@@ -818,7 +852,7 @@ class MainWindow(QMainWindow):
 
     def _apply_screen_adaptation(self):
         """
-        Адаптация геометрии окна, ширины боковых панелей и шрифта под разрешение монитора —
+        Адаптация геометрии окна, ширины боковых панелей и шрифта под разрешение монитора -
         от маленьких ноутбуков (1366x768) до сверхшироких экранов 5K2K (5160x2160 @ 165 Гц).
         """
         try:
@@ -903,6 +937,8 @@ class MainWindow(QMainWindow):
             return
         if hasattr(self, "view") and hasattr(self.view, "cancel_drawing"):
             self.view.cancel_drawing()
+        self.pixmap_items.clear()
+        self.pixmap_item = None
         self.point_items.clear()
         self.wing_labels.clear()
         self.bbox_items.clear()
@@ -996,6 +1032,7 @@ class MainWindow(QMainWindow):
         self.target_breed = breed_key or "auto"
         self.analysis_widget.target_breed = self.target_breed
         self._update_analysis_widget()
+        self._update_batch_widget()
 
     def _apply_light_theme(self):
         """Применить светлую тему оформления (с адаптивным размером шрифта под разрешение монитора)"""
@@ -1082,12 +1119,14 @@ class MainWindow(QMainWindow):
                 color: #222222;
                 border: 1px solid #cccccc;
                 border-bottom: none;
-                padding: 8px 15px;
-                margin-right: 2px;
+                padding: 6px 10px;
+                margin-right: 1px;
             }
             QTabBar::tab:selected {
                 background-color: #ffffff;
-                font-weight: bold;
+                color: #1864ab;
+                border-top: 2px solid #1971c2;
+                padding-top: 5px;
             }
             QTabBar::tab:hover {
                 background-color: #e8f4fd;
@@ -1287,6 +1326,8 @@ class MainWindow(QMainWindow):
         self._current_display_is_proxy = False
         if hasattr(self, "view") and hasattr(self.view, "cancel_drawing"):
             self.view.cancel_drawing()
+        self.pixmap_items.clear()
+        self.pixmap_item = None
         self.point_items.clear()
         self.wing_labels.clear()
         self.bbox_items.clear()
@@ -1329,8 +1370,11 @@ class MainWindow(QMainWindow):
         finally:
             self.file_list.blockSignals(False)
 
+        self._last_checked_paths = tuple(self._get_checked_file_paths())
+        self._merged_colony_custom_name = ""
+        self._merged_colony_sources_key = ()
         self._update_files_stats()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
 
         if self.file_list.count() > 0:
             self._load_current_image()
@@ -1473,6 +1517,29 @@ class MainWindow(QMainWindow):
         if self.file_list.count() > 0:
             act_clear_all = menu.addAction("🧹 Очистить весь список файлов")
             act_clear_all.triggered.connect(self._clear_file_list)
+
+        total_files = self.file_list.count()
+        if len(checked_paths) >= 2 or total_files >= 2:
+            menu.addSeparator()
+            use_checked = len(checked_paths) >= 2
+            if use_checked:
+                merge_label = f"🔗 Объединить отмеченные файлы в 1 семью ({len(checked_paths)} шт.)"
+            else:
+                merge_label = f"🔗 Объединить все файлы в 1 семью ({total_files} шт.)"
+            act_merge = menu.addAction(merge_label)
+
+            def _merge_and_open_analysis():
+                if not use_checked and checked_paths:
+                    self._deselect_all_files()
+                if not self.chk_single_wing.isChecked():
+                    self.chk_single_wing.setChecked(True)
+                else:
+                    self._toggle_single_wing_mode(True)
+                analysis_idx = self.tab_widget.indexOf(self.analysis_widget)
+                if analysis_idx >= 0:
+                    self.tab_widget.setCurrentIndex(analysis_idx)
+
+            act_merge.triggered.connect(_merge_and_open_analysis)
 
         if clicked_path:
             menu.addSeparator()
@@ -1646,7 +1713,9 @@ class MainWindow(QMainWindow):
             finally:
                 self.file_list.blockSignals(False)
 
-        self.batch_widget.update_batch_results(self.images)
+        self._last_checked_paths = tuple(self._get_checked_file_paths())
+        self._merged_colony_custom_name = ""
+        self._update_batch_widget()
         self._update_interpretation_widgets()
         if self.single_wing_mode:
             self._update_analysis_widget()
@@ -1665,6 +1734,11 @@ class MainWindow(QMainWindow):
         self.current_image = None
         self.selected_wing_idx = -1
         self._current_display_is_proxy = False
+        self._last_checked_paths = ()
+        self._merged_colony_custom_name = ""
+        self._merged_colony_sources_key = ()
+        self.pixmap_items.clear()
+        self.pixmap_item = None
         self.point_items.clear()
         self.wing_labels.clear()
         self.bbox_items.clear()
@@ -1680,7 +1754,7 @@ class MainWindow(QMainWindow):
         self.wing_guide.set_active_point(None)
         self._update_analysis_widget()
         self._update_interpretation_widgets()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
         self._update_files_stats()
         self._update_split_bar_counter()
         self._set_edit_mode(EditMode.VIEW)
@@ -1740,12 +1814,14 @@ class MainWindow(QMainWindow):
         finally:
             self.file_list.blockSignals(False)
 
+        self._last_checked_paths = tuple(self._get_checked_file_paths())
+        self._merged_colony_custom_name = ""
         self._refresh_file_list_labels()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
         return result_paths
 
     def _load_current_image(self):
-        """Загрузить текущее изображение (с авто-прокси для гигантских сканов 432 МП)."""
+        """Загрузить текущее изображение (тайловый 1:1 рендеринг для длинных и крупных сканов)."""
         item = self.file_list.currentItem()
         if not item:
             return
@@ -1756,10 +1832,10 @@ class MainWindow(QMainWindow):
 
         self.current_image = self.images[path]
 
-        pixmap, orig_w, orig_h, scale_x, scale_y = read_pixmap_for_display(path)
+        tiles, orig_w, orig_h, sx, sy = read_display_tiles(self.current_image.path)
         self.current_image.width = orig_w
         self.current_image.height = orig_h
-        self._current_display_is_proxy = (scale_x > 1.001 or scale_y > 1.001)
+        self._current_display_is_proxy = (sx > 1.001 or sy > 1.001)
 
         self._cancel_adding()
         self.split_regions.clear()
@@ -1767,16 +1843,25 @@ class MainWindow(QMainWindow):
         self.selected_wing_idx = -1
         if hasattr(self, "view") and hasattr(self.view, "cancel_drawing"):
             self.view.cancel_drawing()
+        self.pixmap_items.clear()
+        self.pixmap_item = None
         self.point_items.clear()
         self.wing_labels.clear()
         self.bbox_items.clear()
         self.measurement_lines.clear()
         self.scene.clear()
 
-        pixmap_item = QGraphicsPixmapItem(pixmap)
-        if scale_x != 1.0 or scale_y != 1.0:
-            pixmap_item.setTransform(QTransform.fromScale(scale_x, scale_y))
-        self.scene.addItem(pixmap_item)
+        for x_orig, y_orig, pm in tiles:
+            pm_item = QGraphicsPixmapItem(pm)
+            pm_item.setPos(x_orig, y_orig)
+            pm_item.setZValue(-1000)
+            pm_item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
+            if sx != 1.0 or sy != 1.0:
+                pm_item.setTransform(QTransform.fromScale(sx, sy))
+            self.scene.addItem(pm_item)
+            self.pixmap_items.append(pm_item)
+
+        self.pixmap_item = self.pixmap_items[0] if self.pixmap_items else None
         self.scene.setSceneRect(0, 0, orig_w, orig_h)
 
         self._update_split_bar_counter()
@@ -2304,13 +2389,45 @@ class MainWindow(QMainWindow):
 
     def _select_all_files(self):
         """Выбрать все файлы"""
-        for i in range(self.file_list.count()):
-            self.file_list.item(i).setCheckState(Qt.Checked)
+        self.file_list.blockSignals(True)
+        try:
+            for i in range(self.file_list.count()):
+                it = self.file_list.item(i)
+                if it is not None:
+                    it.setCheckState(Qt.Checked)
+        finally:
+            self.file_list.blockSignals(False)
+        if self.single_wing_mode:
+            self._on_file_item_changed(None)
+        else:
+            self._last_checked_paths = tuple(self._get_checked_file_paths())
 
     def _deselect_all_files(self):
         """Снять выбор со всех файлов"""
-        for i in range(self.file_list.count()):
-            self.file_list.item(i).setCheckState(Qt.Unchecked)
+        self.file_list.blockSignals(True)
+        try:
+            for i in range(self.file_list.count()):
+                it = self.file_list.item(i)
+                if it is not None:
+                    it.setCheckState(Qt.Unchecked)
+        finally:
+            self.file_list.blockSignals(False)
+        if self.single_wing_mode:
+            self._on_file_item_changed(None)
+        else:
+            self._last_checked_paths = tuple(self._get_checked_file_paths())
+
+    def _on_file_item_changed(self, item=None):
+        """Пересчитать объединённую семью при изменении галочек ✓ в списке файлов."""
+        checked = tuple(self._get_checked_file_paths())
+        if checked == self._last_checked_paths:
+            return
+        self._last_checked_paths = checked
+        self._merged_colony_custom_name = ""
+        if self.single_wing_mode:
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            self._update_batch_widget()
 
     def _update_files_stats(self):
         """Обновить статистику файлов"""
@@ -2323,7 +2440,7 @@ class MainWindow(QMainWindow):
         for img_data in self.images.values():
             if img_data.wings:
                 self.analysis_widget.calculate_analysis_results(img_data, target_breed=self.target_breed)
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
 
     def _on_display_toggle(self, checked):
         """Переключение отображения"""
@@ -2390,7 +2507,7 @@ class MainWindow(QMainWindow):
         if self.current_image:
             self._update_display()
         self._update_analysis_widget()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
         self._update_interpretation_widgets()
 
     def _set_all_points_model(self, model_type: str):
@@ -2464,11 +2581,15 @@ class MainWindow(QMainWindow):
 
         # Размер точек строго соответствует настройке (по умолчанию radius=1 px -> диаметр 2 px),
         # чтобы точки не перекрывали перекрестья жилок крыла.
-        max_img_dim = max(int(self.current_image.width or 0), int(self.current_image.height or 0), 1000)
-        scan_scale = max(1.0, max_img_dim / 1500.0)
+        # Для длинных лент (например, 1944x39375) масштаб подписи [1]..[N] считаем по меньшей стороне
+        # и ограничиваем сверху, чтобы номер крыла не раздувался поверх жилок.
+        img_w = int(self.current_image.width or 0)
+        img_h = int(self.current_image.height or 0)
+        short_dim = min(img_w, img_h) if (img_w > 0 and img_h > 0) else max(img_w, img_h, 1000)
+        scan_scale = max(1.0, short_dim / 1500.0)
         eff_radius = float(self.point_radius)
         eff_point_font = 7
-        eff_wing_font = max(18, int(round(18 * (0.75 + 0.25 * scan_scale))))
+        eff_wing_font = max(14, min(32, int(round(16 * (0.75 + 0.25 * scan_scale)))))
 
         for wing_idx, wing in enumerate(self.current_image.wings):
             cx, cy = wing.get_center()
@@ -2656,7 +2777,7 @@ class MainWindow(QMainWindow):
                 self.wings_table.setItem(i, 0, num_item)
 
                 if wing.analysis:
-                    breeds_ru = format_breed_ru(wing.analysis.breeds, short=True) if wing.analysis.breeds else "—"
+                    breeds_ru = format_breed_ru(wing.analysis.breeds, short=True) if wing.analysis.breeds else "-"
                     breed_item = QTableWidgetItem(breeds_ru)
                     breed_item.setToolTip(format_breed_ru(wing.analysis.breeds) if wing.analysis.breeds else "Вне стандарта чистых пород")
                     self.wings_table.setItem(i, 1, breed_item)
@@ -2674,8 +2795,8 @@ class MainWindow(QMainWindow):
                         status_item.setToolTip(tip)
                     self.wings_table.setItem(i, 3, status_item)
                 else:
-                    self.wings_table.setItem(i, 1, QTableWidgetItem("—"))
-                    self.wings_table.setItem(i, 2, QTableWidgetItem("—"))
+                    self.wings_table.setItem(i, 1, QTableWidgetItem("-"))
+                    self.wings_table.setItem(i, 2, QTableWidgetItem("-"))
                     self.wings_table.setItem(i, 3, QTableWidgetItem("❌"))
 
             self.wings_table.viewport().update()
@@ -2696,7 +2817,7 @@ class MainWindow(QMainWindow):
                 self._update_display()
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
-                self.batch_widget.update_batch_results(self.images)
+                self._update_batch_widget()
 
     def _on_wing_selected(self, item):
         """Выбор крыла в таблице справа"""
@@ -2745,6 +2866,43 @@ class MainWindow(QMainWindow):
 
         self.wings_table.selectRow(wing_idx)
 
+    def _goto_source_wing(self, path_str: str, wing_idx: int):
+        """Перейти к крылу в указанном исходном файле (из объединённого анализа)."""
+        if not path_str:
+            self._goto_wing(wing_idx)
+            return
+        target_str = str(path_str)
+        target_row = -1
+        for row in range(self.file_list.count()):
+            it = self.file_list.item(row)
+            if it is not None and str(it.data(Qt.UserRole)) == target_str:
+                target_row = row
+                break
+        if target_row < 0:
+            return
+        need_load = (
+            self.current_image is None
+            or str(self.current_image.path) != target_str
+        )
+        if self.file_list.currentRow() != target_row:
+            self.file_list.blockSignals(True)
+            try:
+                self.file_list.setCurrentRow(target_row)
+            finally:
+                self.file_list.blockSignals(False)
+        if need_load:
+            self._load_current_image()
+        self._goto_wing(wing_idx)
+
+    def _update_status_bar(self):
+        """Обновить сообщение в строке состояния (в том числе счётчик временных точек режима ADD)."""
+        if self.edit_mode == EditMode.ADD:
+            self.statusBar().showMessage(f"Точек: {len(self.adding_points)}/{NUM_POINTS}")
+        elif self.current_image is not None:
+            self.statusBar().showMessage(
+                f"{self.current_image.path.name} - крыльев: {len(self.current_image.wings)}"
+            )
+
     def _set_edit_mode(self, mode: EditMode):
         """Установить режим редактирования"""
         self.edit_mode = mode
@@ -2771,6 +2929,12 @@ class MainWindow(QMainWindow):
             if hasattr(self, "lbl_split_hint"):
                 self.lbl_split_hint.setText("Сначала откройте общий скан со списком семей")
             self.statusBar().showMessage("Сначала откройте общий скан со списком семей")
+        elif mode == EditMode.SPLIT and self.current_image is not None and hasattr(self, "lbl_split_hint"):
+            if self.lbl_split_hint.text().startswith("Сначала откройте"):
+                self.lbl_split_hint.setText(
+                    "Обведите каждую семью прямоугольником на скане или нажмите «✨ Авто-поиск семей». "
+                    "Двойной клик по рамке - переименовать семью; лишнюю рамку можно удалить через ПКМ или клавишей Delete."
+                )
 
         if mode == EditMode.ADD:
             self.wing_guide.set_active_point(0)
@@ -2809,9 +2973,10 @@ class MainWindow(QMainWindow):
             self._refresh_file_list_labels()
             if image is self.current_image:
                 self._update_display()
+            if image is self.current_image or self.single_wing_mode:
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
-            self.batch_widget.update_batch_results(self.images)
+            self._update_batch_widget()
 
     def _on_point_moved(self, wing_idx: int, point_idx: int, x: float, y: float):
         """Перемещение точки (сохраняет эталонные точки points_gt нетронутыми!)"""
@@ -2822,7 +2987,7 @@ class MainWindow(QMainWindow):
             wing = self.current_image.wings[wing_idx]
             if 0 <= point_idx < len(wing.points):
                 self._remember_edit()
-                # Если крыло было из TPS ('gt'), а points_gt ещё не скопирован — сохраняем копию эталона
+                # Если крыло было из TPS ('gt'), а points_gt ещё не скопирован - сохраняем копию эталона
                 if not getattr(wing, 'points_gt', None) and any(s == 'gt' for s in wing.point_sources):
                     wing.points_gt = [WingPoint(p.x, p.y, p.is_manual) for p in wing.points]
 
@@ -2839,7 +3004,7 @@ class MainWindow(QMainWindow):
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
                 self._update_wings_table()
-                self.batch_widget.update_batch_results(self.images)
+                self._update_batch_widget()
                 self.wing_guide.set_active_point(point_idx)
 
     def _on_bbox_created(self, x1, y1, x2, y2):
@@ -2852,7 +3017,13 @@ class MainWindow(QMainWindow):
         recognized_wing = None
         if self.model_pose is not None and self.current_image.path.exists():
             recognized_wing = ProcessingWorker.recognize_wing_in_bbox(
-                self.current_image.path, bbox, self.model_pose, self.device
+                self.current_image.path,
+                bbox,
+                self.model_pose,
+                self.device,
+                model_stage2=self.model_stage2,
+                model_subpixel=self.model_subpixel,
+                model_stage2_portable=self.model_stage2_portable,
             )
 
         if recognized_wing is not None:
@@ -2872,7 +3043,7 @@ class MainWindow(QMainWindow):
                 image_height=self.current_image.height if self.current_image.height > 0 else None,
                 image_width=self.current_image.width if self.current_image.width > 0 else None,
             )
-            self.statusBar().showMessage("Рамка создана: подвиньте точки 1–8 мышкой на пересечения жилок.")
+            self.statusBar().showMessage("Рамка создана: подвиньте точки 1-8 мышкой на пересечения жилок.")
 
         self.current_image.wings.append(wing)
         self.current_image.is_modified = True
@@ -2883,7 +3054,7 @@ class MainWindow(QMainWindow):
         self._refresh_file_list_labels()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
 
     def _on_bbox_changed(self, wing_idx, x1, y1, x2, y2):
         """Изменение размера/положения рамки"""
@@ -2894,14 +3065,24 @@ class MainWindow(QMainWindow):
             self._remember_edit()
             wing = self.current_image.wings[wing_idx]
             wing.bbox = BBox(x1, y1, x2, y2)
-            # Если у крыла не было валидных точек или загружена model_pose — распознаём по новой рамке
+            # Если у крыла не было валидных точек или загружена model_pose - распознаём по новой рамке
             if self.model_pose is not None and self.current_image.path.exists():
                 rec = ProcessingWorker.recognize_wing_in_bbox(
-                    self.current_image.path, wing.bbox, self.model_pose, self.device
+                    self.current_image.path,
+                    wing.bbox,
+                    self.model_pose,
+                    self.device,
+                    model_stage2=self.model_stage2,
+                    model_subpixel=self.model_subpixel,
+                    model_stage2_portable=self.model_stage2_portable,
                 )
                 if rec is not None:
                     wing.points = rec.points
                     wing.points_yolo = rec.points_yolo
+                    if isinstance(getattr(rec, "points_stage1", None), list):
+                        wing.points_stage1 = list(rec.points_stage1)
+                    if isinstance(getattr(rec, "points_stage2", None), list):
+                        wing.points_stage2 = list(rec.points_stage2)
                     wing.point_sources = rec.point_sources
 
         self.current_image.is_modified = True
@@ -2910,7 +3091,7 @@ class MainWindow(QMainWindow):
         self._update_display()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
 
     def _on_bbox_recognize_requested(self, wing_idx: int):
         """Распознать точки внутри выбранной рамки по команде контекстного меню"""
@@ -2923,12 +3104,22 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Распознавание в рамке", "Модель распознавания точек не загружена.")
             return
         rec = ProcessingWorker.recognize_wing_in_bbox(
-            self.current_image.path, wing.bbox, self.model_pose, self.device
+            self.current_image.path,
+            wing.bbox,
+            self.model_pose,
+            self.device,
+            model_stage2=self.model_stage2,
+            model_subpixel=self.model_subpixel,
+            model_stage2_portable=self.model_stage2_portable,
         )
         if rec is not None:
             self._remember_edit()
             wing.points = rec.points
             wing.points_yolo = rec.points_yolo
+            if isinstance(getattr(rec, "points_stage1", None), list):
+                wing.points_stage1 = list(rec.points_stage1)
+            if isinstance(getattr(rec, "points_stage2", None), list):
+                wing.points_stage2 = list(rec.points_stage2)
             wing.point_sources = rec.point_sources
             self.current_image.is_modified = True
             self.current_image.analyze_all_wings()
@@ -2936,7 +3127,7 @@ class MainWindow(QMainWindow):
             self._update_display()
             self._update_analysis_widget()
             self._update_interpretation_widgets()
-            self.batch_widget.update_batch_results(self.images)
+            self._update_batch_widget()
             self.statusBar().showMessage(f"✅ Точки крыла №{wing_idx + 1} распознаны внутри рамки.")
         else:
             QMessageBox.warning(
@@ -2975,12 +3166,38 @@ class MainWindow(QMainWindow):
         self._update_display()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
         self.statusBar().showMessage(f"🔄 Точки крыла №{wing_idx + 1} возвращены к исходным.")
 
     def _on_point_delete(self, wing_idx, point_idx):
-        """Удаление точки или крыла"""
+        """Удаление точки (включая временную точку режима ADD) или крыла"""
         if not self.current_image:
+            return
+        if wing_idx == len(self.current_image.wings) and self.adding_points:
+            if point_idx < 0:
+                self._cancel_adding()
+                self.wing_guide.set_active_point(0 if self.edit_mode == EditMode.ADD else None)
+                self._update_status_bar()
+                return
+            if 0 <= point_idx < len(self.adding_points):
+                self.adding_points.pop(point_idx)
+                if point_idx < len(self.temp_add_items):
+                    removed_item = self.temp_add_items.pop(point_idx)
+                    try:
+                        self.scene.removeItem(removed_item)
+                    except Exception:
+                        pass
+                base_wing_idx = len(self.current_image.wings)
+                for i, t_item in enumerate(self.temp_add_items):
+                    g_idx = base_wing_idx * NUM_POINTS + i
+                    if hasattr(t_item, "update_indices"):
+                        t_item.update_indices(base_wing_idx, i, g_idx)
+                    else:
+                        t_item.wing_idx = base_wing_idx
+                        t_item.point_idx = i
+                        t_item.global_idx = g_idx
+                self.wing_guide.set_active_point(len(self.adding_points))
+                self._update_status_bar()
             return
         if wing_idx < 0 or wing_idx >= len(self.current_image.wings):
             return
@@ -2998,18 +3215,22 @@ class MainWindow(QMainWindow):
             )
             if reply == QMessageBox.Yes:
                 self._remember_edit()
+                while len(wing.point_sources) < NUM_POINTS:
+                    wing.point_sources.append('final')
+                if not getattr(wing, 'points_gt', None) and any(s == 'gt' for s in wing.point_sources):
+                    wing.points_gt = [WingPoint(p.x, p.y, p.is_manual) for p in wing.points]
                 if 0 <= point_idx < len(wing.points):
                     wing.points[point_idx].x = float("nan")
                     wing.points[point_idx].y = float("nan")
                     wing.points[point_idx].is_manual = True
-                if point_idx < len(wing.point_sources):
+                if 0 <= point_idx < len(wing.point_sources):
                     wing.point_sources[point_idx] = 'manual'
                 self.current_image.is_modified = True
                 self.current_image.analyze_all_wings()
                 self._update_display()
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
-                self.batch_widget.update_batch_results(self.images)
+                self._update_batch_widget()
         else:
             reply = QMessageBox.question(
                 self, "Удаление", f"Удалить крыло №{wing_idx + 1}?",
@@ -3029,7 +3250,7 @@ class MainWindow(QMainWindow):
                     self.wing_guide.set_active_point(None)
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
-                self.batch_widget.update_batch_results(self.images)
+                self._update_batch_widget()
 
     def _on_bbox_delete(self, wing_idx):
         """Удаление рамки"""
@@ -3084,7 +3305,7 @@ class MainWindow(QMainWindow):
                         self._update_display()
                         self._update_analysis_widget()
                         self._update_interpretation_widgets()
-                        self.batch_widget.update_batch_results(self.images)
+                        self._update_batch_widget()
                         self.statusBar().showMessage(
                             f"📍 Точка №{p_idx + 1} на крыле №{w_idx + 1} восстановлена!"
                         )
@@ -3096,8 +3317,10 @@ class MainWindow(QMainWindow):
         global_idx = len(self.current_image.wings) * NUM_POINTS + cur_pt_idx
         pt_item = PointItem(
             x, y, global_idx, len(self.current_image.wings), cur_pt_idx,
-            radius=self.point_radius, color=QColor(255, 165, 0)
+            radius=self.point_radius, color=QColor(255, 165, 0),
+            source_type='temp_add',
         )
+        pt_item.setZValue(210)
         self.scene.addItem(pt_item)
         self.temp_add_items.append(pt_item)
 
@@ -3123,7 +3346,7 @@ class MainWindow(QMainWindow):
             self._refresh_file_list_labels()
             self._update_analysis_widget()
             self._update_interpretation_widgets()
-            self.batch_widget.update_batch_results(self.images)
+            self._update_batch_widget()
             self.wing_guide.set_active_point(0)
             self.statusBar().showMessage("✅ Новое крыло из 8 точек добавлено!")
 
@@ -3243,7 +3466,7 @@ class MainWindow(QMainWindow):
         self._update_display()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
-        self.batch_widget.update_batch_results(self.images)
+        self._update_batch_widget()
 
         self.statusBar().showMessage(f"✅ Обработка завершена (файлов: {len(results)})")
 
@@ -3309,10 +3532,21 @@ class MainWindow(QMainWindow):
         self.view.toggle_minimap()
 
     def _toggle_single_wing_mode(self, checked):
-        """Включение/выключение режима одиночного крыла (агрегирование по всем фото)"""
-        self.single_wing_mode = checked
+        """Включение/выключение режима объединения нескольких файлов в 1 семью."""
+        self.single_wing_mode = bool(checked)
+        if hasattr(self, "chk_single_wing") and self.chk_single_wing.isChecked() != self.single_wing_mode:
+            self.chk_single_wing.blockSignals(True)
+            try:
+                self.chk_single_wing.setChecked(self.single_wing_mode)
+            finally:
+                self.chk_single_wing.blockSignals(False)
+        self._last_checked_paths = tuple(self._get_checked_file_paths())
+        if not self.single_wing_mode:
+            self._merged_colony_custom_name = ""
+            self._merged_colony_sources_key = ()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
+        self._update_batch_widget()
 
     def _load_gpt_config(self):
         self._gpt_config_path = Path.home() / ".neuroWingHybrid_gpt.json"
@@ -3427,47 +3661,251 @@ class MainWindow(QMainWindow):
             self.interpretation_widget.set_llm(None, None, False)
             self.global_interpretation_widget.set_llm(None, None, False)
 
-    def _update_analysis_widget(self):
-        """Обновить анализ с учётом режима одиночного крыла"""
-        if self.single_wing_mode:
-            agg_wings, _, _ = self._collect_all_wings()
-            self.analysis_widget.update_statistics(agg_wings if agg_wings else [], target_breed=self.target_breed)
+    @staticmethod
+    def _derive_merged_colony_name(paths: List[Path]) -> str:
+        """Сформировать осмысленное название объединённой семьи по именам файлов или общей папке."""
+        if not paths:
+            return "Объединённая семья"
+        norm_paths = [Path(p) for p in paths]
+        if len(norm_paths) == 1:
+            stem = norm_paths[0].stem.strip()
+            if not stem:
+                return "Объединённая семья"
+            if re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", stem):
+                return f"Семья {stem}"
+            return stem
+
+        stems = [p.stem.strip() for p in norm_paths]
+        prefix = os.path.commonprefix(stems)
+
+        if prefix and prefix[-1].isdigit():
+            if any(len(s) > len(prefix) and s[len(prefix)].isdigit() for s in stems):
+                prefix = re.sub(r"\d+$", "", prefix)
+
+        prev = None
+        while prefix and prefix != prev:
+            prev = prefix
+            prefix = re.sub(r"[\s_\-\.]+$", "", prefix)
+            prefix = re.sub(
+                r"[\s_\-\.]+(?:лист|стр|страница|часть|скан|крыло|фото|page|part|scan|wing|img|pic|sheet|p|s)\d*$",
+                "",
+                prefix,
+                flags=re.IGNORECASE,
+            )
+            prefix = re.sub(r"[\s_\-\.]+$", "", prefix)
+
+        generic_stems = {
+            "", "img", "image", "scan", "скан", "dsc", "dcim", "photo", "foto", "фото",
+            "pic", "picture", "wing", "wings", "крыло", "крылья", "file", "файл",
+            "frame", "shot", "cam", "raw", "crop", "cut", "лист", "стр", "part", "page",
+        }
+
+        if prefix.lower() not in generic_stems:
+            if re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", prefix) or len(prefix) <= 2:
+                return f"Семья {prefix}"
+            return prefix
+
+        parents = {p.parent for p in norm_paths}
+        if len(parents) == 1:
+            folder_name = next(iter(parents)).name.strip()
+            low_folder = folder_name.lower()
+            generic_folders = generic_stems | {
+                "tmp", "temp", "desktop", "downloads", "documents", "pictures",
+                "photos", "images", "scans", "new folder", "новая папка",
+                "загрузки", "рабочий стол", "документы", "изображения", "data",
+            }
+            is_temp_dir = bool(re.fullmatch(r"tmp[a-z0-9_]{5,}", low_folder))
+            if folder_name and low_folder not in generic_folders and not is_temp_dir:
+                if re.fullmatch(r"\d+[а-яА-Яa-zA-Z]?", folder_name):
+                    return f"Семья {folder_name}"
+                return folder_name
+
+        return f"{norm_paths[0].stem} (+{len(norm_paths) - 1} ф.)"
+
+    def _collect_merged_colony(self) -> Tuple[List[Wing], dict]:
+        """Собрать крылья объединённой семьи в визуальном порядке левого списка файлов."""
+        ordered_paths: List[str] = []
+        checked_paths: List[str] = []
+        for i in range(self.file_list.count()):
+            it = self.file_list.item(i)
+            if it is None:
+                continue
+            p_str = it.data(Qt.UserRole)
+            if not p_str:
+                continue
+            p_str = str(p_str)
+            ordered_paths.append(p_str)
+            if it.checkState() == Qt.Checked:
+                checked_paths.append(p_str)
+
+        if not ordered_paths and self.images:
+            ordered_paths = list(self.images.keys())
+
+        if checked_paths:
+            selected_path_strs = checked_paths
+            selection_mode = "checked"
         else:
-            self.analysis_widget.update_statistics(self.current_image, target_breed=self.target_breed)
+            selected_path_strs = ordered_paths
+            selection_mode = "all"
+
+        wings: List[Wing] = []
+        wing_sources: List[Tuple[str, str, int]] = []
+        paths_with_wings: List[Path] = []
+        selected_paths: List[Path] = []
+        ref_w = 0
+        ref_h = 0
+
+        for path_str in selected_path_strs:
+            img = self.images.get(path_str)
+            if img is None:
+                continue
+            selected_paths.append(img.path)
+            if not img.wings:
+                continue
+            if img.height == 0:
+                try:
+                    img.width, img.height = image_size(img.path)
+                except Exception:
+                    pass
+            needs_calc = img.is_modified or any(getattr(w, "analysis", None) is None for w in img.wings)
+            if needs_calc:
+                img.analyze_all_wings()
+            paths_with_wings.append(img.path)
+            for local_idx, w in enumerate(img.wings):
+                wings.append(w)
+                wing_sources.append((path_str, img.path.name, local_idx))
+            if ref_w == 0 and img.width:
+                ref_w, ref_h = img.width, img.height
+
+        source_paths = paths_with_wings if paths_with_wings else selected_paths
+        default_dir = source_paths[0].parent if source_paths else self.current_folder
+        auto_sample_name = self._derive_merged_colony_name(source_paths)
+        sources_key = tuple(str(p) for p in selected_paths)
+        if sources_key != self._merged_colony_sources_key:
+            self._merged_colony_sources_key = sources_key
+            self._merged_colony_custom_name = ""
+        sample_name = self._merged_colony_custom_name or auto_sample_name
+
+        meta = {
+            "sample_name": sample_name,
+            "auto_sample_name": auto_sample_name,
+            "source_paths": source_paths,
+            "source_files": [p.name for p in source_paths],
+            "wing_sources": wing_sources,
+            "default_dir": default_dir,
+            "selection_mode": selection_mode,
+            "selected_count": len(selected_paths),
+            "files_with_wings": len(paths_with_wings),
+            "ref_width": ref_w,
+            "ref_height": ref_h,
+        }
+        return wings, meta
+
+    def _on_merged_name_changed(self, name: str):
+        """Синхронизировать отредактированное название объединённой семьи с интерпретацией и сводной таблицей."""
+        cleaned = (name or "").strip()
+        self._merged_colony_custom_name = cleaned
+        if hasattr(self.interpretation_widget, "set_merged_sample_name"):
+            effective_name = cleaned
+            if not effective_name and self.single_wing_mode:
+                _, meta = self._collect_merged_colony()
+                effective_name = meta.get("sample_name", "")
+            self.interpretation_widget.set_merged_sample_name(effective_name)
+        self._update_batch_widget()
 
     def _collect_all_wings(self):
-        """Собрать все крылья со всех изображений"""
-        wings = []
-        ref_w = ref_h = 0
-        for img in self.images.values():
-            if img and img.wings:
-                needs_calc = img.is_modified or any(getattr(w, "analysis", None) is None for w in img.wings)
-                if needs_calc:
-                    img.analyze_all_wings()
-                wings.extend(img.wings)
-                if ref_w == 0 and img.width:
-                    ref_w, ref_h = img.width, img.height
-        return wings, ref_w, ref_h
+        """Собрать крылья объединённой пробы (обратная совместимость)."""
+        wings, meta = self._collect_merged_colony()
+        return wings, meta.get("ref_width", 0), meta.get("ref_height", 0)
+
+    def _update_batch_widget(self):
+        """Обновить сводную таблицу (с учётом объединённой семьи в режиме single_wing_mode)."""
+        merged_entry = None
+        if self.single_wing_mode:
+            wings, meta = self._collect_merged_colony()
+            if wings:
+                merged_entry = {
+                    "name": meta["sample_name"],
+                    "wings": wings,
+                    "files_count": len(meta["source_paths"]),
+                    "target_breed": self.target_breed,
+                }
+        try:
+            self.batch_widget.update_batch_results(self.images, merged_entry=merged_entry)
+        except TypeError:
+            self.batch_widget.update_batch_results(self.images)
+
+    def _update_analysis_widget(self):
+        """Обновить анализ и графики с учётом режима объединения в 1 семью."""
+        if self.single_wing_mode:
+            agg_wings, meta = self._collect_merged_colony()
+            try:
+                self.analysis_widget.update_statistics(
+                    agg_wings if agg_wings else [],
+                    target_breed=self.target_breed,
+                    aggregate_meta=meta,
+                )
+            except TypeError:
+                self.analysis_widget.update_statistics(
+                    agg_wings if agg_wings else [],
+                    target_breed=self.target_breed,
+                )
+        else:
+            try:
+                self.analysis_widget.update_statistics(
+                    self.current_image,
+                    target_breed=self.target_breed,
+                    aggregate_meta=None,
+                )
+            except TypeError:
+                self.analysis_widget.update_statistics(
+                    self.current_image,
+                    target_breed=self.target_breed,
+                )
 
     def _update_interpretation_widgets(self):
-        """Обновить интерпретацию (пер-фото и общую)"""
+        """Обновить интерпретацию (по текущей/объединённой семье и общую)."""
         if self.single_wing_mode:
-            agg_wings, _, _ = self._collect_all_wings()
-            self.interpretation_widget.update_interpretation(agg_wings if agg_wings else [], target_breed=self.target_breed)
+            agg_wings, meta = self._collect_merged_colony()
+            try:
+                self.interpretation_widget.update_interpretation(
+                    agg_wings if agg_wings else [],
+                    target_breed=self.target_breed,
+                    aggregate_meta=meta,
+                )
+            except TypeError:
+                self.interpretation_widget.update_interpretation(
+                    agg_wings if agg_wings else [],
+                    target_breed=self.target_breed,
+                )
         else:
-            self.interpretation_widget.update_interpretation(self.current_image, target_breed=self.target_breed)
+            try:
+                self.interpretation_widget.update_interpretation(
+                    self.current_image,
+                    target_breed=self.target_breed,
+                    aggregate_meta=None,
+                )
+            except TypeError:
+                self.interpretation_widget.update_interpretation(
+                    self.current_image,
+                    target_breed=self.target_breed,
+                )
 
         if self.tab_widget.currentWidget() is self.global_interpretation_widget:
             self._update_global_interpretation(force=True)
         else:
             if self.single_wing_mode:
-                self.global_interpretation_widget.set_message("Режим одиночного крыла: общая интерпретация отключена.")
+                self.global_interpretation_widget.set_message(
+                    "Режим «Объединить в 1 семью»: сводный отчёт открыт во вкладке «🐝 Интерпретация»."
+                )
             else:
                 self.global_interpretation_widget.set_message("Откройте вкладку \"🌐 Общая интерпретация\" для расчёта.")
 
     def _update_global_interpretation(self, force: bool = False):
         if self.single_wing_mode:
-            self.global_interpretation_widget.set_message("Режим одиночного крыла: общая интерпретация отключена.")
+            self.global_interpretation_widget.set_message(
+                "Режим «Объединить в 1 семью»: сводный отчёт открыт во вкладке «🐝 Интерпретация»."
+            )
             return
         if not force and self.tab_widget.currentWidget() is not self.global_interpretation_widget:
             return
@@ -3586,12 +4024,20 @@ class MainWindow(QMainWindow):
 
     def _export_pdf(self):
         """Экспорт одностраничного PDF-Паспорта семьи с верхней панели или меню"""
+        mating_mode = (
+            self.interpretation_widget.get_mating_mode()
+            if hasattr(self.interpretation_widget, "get_mating_mode")
+            else getattr(self.interpretation_widget, "mating_mode", "purebred")
+        )
         if self.single_wing_mode:
-            agg_wings, _, _ = self._collect_all_wings()
+            agg_wings, _ = self._collect_merged_colony()
             if not agg_wings:
                 QMessageBox.warning(self, "PDF-Паспорт", "Сначала загрузите и обработайте крылья.")
                 return
-            self.analysis_widget._export_to_pdf()
+            try:
+                self.analysis_widget._export_to_pdf(mating_mode=mating_mode)
+            except TypeError:
+                self.analysis_widget._export_to_pdf()
             return
 
         if not self.current_image or not self.current_image.wings:
@@ -3602,7 +4048,10 @@ class MainWindow(QMainWindow):
                 "Откройте скан и нажмите «⚡ Обработать»."
             )
             return
-        self.analysis_widget._export_to_pdf()
+        try:
+            self.analysis_widget._export_to_pdf(mating_mode=mating_mode)
+        except TypeError:
+            self.analysis_widget._export_to_pdf()
 
     def _export_excel(self):
         """Экспорт в Excel"""
@@ -3642,7 +4091,7 @@ class MainWindow(QMainWindow):
         status_layout.addWidget(self.lbl_update_current_ver)
 
         self.lbl_update_latest_ver = QLabel(
-            f"<b>Последняя доступная версия на GitHub:</b> v{html.escape(APP_VERSION)} — "
+            f"<b>Последняя доступная версия на GitHub:</b> v{html.escape(APP_VERSION)} - "
             f"<span style='color:#2b8a3e; font-weight:bold;'>У вас установлена самая последняя версия ✅</span>"
         )
         self.lbl_update_latest_ver.setWordWrap(True)
@@ -3658,7 +4107,47 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(status_group)
 
-        # 2. Блок «📋 Что нового в версии»
+        # 2. Компактный блок выбора версии (откат или переустановка)
+        version_group = QGroupBox("⏪ Выбор версии (откат или переустановка)")
+        version_layout = QVBoxLayout(version_group)
+        version_layout.setSpacing(6)
+
+        ver_row = QHBoxLayout()
+        ver_row.setSpacing(8)
+        ver_row.addWidget(QLabel("Версия:"))
+
+        self.combo_update_versions = QComboBox()
+        self.combo_update_versions.setMinimumWidth(260)
+        self.combo_update_versions.currentIndexChanged.connect(self._on_selected_release_changed)
+        ver_row.addWidget(self.combo_update_versions, 1)
+
+        self.btn_install_selected_version = QPushButton("⏪ Установить выбранную версию")
+        self.btn_install_selected_version.setEnabled(False)
+        self.btn_install_selected_version.setToolTip(
+            "Установить, переустановить или откатиться на версию, выбранную в списке"
+        )
+        self.btn_install_selected_version.clicked.connect(self._install_selected_release)
+        ver_row.addWidget(self.btn_install_selected_version)
+        version_layout.addLayout(ver_row)
+
+        self.lbl_selected_version_hint = QLabel(
+            "Нажмите «🔍 Проверить наличие обновлений», чтобы загрузить список всех доступных версий с GitHub Releases."
+        )
+        self.lbl_selected_version_hint.setWordWrap(True)
+        self.lbl_selected_version_hint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self.lbl_selected_version_hint.setStyleSheet("color: #495057; font-size: 12px; padding: 2px 0;")
+        version_layout.addWidget(self.lbl_selected_version_hint)
+
+        self.chk_ignore_latest_update = QCheckBox("Не напоминать об обновлении до новой версии")
+        self.chk_ignore_latest_update.setToolTip(
+            "Скрыть автоматическое напоминание и красный индикатор для текущей последней версии на GitHub (ручная проверка всегда покажет обновление)"
+        )
+        self.chk_ignore_latest_update.toggled.connect(self._on_ignore_latest_toggled)
+        version_layout.addWidget(self.chk_ignore_latest_update)
+
+        layout.addWidget(version_group)
+
+        # 3. Блок «📋 Что нового в версии»
         notes_group = QGroupBox("📋 Что нового в версии")
         notes_layout = QVBoxLayout(notes_group)
         self.txt_update_notes = QTextBrowser()
@@ -3668,7 +4157,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(notes_group, 1)
 
         # 3. Прогресс-бар скачивания (скрыт по умолчанию, появляется во время загрузки)
-        self.update_tab_progress_box = QGroupBox("⬇️ Загрузка обновления")
+        self.update_tab_progress_box = QGroupBox("⬇ Загрузка обновления")
         prog_layout = QVBoxLayout(self.update_tab_progress_box)
         self.lbl_update_progress_status = QLabel("Подготовка к скачиванию...")
         prog_layout.addWidget(self.lbl_update_progress_status)
@@ -3683,7 +4172,7 @@ class MainWindow(QMainWindow):
         btns_layout = QHBoxLayout()
         btns_layout.setSpacing(12)
 
-        self.btn_install_update = QPushButton("⬇️ Скачать и установить обновление")
+        self.btn_install_update = QPushButton("⬇ Скачать и установить обновление")
         self.btn_install_update.setEnabled(False)
         self.btn_install_update.setMinimumHeight(40)
         self.btn_install_update.setStyleSheet(
@@ -3743,6 +4232,309 @@ class MainWindow(QMainWindow):
             url = self._update_info["html_url"]
         QDesktopServices.openUrl(QUrl(url))
 
+    @staticmethod
+    def _safe_load_update_prefs() -> dict:
+        """Безопасно прочитать настройки обновлений из ~/.neurowings_updater.json."""
+        try:
+            prefs = load_update_prefs()
+            return dict(prefs) if isinstance(prefs, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _safe_save_update_prefs(prefs: dict) -> None:
+        """Безопасно сохранить настройки обновлений в ~/.neurowings_updater.json."""
+        try:
+            save_update_prefs(dict(prefs))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _classify_release_relation(remote_ver: str) -> str:
+        """Определить отношение версии к APP_VERSION: 'newer', 'same' или 'older'."""
+        ver = str(remote_ver or "").lstrip("vV").strip()
+        try:
+            rel = str(classify_version_relation(ver, APP_VERSION) or "").lower().strip()
+        except Exception:
+            rel = ""
+        if rel in ("newer", "upgrade", "update"):
+            return "newer"
+        if rel in ("older", "downgrade", "rollback"):
+            return "older"
+        if rel in ("same", "current", "equal", "reinstall"):
+            return "same"
+        try:
+            cmp_val = compare_versions(ver, APP_VERSION)
+        except Exception:
+            cmp_val = 0
+        if cmp_val > 0:
+            return "newer"
+        if cmp_val < 0:
+            return "older"
+        return "same"
+
+    def _format_release_notes_html(self, rel_info: Optional[dict]) -> str:
+        """Сформировать HTML-описание выбранного релиза для области заметок."""
+        if not isinstance(rel_info, dict):
+            return self._default_release_notes_html()
+        remote_ver = str(rel_info.get("version") or APP_VERSION).lstrip("vV")
+        pub_date = str(rel_info.get("published_at") or "").strip()
+        headline = rel_info.get("headline") or f"НейроКрылья v{remote_ver}"
+        raw_notes = rel_info.get("notes")
+        if isinstance(raw_notes, str):
+            notes = [ln.strip() for ln in raw_notes.splitlines() if ln.strip()]
+        elif isinstance(raw_notes, (list, tuple)):
+            notes = [str(n).strip() for n in raw_notes if str(n).strip()]
+        else:
+            notes = []
+        html_parts = [f"<h3 style='margin-top:0; color:#1864ab;'>{html.escape(str(headline))}</h3>"]
+        if pub_date and pub_date not in ("-", "\u2014", "\u2013"):
+            html_parts.append(f"<p style='color:#495057;'><b>Дата релиза:</b> {html.escape(pub_date)}</p>")
+        same_bin = str(rel_info.get("same_binary_as") or "").lstrip("vV").strip()
+        if same_bin:
+            html_parts.append(
+                f"<p style='color:#495057;'><b>Примечание:</b> бинарный файл этой версии идентичен v{html.escape(same_bin)}.</p>"
+            )
+        if notes:
+            html_parts.append("<p><b>Список изменений:</b></p><ul>")
+            for note in notes:
+                html_parts.append(f"<li>{html.escape(str(note))}</li>")
+            html_parts.append("</ul>")
+        elif rel_info.get("body"):
+            html_parts.append(f"<pre style='white-space:pre-wrap;'>{html.escape(str(rel_info['body']))}</pre>")
+        else:
+            html_parts.append(self._default_release_notes_html())
+        return "".join(html_parts)
+
+    def _populate_release_selector(self, info: dict):
+        """Заполнить список доступных релизов для выбора, отката или переустановки."""
+        if not hasattr(self, "combo_update_versions"):
+            return
+        raw_releases = info.get("available_releases") or ([info] if info.get("download_url") else [])
+        releases: List[dict] = []
+        info_ver = str(info.get("version") or "").lstrip("vV").strip()
+        for idx, raw_rel in enumerate(raw_releases):
+            if not isinstance(raw_rel, dict):
+                continue
+            rel = dict(raw_rel)
+            rel_ver = str(rel.get("version") or "").lstrip("vV").strip()
+            if idx == 0 and rel_ver == info_ver:
+                if not rel.get("notes") and info.get("notes"):
+                    info_notes = info.get("notes")
+                    rel["notes"] = [info_notes] if isinstance(info_notes, str) else list(info_notes)
+                if not rel.get("body") and info.get("body"):
+                    rel["body"] = info.get("body")
+                if not rel.get("headline") and info.get("headline"):
+                    rel["headline"] = info.get("headline")
+            releases.append(rel)
+
+        self._available_releases = releases
+        self._updating_version_selector = True
+        self.combo_update_versions.blockSignals(True)
+        try:
+            self.combo_update_versions.clear()
+            for rel in self._available_releases:
+                ver = str(rel.get("version") or "").lstrip("vV").strip()
+                pub = str(rel.get("published_at") or "").strip()
+                rel_kind = self._classify_release_relation(ver)
+                if rel_kind == "newer":
+                    status_word = "новая"
+                elif rel_kind == "same":
+                    status_word = "текущая"
+                else:
+                    status_word = "откат"
+                date_part = f" ({pub})" if pub and pub not in ("-", "\u2014", "\u2013") else ""
+                same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
+                same_part = f" (= v{same_bin})" if same_bin else ""
+                label = f"v{ver}{date_part} - {status_word}{same_part}"
+                self.combo_update_versions.addItem(label, rel)
+            if self.combo_update_versions.count() > 0:
+                self.combo_update_versions.setCurrentIndex(0)
+        finally:
+            self.combo_update_versions.blockSignals(False)
+            self._updating_version_selector = False
+
+        if self.combo_update_versions.count() > 0:
+            self._on_selected_release_changed(0)
+        else:
+            self._selected_release_info = None
+            if hasattr(self, "btn_install_selected_version"):
+                self.btn_install_selected_version.setEnabled(False)
+                self.btn_install_selected_version.setText("⏪ Установить выбранную версию")
+            if hasattr(self, "lbl_selected_version_hint"):
+                self.lbl_selected_version_hint.setText(
+                    "Список доступных релизов для установки не получен."
+                )
+                self.lbl_selected_version_hint.setStyleSheet(
+                    "color: #495057; font-size: 12px; padding: 2px 0;"
+                )
+            self.txt_update_notes.setHtml(self._format_release_notes_html(info))
+
+    def _on_selected_release_changed(self, index: int):
+        """Обновить кнопку, подсказку и описание при выборе другой версии в списке."""
+        if self._updating_version_selector or not hasattr(self, "combo_update_versions"):
+            return
+        rel = self.combo_update_versions.itemData(index) if 0 <= index < self.combo_update_versions.count() else None
+        if not isinstance(rel, dict):
+            self._selected_release_info = None
+            if hasattr(self, "btn_install_selected_version"):
+                self.btn_install_selected_version.setEnabled(False)
+                self.btn_install_selected_version.setText("⏪ Установить выбранную версию")
+            return
+
+        self._selected_release_info = rel
+        ver = str(rel.get("version") or APP_VERSION).lstrip("vV").strip()
+        rel_kind = self._classify_release_relation(ver)
+        dl_url = str(rel.get("download_url") or "").strip()
+        download_running = bool(self._update_download_worker and self._update_download_worker.isRunning())
+
+        if rel_kind == "same":
+            btn_text = f"🔄 Переустановить v{ver}"
+        elif rel_kind == "newer":
+            btn_text = f"⬆ Установить v{ver}"
+        else:
+            btn_text = f"⏪ Откатиться на v{ver}"
+
+        if hasattr(self, "btn_install_selected_version"):
+            self.btn_install_selected_version.setText(btn_text)
+            self.btn_install_selected_version.setEnabled(bool(dl_url) and not download_running)
+
+        hint_parts: List[str] = []
+        if not dl_url:
+            hint_parts.append("Для этой версии нет прямой ссылки на .exe для автоматической установки.")
+        else:
+            asset_size = int(rel.get("asset_size") or 0)
+            size_part = f" ({asset_size / 1024 / 1024:.0f} МБ)" if asset_size > 0 else ""
+            if rel_kind == "older":
+                hint_parts.append(
+                    f"Откат на v{ver}{size_part}: текущий .exe заменится, резервная копия сохранится как .previous."
+                )
+            elif rel_kind == "same":
+                hint_parts.append(
+                    f"Переустановка текущей версии v{ver}{size_part} (копия .previous сохранится)."
+                )
+            else:
+                hint_parts.append(
+                    f"Обновление до новой версии v{ver}{size_part} (копия .previous сохранится)."
+                )
+
+        same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
+        if same_bin:
+            hint_parts.append(f"Бинарный файл совпадает с v{same_bin}.")
+
+        try:
+            is_legacy = compare_versions(ver, "2.2.0") < 0
+        except Exception:
+            is_legacy = False
+        if is_legacy:
+            hint_parts.append(
+                "Внимание: в версиях ниже v2.2.0 нет встроенного обновления из GitHub - вернуться назад нужно будет скачав новый .exe или из файла .previous."
+            )
+
+        if hasattr(self, "lbl_selected_version_hint"):
+            if is_legacy and len(hint_parts) > 1:
+                hint_text = " ".join(hint_parts[:-1]) + "\n" + hint_parts[-1]
+            else:
+                hint_text = " ".join(hint_parts)
+            self.lbl_selected_version_hint.setText(hint_text)
+            if is_legacy:
+                self.lbl_selected_version_hint.setStyleSheet(
+                    "background-color: #fff3cd; color: #664d03; border: 1px solid #ffecb5; "
+                    "border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 500;"
+                )
+            elif same_bin:
+                self.lbl_selected_version_hint.setStyleSheet(
+                    "background-color: #e7f5ff; color: #1864ab; border: 1px solid #a5d8ff; "
+                    "border-radius: 6px; padding: 6px 10px; font-size: 12px;"
+                )
+            else:
+                self.lbl_selected_version_hint.setStyleSheet(
+                    "color: #495057; font-size: 12px; padding: 2px 0;"
+                )
+            self.lbl_selected_version_hint.adjustSize()
+
+        self.txt_update_notes.setHtml(self._format_release_notes_html(rel))
+
+    def _on_ignore_latest_toggled(self, checked: bool):
+        """Сохранить или сбросить игнорирование авто-напоминаний о последней версии."""
+        if self._updating_version_selector:
+            return
+        prefs = self._safe_load_update_prefs()
+        latest_ver = str(
+            self._latest_remote_version
+            or (self._update_info.get("version") if self._update_info else "")
+            or ""
+        ).lstrip("vV").strip()
+        tab_idx = self.tab_widget.indexOf(self.update_tab) if hasattr(self, "update_tab") else -1
+        if checked:
+            if latest_ver:
+                prefs["ignored_version"] = latest_ver
+            self._safe_save_update_prefs(prefs)
+            self._hide_update_banner()
+            if tab_idx >= 0:
+                self.tab_widget.setTabText(tab_idx, "🔄 Обновление")
+        else:
+            prefs["ignored_version"] = ""
+            self._safe_save_update_prefs(prefs)
+            if self._update_info and self._update_info.get("update_available") and tab_idx >= 0:
+                self.tab_widget.setTabText(tab_idx, "🔄 Обновление 🔴")
+
+    def _install_selected_release(self):
+        """Подтвердить и запустить установку выбранной версии (откат, переустановка или обновление)."""
+        rel = self._selected_release_info
+        if not rel or not str(rel.get("download_url") or "").strip():
+            QMessageBox.warning(
+                self,
+                "Выбор версии",
+                "Для выбранной версии не указана ссылка на скачивание .exe.",
+            )
+            return
+
+        ver = str(rel.get("version") or "").lstrip("vV").strip()
+        rel_kind = self._classify_release_relation(ver)
+        if rel_kind == "older":
+            title = "Откат версии"
+            action_text = f"откатиться с v{APP_VERSION} на версию v{ver}"
+        elif rel_kind == "same":
+            title = "Переустановка версии"
+            action_text = f"переустановить текущую версию v{ver}"
+        else:
+            title = "Установка обновления"
+            action_text = f"установить новую версию v{ver} (вместо v{APP_VERSION})"
+
+        lines = [
+            f"Вы действительно хотите {action_text}?",
+            "",
+            "Программа заменит текущий .exe (ярлыки и ваши данные .tps/.nw.json сохранятся), "
+            "создаст резервную копию <exe>.previous и автоматически перезапустится.",
+        ]
+
+        same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
+        if same_bin:
+            lines.append("")
+            lines.append(f"Примечание: бинарный файл этой версии идентичен v{same_bin}.")
+
+        try:
+            is_legacy = compare_versions(ver, "2.2.0") < 0
+        except Exception:
+            is_legacy = False
+        if is_legacy:
+            lines.append("")
+            lines.append(
+                "Внимание: в версиях ниже 2.2.0 (v2.1.0, v2.0.4) ещё нет встроенного обновления из GitHub, "
+                "поэтому вернуться обратно на новую версию нужно будет скачиванием свежего .exe с GitHub (или из файла .previous)."
+            )
+
+        reply = QMessageBox.question(
+            self,
+            title,
+            "\n".join(lines),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if reply == QMessageBox.Yes:
+            self._start_update_download(rel)
+
     def _refresh_update_tab_ui(self, info: Optional[dict]):
         """Обновить содержимое вкладки «🔄 Обновление» по данным ответа сервера."""
         if not hasattr(self, "update_tab") or self.update_tab is None:
@@ -3756,7 +4548,8 @@ class MainWindow(QMainWindow):
             return
 
         remote_ver = str(info.get("version") or APP_VERSION).lstrip("vV")
-        pub_date = info.get("published_at") or "—"
+        self._latest_remote_version = remote_ver
+        pub_date = info.get("published_at") or "-"
         source_label = (
             f"GitHub Releases (<code>{html.escape(APP_GITHUB_REPO)}</code>)"
             if info.get("source") == "github"
@@ -3773,33 +4566,31 @@ class MainWindow(QMainWindow):
                 f"<span style='color:#d9480f; font-weight:bold;'>🔥 Доступна новая версия v{html.escape(remote_ver)}!</span>"
             )
             self.btn_install_update.setEnabled(True)
-            self.btn_install_update.setText(f"⬇️ Скачать и установить v{remote_ver}")
+            self.btn_install_update.setText(f"⬇ Скачать и установить v{remote_ver}")
             self.btn_install_update.setToolTip(f"Скачать и установить обновление v{remote_ver}")
         else:
             self.lbl_update_latest_ver.setText(
-                f"<b>Последняя доступная версия на GitHub:</b> v{html.escape(remote_ver)} — "
+                f"<b>Последняя доступная версия на GitHub:</b> v{html.escape(remote_ver)} - "
                 f"<span style='color:#2b8a3e; font-weight:bold;'>У вас установлена самая последняя версия ✅</span>"
             )
             self.btn_install_update.setEnabled(False)
-            self.btn_install_update.setText("⬇️ Скачать и установить обновление")
+            self.btn_install_update.setText("⬇ Скачать и установить обновление")
             self.btn_install_update.setToolTip("У вас уже установлена самая последняя версия программы")
 
-        # Формируем HTML «Что нового в версии»
-        headline = info.get("headline") or f"НейроКрылья v{remote_ver}"
-        notes = info.get("notes") or []
-        html_parts = [f"<h3 style='margin-top:0; color:#1864ab;'>{html.escape(headline)}</h3>"]
-        if pub_date and pub_date != "—":
-            html_parts.append(f"<p style='color:#495057;'><b>Дата релиза:</b> {html.escape(pub_date)}</p>")
-        if notes:
-            html_parts.append("<p><b>Список изменений:</b></p><ul>")
-            for note in notes:
-                html_parts.append(f"<li>{html.escape(str(note))}</li>")
-            html_parts.append("</ul>")
-        elif info.get("body"):
-            html_parts.append(f"<pre style='white-space:pre-wrap;'>{html.escape(info['body'])}</pre>")
-        else:
-            html_parts.append(self._default_release_notes_html())
-        self.txt_update_notes.setHtml("".join(html_parts))
+        if hasattr(self, "chk_ignore_latest_update"):
+            prefs = self._safe_load_update_prefs()
+            ignored_ver = str(prefs.get("ignored_version") or "").lstrip("vV").strip()
+            self._updating_version_selector = True
+            self.chk_ignore_latest_update.blockSignals(True)
+            try:
+                self.chk_ignore_latest_update.setChecked(
+                    bool(ignored_ver and remote_ver and ignored_ver == remote_ver)
+                )
+            finally:
+                self.chk_ignore_latest_update.blockSignals(False)
+                self._updating_version_selector = False
+
+        self._populate_release_selector(info)
 
     def _auto_check_for_updates(self):
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
@@ -3827,25 +4618,36 @@ class MainWindow(QMainWindow):
         if manual:
             self.statusBar().showMessage("Проверяю обновления на GitHub Releases...", 3000)
 
-    def _on_update_check_finished(self, info: dict, manual: bool):
+    def _on_update_check_finished(self, info: dict, manual: bool = False):
         if hasattr(self, "btn_check_update_tab"):
             self.btn_check_update_tab.setEnabled(True)
             self.btn_check_update_tab.setText("🔍 Проверить наличие обновлений")
 
+        remote_ver = str(info.get("version") or APP_VERSION).lstrip("vV").strip()
+        self._latest_remote_version = remote_ver
         self._update_info = info if info.get("update_available") else None
         self._refresh_update_tab_ui(info)
 
+        prefs = self._safe_load_update_prefs()
+        ignored_ver = str(prefs.get("ignored_version") or "").lstrip("vV").strip()
+        is_ignored_auto = bool(not manual and ignored_ver and remote_ver and ignored_ver == remote_ver)
+
         tab_idx = self.tab_widget.indexOf(self.update_tab) if hasattr(self, "update_tab") else -1
         if info.get("update_available"):
-            if tab_idx >= 0:
-                self.tab_widget.setTabText(tab_idx, "🔄 Обновление 🔴")
-            self._show_update_banner(info)
-            self.statusBar().showMessage(
-                f"Доступно обновление v{info['version']} (у вас v{APP_VERSION}).",
-                6000,
-            )
-            if manual or (os.environ.get("QT_QPA_PLATFORM") != "offscreen" and self.isVisible()):
-                self._prompt_update(info)
+            if is_ignored_auto:
+                if tab_idx >= 0:
+                    self.tab_widget.setTabText(tab_idx, "🔄 Обновление")
+                self._hide_update_banner()
+            else:
+                if tab_idx >= 0:
+                    self.tab_widget.setTabText(tab_idx, "🔄 Обновление 🔴")
+                self._show_update_banner(info)
+                self.statusBar().showMessage(
+                    f"Доступно обновление v{remote_ver} (у вас v{APP_VERSION}).",
+                    6000,
+                )
+                if manual or (os.environ.get("QT_QPA_PLATFORM") != "offscreen" and self.isVisible()):
+                    self._prompt_update(info)
         else:
             if tab_idx >= 0:
                 self.tab_widget.setTabText(tab_idx, "🔄 Обновление")
@@ -3888,7 +4690,7 @@ class MainWindow(QMainWindow):
 
     def _start_pending_update(self):
         if self._update_info:
-            self._begin_update_download(self._update_info)
+            self._start_update_download(self._update_info)
 
     def _prompt_update(self, info: dict):
         ver = str(info.get("version") or "").lstrip("vV")
@@ -3916,10 +4718,14 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes,
         )
         if reply == QMessageBox.Yes:
-            self._begin_update_download(info)
+            self._start_update_download(info)
 
     def _begin_update_download(self, info: dict):
-        download_url = info.get("download_url", "").strip()
+        """Обратная совместимость: делегирует загрузку в _start_update_download."""
+        self._start_update_download(info)
+
+    def _start_update_download(self, info: dict):
+        download_url = str(info.get("download_url") or "").strip()
         if not download_url:
             QMessageBox.warning(
                 self,
@@ -3934,7 +4740,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Обновление",
                 "Автоматическая замена .exe работает в установленной Windows-версии.\n"
-                "Ссылка на загрузку новой версии открыта в браузере.",
+                "Ссылка на загрузку выбранной версии открыта в браузере.",
             )
             return
 
@@ -3955,15 +4761,20 @@ class MainWindow(QMainWindow):
             )
             return
 
-        file_name = Path(urlparse(download_url).path).name or Path(sys.executable).name
+        ver = str(info.get("version") or "").lstrip("vV").strip()
+        raw_name = Path(urlparse(download_url).path).name or Path(sys.executable).name
+        file_name = f"v{ver}_{raw_name}" if ver and ver not in raw_name else raw_name
         download_dir = Path(tempfile.gettempdir()) / "neurowings-updates"
         destination = download_dir / file_name
 
         if hasattr(self, "update_tab_progress_box"):
             self.update_tab_progress_box.setVisible(True)
             self.update_tab_progress_bar.setRange(0, 0)
-            self.lbl_update_progress_status.setText("Скачивание обновления с GitHub Releases...")
+            ver_suffix = f" v{ver}" if ver else ""
+            self.lbl_update_progress_status.setText(f"Скачивание версии{ver_suffix} с GitHub Releases...")
             self.btn_install_update.setEnabled(False)
+            if hasattr(self, "btn_install_selected_version"):
+                self.btn_install_selected_version.setEnabled(False)
 
         self._update_progress_dialog = QProgressDialog("Скачивание обновления...", None, 0, 0, self)
         self._update_progress_dialog.setWindowTitle("Обновление")
@@ -4012,21 +4823,29 @@ class MainWindow(QMainWindow):
             self._update_progress_dialog.close()
             self._update_progress_dialog = None
 
+        self._update_download_worker = None
+
         if hasattr(self, "update_tab_progress_box"):
             self.update_tab_progress_bar.setRange(0, 100)
             self.update_tab_progress_bar.setValue(100)
             self.lbl_update_progress_status.setText("Загрузка завершена (100%). Готово к установке!")
-            self.btn_install_update.setEnabled(True)
+            self.btn_install_update.setEnabled(bool(self._update_info and self._update_info.get("update_available")))
+            if hasattr(self, "btn_install_selected_version"):
+                has_sel_url = bool(
+                    self._selected_release_info
+                    and str(self._selected_release_info.get("download_url") or "").strip()
+                )
+                self.btn_install_selected_version.setEnabled(has_sel_url)
 
-        self._update_download_worker = None
         downloaded_path = Path(path_str)
+        ver = str(info.get("version") or "").lstrip("vV")
 
         reply = QMessageBox.question(
             self,
-            "Обновление скачано",
-            f"Версия v{info['version']} успешно скачана.\n\n"
-            "Сейчас программа закроется, заменит текущий EXE и автоматически запустится заново.\n\n"
-            "Применить обновление сейчас?",
+            "Версия скачана",
+            f"Версия v{ver} успешно скачана.\n\n"
+            "Сейчас программа закроется, заменит текущий EXE (с резервной копией .previous) и автоматически запустится заново.\n\n"
+            "Применить установку сейчас?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -4038,12 +4857,19 @@ class MainWindow(QMainWindow):
             self._update_progress_dialog.close()
             self._update_progress_dialog = None
 
+        self._update_download_worker = None
+
         if hasattr(self, "update_tab_progress_box"):
             self.update_tab_progress_box.setVisible(False)
             if self._update_info and self._update_info.get("update_available"):
                 self.btn_install_update.setEnabled(True)
+            if hasattr(self, "btn_install_selected_version"):
+                has_sel_url = bool(
+                    self._selected_release_info
+                    and str(self._selected_release_info.get("download_url") or "").strip()
+                )
+                self.btn_install_selected_version.setEnabled(has_sel_url)
 
-        self._update_download_worker = None
         QMessageBox.warning(
             self,
             "Обновление",
@@ -4056,11 +4882,19 @@ class MainWindow(QMainWindow):
 
         try:
             target_exe = Path(sys.executable)
-            script_path = create_windows_update_script(
-                downloaded_path,
-                target_exe,
-                os.getpid(),
-            )
+            try:
+                script_path = create_windows_update_script(
+                    downloaded_path,
+                    target_exe,
+                    os.getpid(),
+                    parent_pid_to_wait=os.getppid(),
+                )
+            except TypeError:
+                script_path = create_windows_update_script(
+                    downloaded_path,
+                    target_exe,
+                    os.getpid(),
+                )
             launch_windows_update_script(script_path, target_exe)
         except Exception as exc:
             QMessageBox.critical(
@@ -4071,7 +4905,10 @@ class MainWindow(QMainWindow):
             return
 
         self._skip_unsaved_prompt = True
-        QApplication.instance().quit()
+        self.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
 
     def _confirm_close(self) -> bool:
         """Подтвердить выход, если есть несохраненные данные."""

@@ -7,7 +7,7 @@ NeuroWings - Масштабируемый графический вид (v2.2.0)
 from PyQt5.QtWidgets import (
     QGraphicsView, QGraphicsRectItem, QMenu, QToolButton, QWidget
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QRectF
+from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QRectF, QEvent
 from PyQt5.QtGui import QPainter, QPen, QBrush, QColor, QCursor, QPixmap
 
 from ..core.data_models import EditMode
@@ -129,7 +129,7 @@ class ZoomableGraphicsView(QGraphicsView):
 
     def _is_split_mode(self) -> bool:
         split_mode = getattr(EditMode, "SPLIT", None)
-        return split_mode is not None and self.edit_mode == split_mode
+        return split_mode is not None and getattr(self, "edit_mode", None) == split_mode
 
     def _create_draft_rect(self, is_split: bool) -> QGraphicsRectItem:
         rect_item = QGraphicsRectItem()
@@ -167,54 +167,121 @@ class ZoomableGraphicsView(QGraphicsView):
             except RuntimeError:
                 pass
 
+    def _find_context_target(self, pos):
+        """Найти приоритетный элемент под экранной точкой pos для контекстного меню.
+
+        Приоритет:
+        1) PointItem с source_type == 'temp_add' (временные точки режима ADD);
+        2) обычный PointItem с global_idx >= 0;
+        3) SplitRegionItem (в режиме EditMode.SPLIT);
+        4) BBoxItem.
+        """
+        raw_items = self.items(pos)
+        temp_point = None
+        normal_point = None
+        split_item = None
+        bbox_item = None
+        is_split = self._is_split_mode()
+
+        for raw in raw_items:
+            if raw is None:
+                continue
+
+            pt = None
+            if isinstance(raw, PointItem):
+                pt = raw
+            elif isinstance(raw.parentItem(), PointItem):
+                pt = raw.parentItem()
+
+            if pt is not None and pt.isVisible():
+                if getattr(pt, 'source_type', '') == 'temp_add':
+                    if temp_point is None:
+                        temp_point = pt
+                elif pt.global_idx >= 0:
+                    if normal_point is None:
+                        normal_point = pt
+
+            if is_split and split_item is None:
+                sp = _find_split_region_item(raw)
+                if sp is not None and sp.isVisible():
+                    split_item = sp
+
+            if bbox_item is None:
+                bb = None
+                if isinstance(raw, BBoxItem):
+                    bb = raw
+                elif isinstance(raw.parentItem(), BBoxItem):
+                    bb = raw.parentItem()
+                if bb is not None and bb.isVisible():
+                    bbox_item = bb
+
+        if temp_point is not None:
+            return temp_point
+        if normal_point is not None:
+            return normal_point
+        if split_item is not None:
+            return split_item
+        if bbox_item is not None:
+            return bbox_item
+        return None
+
     def _show_context_menu(self, pos):
-        """Показать контекстное меню"""
-        split_item = self._find_split_region_at(pos) if self._is_split_mode() else None
-        item = self.itemAt(pos)
-        if split_item is None:
-            split_item = _find_split_region_item(item)
-        if split_item is None:
-            if item is not None and isinstance(item.parentItem(), PointItem):
-                item = item.parentItem()
-            elif item is not None and isinstance(item.parentItem(), BBoxItem):
-                item = item.parentItem()
+        """Показать контекстное меню с приоритетом временных точек temp_add."""
+        item = self._find_context_target(pos)
+        if item is None:
+            return
 
         menu = QMenu(self)
 
-        if split_item is not None:
-            idx = split_item.region_idx
+        if isinstance(item, PointItem) and getattr(item, 'source_type', '') == 'temp_add':
+            wing_idx = item.wing_idx
+            point_idx = item.point_idx
+            act_delete = menu.addAction(f"🗑 Удалить поставленную точку №{point_idx + 1}")
+            act_delete.triggered.connect(
+                lambda _checked=False, w=wing_idx, p=point_idx: self.point_delete_requested.emit(w, p)
+            )
+            menu.addSeparator()
+            act_cancel = menu.addAction("❌ Отменить добавление нового крыла")
+            act_cancel.triggered.connect(
+                lambda _checked=False, w=wing_idx: self.bbox_delete_requested.emit(w)
+            )
+        elif isinstance(item, PointItem) and item.global_idx >= 0:
+            wing_idx = item.wing_idx
+            point_idx = item.point_idx
+            act_reset = menu.addAction(f"🔄 Сбросить точки крыла №{wing_idx + 1} (к нейросети/TPS)")
+            act_reset.triggered.connect(
+                lambda _checked=False, w=wing_idx: self.wing_reset_requested.emit(w)
+            )
+            menu.addSeparator()
+            act_delete = menu.addAction(f"🗑 Удалить точку №{point_idx + 1}")
+            act_delete.triggered.connect(
+                lambda _checked=False, w=wing_idx, p=point_idx: self.point_delete_requested.emit(w, p)
+            )
+            act_del_wing = menu.addAction(f"🗑 Удалить всё крыло №{wing_idx + 1}")
+            act_del_wing.triggered.connect(
+                lambda _checked=False, w=wing_idx: self.bbox_delete_requested.emit(w)
+            )
+        elif isinstance(item, SplitRegionItem):
+            idx = item.region_idx
             act_rename = menu.addAction(f"✏ Переименовать семью (область №{idx + 1})...")
             act_rename.triggered.connect(
-                lambda: self.split_region_rename_requested.emit(idx)
+                lambda _checked=False, r=idx: self.split_region_rename_requested.emit(r)
             )
             menu.addSeparator()
             act_delete = menu.addAction(f"🗑 Удалить область №{idx + 1}")
             act_delete.triggered.connect(
-                lambda: self.split_region_delete_requested.emit(idx)
-            )
-        elif isinstance(item, PointItem) and item.global_idx >= 0:
-            act_reset = menu.addAction(f"🔄 Сбросить точки крыла №{item.wing_idx + 1} (к нейросети/TPS)")
-            act_reset.triggered.connect(
-                lambda: self.wing_reset_requested.emit(item.wing_idx)
-            )
-            menu.addSeparator()
-            act_delete = menu.addAction(f"🗑 Удалить точку №{item.point_idx + 1}")
-            act_delete.triggered.connect(
-                lambda: self.point_delete_requested.emit(item.wing_idx, item.point_idx)
-            )
-            act_del_wing = menu.addAction(f"🗑 Удалить всё крыло №{item.wing_idx + 1}")
-            act_del_wing.triggered.connect(
-                lambda: self.bbox_delete_requested.emit(item.wing_idx)
+                lambda _checked=False, r=idx: self.split_region_delete_requested.emit(r)
             )
         elif isinstance(item, BBoxItem):
-            act_rec = menu.addAction(f"⚡ Распознать 8 точек в рамке (Крыло №{item.wing_idx + 1})")
+            wing_idx = item.wing_idx
+            act_rec = menu.addAction(f"⚡ Распознать 8 точек в рамке (Крыло №{wing_idx + 1})")
             act_rec.triggered.connect(
-                lambda: self.bbox_recognize_requested.emit(item.wing_idx)
+                lambda _checked=False, w=wing_idx: self.bbox_recognize_requested.emit(w)
             )
             menu.addSeparator()
             act_delete = menu.addAction("🗑 Удалить рамку и крыло")
             act_delete.triggered.connect(
-                lambda: self.bbox_delete_requested.emit(item.wing_idx)
+                lambda _checked=False, w=wing_idx: self.bbox_delete_requested.emit(w)
             )
         else:
             return
@@ -389,9 +456,44 @@ class ZoomableGraphicsView(QGraphicsView):
 
         return False
 
+    def _selected_split_region_indices(self):
+        """Вернуть отсортированные по убыванию индексы выделенных видимых SplitRegionItem."""
+        scene = self.scene()
+        if scene is None:
+            return []
+        indices = set()
+        for it in scene.selectedItems():
+            sp = _find_split_region_item(it)
+            if sp is not None and sp.isVisible():
+                indices.add(int(sp.region_idx))
+        return sorted(indices, reverse=True)
+
+    def event(self, ev):
+        if (
+            ev.type() == QEvent.ShortcutOverride
+            and self._is_split_mode()
+            and ev.key() in (Qt.Key_Delete, Qt.Key_Backspace)
+            and self._selected_split_region_indices()
+        ):
+            ev.accept()
+            return True
+        return super().event(ev)
+
     def keyPressEvent(self, event):
         key = event.key()
         speed = 50
+
+        # Delete / Backspace в режиме SPLIT - удалить выделенные области разбиения
+        if self._is_split_mode() and key in (Qt.Key_Delete, Qt.Key_Backspace):
+            if event.isAutoRepeat():
+                event.accept()
+                return
+            selected_indices = self._selected_split_region_indices()
+            if selected_indices:
+                for region_idx in selected_indices:
+                    self.split_region_delete_requested.emit(region_idx)
+                event.accept()
+                return
 
         # Space/Enter = «клик» под курсором (режимы ADD, BBOX и SPLIT)
         if key in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):

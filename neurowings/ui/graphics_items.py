@@ -41,20 +41,33 @@ class PointItem(QGraphicsEllipseItem):
         self.is_problem = is_problem
         self.source_type = source_type
 
-        self.point_color = COLOR_PROBLEM if is_problem else (color or COLOR_NORMAL)
+        if is_problem:
+            self.point_color = COLOR_PROBLEM
+        elif color is not None:
+            self.point_color = color
+        elif source_type == 'temp_add':
+            self.point_color = QColor(255, 165, 0)
+        else:
+            self.point_color = COLOR_NORMAL
 
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsEllipseItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsEllipseItem.ItemIsMovable, False)
         self.setCursor(Qt.PointingHandCursor)
-        self.setZValue(200 if source_type == 'active' else 100)
+        if source_type == 'temp_add':
+            self.setZValue(210)
+        elif source_type == 'active':
+            self.setZValue(200)
+        else:
+            self.setZValue(100)
         self.setAcceptedMouseButtons(Qt.LeftButton | Qt.RightButton)
 
         self.update_style()
 
         # Подпись точки - ВСЕГДА локальный номер точки на крыле (1..8)!
-        # Для дополнительных оверлейных точек (global_idx < 0) номер не показываем.
-        if global_idx >= 0:
+        # Для дополнительных оверлейных точек (global_idx < 0) номер не показываем,
+        # кроме временных точек temp_add, для которых номер нужен всегда.
+        if global_idx >= 0 or source_type == 'temp_add':
             local_num = (point_idx + 1) if 0 <= point_idx < 8 else (global_idx % 8 + 1)
             self.label = QGraphicsSimpleTextItem(str(local_num), self)
             text_color = QColor(220, 60, 0) if is_problem else QColor(0, 40, 200)
@@ -67,6 +80,9 @@ class PointItem(QGraphicsEllipseItem):
             self.label.setZValue(101)
         else:
             self.label = None
+
+        if source_type == 'temp_add':
+            self.setToolTip(f"Поставленная точка №{self.point_idx + 1} (ПКМ - удалить)")
 
     def boundingRect(self) -> QRectF:
         """Расширенный прямоугольник для надёжного попадания курсором мыши на больших сканах."""
@@ -84,6 +100,18 @@ class PointItem(QGraphicsEllipseItem):
         """Обновить номер точки"""
         if self.label:
             self.label.setText(str(new_number))
+
+    def update_indices(self, wing_idx: int, point_idx: int, global_idx: int):
+        """Обновить индексы точки (wing_idx, point_idx, global_idx) и подпись номера на крыле."""
+        self.wing_idx = int(wing_idx)
+        self.point_idx = int(point_idx)
+        self.global_idx = int(global_idx)
+        if self.label is not None:
+            self.label.setText(str(self.point_idx + 1))
+            br = self.label.boundingRect()
+            self.label.setPos(self.radius + 2, -br.height() * 0.85)
+        if self.source_type == 'temp_add':
+            self.setToolTip(f"Поставленная точка №{self.point_idx + 1} (ПКМ - удалить)")
 
     def update_style(self):
         """Обновить стиль точки (при радиусе 1 px диаметр строго 2 px без утолщающей обводки)"""
@@ -362,6 +390,7 @@ class SplitRegionItem(QGraphicsRectItem):
         clean_name = (name or "").strip()
         self.region_name = clean_name if clean_name else f"Семья_{self.region_idx + 1}"
 
+        self._is_hovered = False
         self.setPen(self._make_pen(QColor(0, 145, 234), 3))
         self.setBrush(QBrush(QColor(0, 145, 234, 28)))
         self.setZValue(250)
@@ -480,7 +509,22 @@ class SplitRegionItem(QGraphicsRectItem):
                         best_pos = pos
         return best_pos
 
+    def _update_style(self):
+        """Обновить стиль рамки и заливки с учётом выделения и наведения."""
+        if self.isSelected():
+            self.setPen(self._make_pen(QColor(255, 140, 0), 4))
+            self.setBrush(QBrush(QColor(0, 145, 234, 52)))
+        elif getattr(self, '_is_hovered', False):
+            self.setPen(self._make_pen(QColor(0, 180, 255), 4))
+            self.setBrush(QBrush(QColor(0, 145, 234, 36)))
+        else:
+            self.setPen(self._make_pen(QColor(0, 145, 234), 3))
+            self.setBrush(QBrush(QColor(0, 145, 234, 28)))
+
     def _begin_resize(self, handle_pos: str, scene_pos):
+        if self.scene() is not None and not self.isSelected():
+            self.scene().clearSelection()
+            self.setSelected(True)
         self._press_scene_rect = self.mapRectToScene(self.rect())
         self._resizing = True
         self._resize_handle = handle_pos
@@ -582,10 +626,17 @@ class SplitRegionItem(QGraphicsRectItem):
             return
         super().mouseDoubleClickEvent(event)
 
+    def itemChange(self, change, value):
+        if change == QGraphicsRectItem.ItemSelectedHasChanged:
+            self._update_style()
+        return super().itemChange(change, value)
+
     def hoverEnterEvent(self, event):
-        self.setPen(self._make_pen(QColor(0, 180, 255), 4))
+        self._is_hovered = True
+        self._update_style()
         super().hoverEnterEvent(event)
 
     def hoverLeaveEvent(self, event):
-        self.setPen(self._make_pen(QColor(0, 145, 234), 3))
+        self._is_hovered = False
+        self._update_style()
         super().hoverLeaveEvent(event)
