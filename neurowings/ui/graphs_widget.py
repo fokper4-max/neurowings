@@ -26,6 +26,7 @@ from PyQt5.QtGui import QPixmap
 from ..core.constants import (
     BREEDS, CLASSIC_BREEDS, BREED_NAMES_RU, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
 )
+from ..core.breed_standards import get_active_primary_breeds
 from ..core.calculations import (
     identify_breed,
     calculate_breed_distance,
@@ -457,36 +458,37 @@ class GraphsWidget(QWidget):
 
         # --- График 1 (0, 0): 1. Фактическое и прогнозное распределение пчел по породам ---
         ax_g1.set_facecolor('#ffffff')
-        actual_counts = {b: 0 for b in CLASSIC_BREEDS}
+        active_primary = get_active_primary_breeds()
+        actual_counts = {b: 0 for b in active_primary}
         for i in range(n_pts):
             found, _ = identify_breed(float(ci_arr[i]), float(dsa_arr[i]), float(hi_arr[i]))
-            for b in CLASSIC_BREEDS:
+            for b in active_primary:
                 if b in found:
                     actual_counts[b] += 1
 
         sum_actual = sum(actual_counts.values())
         if sum_actual > 0:
-            actual_shares = {b: 100.0 * actual_counts[b] / sum_actual for b in CLASSIC_BREEDS}
+            actual_shares = {b: 100.0 * actual_counts[b] / sum_actual for b in active_primary}
         else:
-            actual_shares = {b: 0.0 for b in CLASSIC_BREEDS}
+            actual_shares = {b: 0.0 for b in active_primary}
 
         probs_raw = {
             b: calculate_breed_probability(list(ci_arr), list(dsa_arr), list(hi_arr), b)
-            for b in CLASSIC_BREEDS
+            for b in active_primary
         }
         sum_probs = sum(probs_raw.values())
         if sum_probs > 1e-9:
-            pred_shares = {b: 100.0 * probs_raw[b] / sum_probs for b in CLASSIC_BREEDS}
+            pred_shares = {b: 100.0 * probs_raw[b] / sum_probs for b in active_primary}
         else:
             pred_shares = dict(actual_shares)
 
         x_bars = [0, 1]
         bottom_act = 0.0
         bottom_pred = 0.0
-        for b in CLASSIC_BREEDS:
+        for b in active_primary:
             val_act = actual_shares[b]
             val_pred = pred_shares[b]
-            b_col = KARTASHOV_BREED_COLORS[b]
+            b_col = KARTASHOV_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, '#6c757d'))
             b_label = f"{BREED_SHORT_NAMES_RU.get(b, b)}\n({b})"
             ax_g1.bar(
                 0, val_act, bottom=bottom_act, width=0.42,
@@ -542,13 +544,15 @@ class GraphsWidget(QWidget):
 
         def _draw_2d_subplot(ax, x_key: str, y_key: str, title: str):
             ax.set_facecolor('#ffffff')
-            # Штриховые контуры 4 классических пород (без заливки)
-            for b in CLASSIC_BREEDS:
+            # Штриховые контуры активных основных пород (без заливки)
+            for b in active_primary:
+                if b not in BREEDS:
+                    continue
                 bx0, bx1 = BREEDS[b][x_key]
                 by0, by1 = BREEDS[b][y_key]
                 rect_b = Rectangle(
                     (bx0, by0), bx1 - bx0, by1 - by0,
-                    facecolor='none', edgecolor=KARTASHOV_BREED_COLORS[b],
+                    facecolor='none', edgecolor=KARTASHOV_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, '#6c757d')),
                     linestyle='--', linewidth=2.2, label=b, zorder=3
                 )
                 ax.add_patch(rect_b)
@@ -822,13 +826,17 @@ class GraphsWidget(QWidget):
         mean_dsa = float(np.mean(dsa_values[:n_pts]))
         mean_hi = float(np.mean(hi_values[:n_pts]))
 
-        classic_best = max(
-            CLASSIC_BREEDS,
-            key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b))
-        )
-        if counts.get(classic_best, 0) > 0:
-            return classic_best
+        active_primary = get_active_primary_breeds()
+        if active_primary:
+            classic_best = max(
+                active_primary,
+                key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b))
+            )
+            if counts.get(classic_best, 0) > 0:
+                return classic_best
 
+        if not BREEDS:
+            return "Carnica"
         all_best = max(
             BREEDS.keys(),
             key=lambda b: (counts.get(b, 0), -calculate_breed_distance(mean_ci, mean_dsa, mean_hi, b))
@@ -1228,12 +1236,13 @@ class GraphsWidget(QWidget):
         hi_list = [float(v) for v in hi_values[:n_pts]]
         render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
 
-        # 1. Фактический состав образца по классическим породам + «Вне стандарта / помесь»
-        actual_counts: Dict[str, int] = {b: 0 for b in CLASSIC_BREEDS}
+        # 1. Фактический состав образца по основным породам + «Вне стандарта / помесь»
+        active_primary = get_active_primary_breeds()
+        actual_counts: Dict[str, int] = {b: 0 for b in active_primary}
         other_count = 0
         for i in range(n_pts):
             found, _ = identify_breed(ci_list[i], dsa_list[i], hi_list[i])
-            classic_hits = [b for b in CLASSIC_BREEDS if b in found]
+            classic_hits = [b for b in active_primary if b in found]
             if classic_hits:
                 for b in classic_hits:
                     actual_counts[b] += 1
@@ -1243,14 +1252,14 @@ class GraphsWidget(QWidget):
         total_actual = sum(actual_counts.values()) + other_count
         left_entries: List[Tuple[str, str, float, str]] = []
         if total_actual > 0:
-            for b in CLASSIC_BREEDS:
+            for b in active_primary:
                 pct = 100.0 * actual_counts[b] / total_actual
                 if pct > 0.01:
                     left_entries.append((
                         b,
                         BREED_NAMES_RU.get(b, b),
                         pct,
-                        PIE_BREED_COLORS[b],
+                        PIE_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, "#6c757d")),
                     ))
             if other_count > 0:
                 pct_other = 100.0 * other_count / total_actual
@@ -1265,21 +1274,21 @@ class GraphsWidget(QWidget):
 
         # 2. Вероятностный состав семьи по calculate_breed_probability (нормированный к 100%, защита от нулевой суммы)
         probs_raw: Dict[str, float] = {}
-        for b in CLASSIC_BREEDS:
+        for b in active_primary:
             val = calculate_breed_probability(ci_list, dsa_list, hi_list, b)
             probs_raw[b] = float(val) if (val is not None and math.isfinite(float(val)) and float(val) > 0.0) else 0.0
 
         sum_probs = sum(probs_raw.values())
         right_entries: List[Tuple[str, str, float, str]] = []
         if sum_probs > 1e-9:
-            for b in CLASSIC_BREEDS:
+            for b in active_primary:
                 pct = 100.0 * probs_raw[b] / sum_probs
                 if pct > 0.01:
                     right_entries.append((
                         b,
                         BREED_NAMES_RU.get(b, b),
                         pct,
-                        PIE_BREED_COLORS[b],
+                        PIE_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, "#6c757d")),
                     ))
         if not right_entries:
             right_entries.append((

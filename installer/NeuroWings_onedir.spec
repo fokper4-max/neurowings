@@ -104,6 +104,8 @@ hiddenimports = [
     'neurowings.batch_cli',
     'neurowings.core.aek_io',
     'neurowings.core.ai_interpreter',
+    'neurowings.core.breed_standards',
+    'neurowings.ui.breed_standards_dialog',
     # PyTorch зависимости
     'torch.nn',
     'torch.nn.functional',

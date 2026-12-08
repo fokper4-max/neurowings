@@ -65,6 +65,7 @@ from ..core.aek_io import (
     save_aek_from_wings,
 )
 from ..core.pdf_passport import generate_pdf_passport
+from ..core.breed_standards import load_custom_breed_standards
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
@@ -462,6 +463,8 @@ class MainWindow(QMainWindow):
         self.current_image: Optional[ImageData] = None
         self.current_folder: Optional[Path] = None
         self.target_breed: str = "auto"
+        self._merged_queen_number: str = ""
+        load_custom_breed_standards()
         self._calc_prefs_path = Path.home() / ".neurowings_calc_prefs.json"
         self.breed_score_mode: str = self._load_breed_score_mode()
 
@@ -787,6 +790,10 @@ class MainWindow(QMainWindow):
             self.analysis_widget.merged_name_changed.connect(self._on_merged_name_changed)
         if hasattr(self.analysis_widget, "breed_score_mode_changed"):
             self.analysis_widget.breed_score_mode_changed.connect(self._on_breed_score_mode_changed)
+        if hasattr(self.analysis_widget, "open_breed_standards_requested"):
+            self.analysis_widget.open_breed_standards_requested.connect(self._show_breed_standards)
+        if hasattr(self.analysis_widget, "queen_number_changed"):
+            self.analysis_widget.queen_number_changed.connect(self._on_queen_number_changed)
         self.analysis_widget.set_breed_score_mode(self.breed_score_mode, refresh=False)
         self.analysis_widget.save_tps_callback = self._save_tps
         self.tab_widget.addTab(self.analysis_widget, "📊 Анализ результатов")
@@ -1080,6 +1087,7 @@ class MainWindow(QMainWindow):
         self.act_expert_mode.setChecked(False)
         self.act_expert_mode.toggled.connect(self._toggle_expert_mode)
         view_menu.addAction(self.act_expert_mode)
+        view_menu.addAction("📚 Эталоны пород (просмотр и редактирование)...", self._show_breed_standards)
         view_menu.addAction("🤖 ИИ-расшифровка (настройки)...", self._show_gpt_settings)
 
         help_menu = menubar.addMenu("Справка")
@@ -1442,6 +1450,40 @@ class MainWindow(QMainWindow):
             )
         except Exception:
             pass
+
+    def _on_queen_number_changed(self, queen_num: str):
+        cleaned = (queen_num or "").strip()
+        if self.single_wing_mode:
+            self._merged_queen_number = cleaned
+            if hasattr(self, "interpretation_widget") and isinstance(
+                getattr(self.interpretation_widget, "aggregate_meta", None), dict
+            ):
+                self.interpretation_widget.aggregate_meta["queen_number"] = cleaned
+        elif self.current_image is not None:
+            self.current_image.queen_number = cleaned
+
+    def _show_breed_standards(self):
+        """Открыть справочник и редактор эталонов пород с пересчётом всех вкладок."""
+        from .breed_standards_dialog import BreedStandardsDialog
+
+        dlg = BreedStandardsDialog(self)
+        if dlg.exec_() == QDialog.Accepted and dlg.did_change:
+            for img in self.images.values():
+                if img and img.wings:
+                    if hasattr(img, "reidentify_all_wings"):
+                        img.reidentify_all_wings()
+                    else:
+                        img.analyze_all_wings()
+            if hasattr(self, "interpretation_widget") and hasattr(self.interpretation_widget, "refresh_breed_combo"):
+                self.interpretation_widget.refresh_breed_combo()
+                self.target_breed = self.interpretation_widget.target_breed
+                self.analysis_widget.target_breed = self.target_breed
+            self._update_wings_list()
+            self._update_display()
+            self._update_analysis_widget()
+            self._update_batch_widget()
+            self._update_interpretation_widgets()
+            self.statusBar().showMessage("✅ Эталоны пород обновлены - все пробы пересчитаны", 4500)
 
     def _on_breed_score_mode_changed(self, mode: str):
         norm = normalize_breed_score_mode(mode)
@@ -4580,6 +4622,7 @@ class MainWindow(QMainWindow):
         meta = {
             "sample_name": sample_name,
             "auto_sample_name": auto_sample_name,
+            "queen_number": getattr(self, "_merged_queen_number", ""),
             "source_paths": source_paths,
             "source_files": [p.name for p in source_paths],
             "wing_sources": wing_sources,

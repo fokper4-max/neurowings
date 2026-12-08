@@ -3396,5 +3396,149 @@ class Regression(unittest.TestCase):
     finally:
      win2.close()
 
+ def test_breed_standards_editor_wing_deviation_queen_number_and_pdf_dsa_hi(self):
+  """Редактор эталонов пород, подсказка отклонения крыла (HI -0.001), поле № матки и 3-я карта DsA/HI в PDF."""
+  from unittest.mock import patch
+  import openpyxl
+  from neurowings.core import (
+   BREEDS,
+   BREED_NAMES_RU,
+   analyze_colony,
+   get_all_breed_entries,
+   apply_breed_entries,
+   reset_breed_standards_to_defaults,
+   load_custom_breed_standards,
+   explain_wing_out_of_standard,
+  )
+  from neurowings.core.pdf_passport import generate_pdf_passport
+  from neurowings.ui.analysis_widget import AnalysisWidget
+  from neurowings.ui.breed_standards_dialog import BreedStandardsDialog
+  from neurowings.ui.graphs_widget import GraphsWidget
+
+  with tempfile.TemporaryDirectory() as t:
+   tmp_home = Path(t)
+   with patch.object(Path, "home", return_value=tmp_home):
+    try:
+     # 1. Точная диагностика крыла вне стандарта (как крыло 26 с HI=0.922 при норме 0.923)
+     info_w26 = explain_wing_out_of_standard(3.282, 0.712, 0.922, preferred_breed="Carnica")
+     self.assertEqual(info_w26["breed_key"], "Carnica")
+     self.assertEqual(info_w26["missed_indices"], ["HI"])
+     self.assertIn("HI", info_w26["short_reason"])
+     self.assertIn("0.922", info_w26["short_reason"])
+     self.assertIn("0.923", info_w26["short_reason"])
+     self.assertIn("-0.001", info_w26["short_reason"])
+
+     # 2. Редактирование эталонов: добавление своей породы, правка порога и отключение классической
+     entries = get_all_breed_entries()
+     self.assertEqual(len(entries), 6)
+     for e in entries:
+      if e["key"] == "Carnica":
+       e["hi"] = [0.920, 1.420]
+      if e["key"] == "Mellifera":
+       e["enabled"] = False
+     entries.append({
+      "key": "",
+      "name_ru": "Бакфаст линия B42",
+      "short_ru": "Бакфаст B42",
+      "color": "#d6336c",
+      "ci": [2.20, 3.40],
+      "dsa": [1.00, 7.00],
+      "hi": [0.910, 1.150],
+      "enabled": True,
+      "builtin": False,
+     })
+     saved = apply_breed_entries(entries, save=True)
+     self.assertNotIn("Mellifera", BREEDS)
+     self.assertAlmostEqual(BREEDS["Carnica"]["HI"][0], 0.920, places=3)
+     custom_keys = [e["key"] for e in saved if not e["builtin"]]
+     self.assertEqual(len(custom_keys), 1)
+     self.assertIn(custom_keys[0], BREEDS)
+     self.assertIn(custom_keys[0], BREED_NAMES_RU)
+     self.assertTrue((tmp_home / ".neurowings_breeds.json").exists())
+
+     # Проверяем пересчёт крыла 26 и графиков при отключённой Mellifera (без KeyError!)
+     wings_sample = [
+      self._make_geometric_wing(2.85 + (i % 4) * 0.05, 4.2 + (i % 3) * 0.3, 1.02)
+      for i in range(12)
+     ]
+     w26 = self._make_geometric_wing(3.282, 0.712, 0.922)
+     img = ImageData(
+      path=tmp_home / "probe21.aek",
+      wings=wings_sample + [w26],
+      source_format="aek",
+      queen_number="21-2026",
+     )
+     img.reidentify_all_wings()
+     # При пороге Carnica HI=0.920 крыло 26 теперь проходит!
+     self.assertTrue(w26.analysis.is_identified)
+     self.assertIn("Carnica", w26.analysis.breeds)
+
+     res_custom = analyze_colony(img, reanalyze_wings=False)
+     self.assertGreater(res_custom.identified, 0)
+
+     # Проверяем, что GraphsWidget не падает при отключённой классической породе
+     gw = GraphsWidget()
+     try:
+      gw.update_graphs(
+       res_custom.ci.values, res_custom.dsa.values, res_custom.hi.values, res_custom.wing_numbers_valid
+      )
+      app.processEvents()
+     finally:
+      gw.close()
+
+     # Перезагрузка с диска сохраняет правки
+     loaded = load_custom_breed_standards()
+     self.assertNotIn("Mellifera", BREEDS)
+     self.assertEqual(len(loaded), 7)
+
+     # Сброс к стандартам Карташова
+     reset_breed_standards_to_defaults(save=True)
+     self.assertIn("Mellifera", BREEDS)
+     self.assertAlmostEqual(BREEDS["Carnica"]["HI"][0], 0.923, places=3)
+     self.assertFalse((tmp_home / ".neurowings_breeds.json").exists())
+
+     # 3. После сброса крыло 26 снова вне стандарта -> в AnalysisWidget показана причина + поле № матки + Excel + PDF
+     img.reidentify_all_wings()
+     self.assertFalse(w26.analysis.is_identified)
+     aw = AnalysisWidget()
+     try:
+      aw.update_statistics(img)
+      app.processEvents()
+      self.assertEqual(aw.queen_number_edit.text(), "21-2026")
+      row_last = aw.results_table.rowCount() - 1
+      breed_cell = aw.results_table.item(row_last, 5)
+      hi_cell = aw.results_table.item(row_last, 4)
+      self.assertIn("HI", breed_cell.text())
+      self.assertIn("-0.001", breed_cell.text())
+      self.assertTrue(hi_cell.font().bold())
+      self.assertIn("0.923", hi_cell.toolTip())
+
+      # Excel содержит строку «Номер матки»
+      xlsx_path = tmp_home / "probe21.xlsx"
+      aw._do_export(str(xlsx_path))
+      wb = openpyxl.load_workbook(xlsx_path)
+      ws = wb["Анализ"]
+      flat_vals = [str(ws.cell(r, c).value or "") for r in range(1, ws.max_row + 1) for c in range(1, 4)]
+      self.assertIn("Номер матки:", flat_vals)
+      self.assertIn("21-2026", flat_vals)
+     finally:
+      aw.close()
+
+     # 4. Диалог редактора эталонов открывается и добавляет строку
+     dlg = BreedStandardsDialog()
+     try:
+      self.assertEqual(dlg.table.rowCount(), 6)
+      dlg._on_add_breed()
+      self.assertEqual(dlg.table.rowCount(), 7)
+     finally:
+      dlg.close()
+
+     # 5. PDF-Паспорт с № матки и тремя 2D-картами (включая DsA ↔ HI)
+     pdf_path = tmp_home / "probe21_passport.pdf"
+     generate_pdf_passport(img, pdf_path, sample_name="Проба 21", queen_number="21-2026")
+     self.assertTrue(pdf_path.exists() and pdf_path.stat().st_size > 5000)
+    finally:
+     reset_breed_standards_to_defaults(save=False)
+
 if __name__=='__main__':
  unittest.main()

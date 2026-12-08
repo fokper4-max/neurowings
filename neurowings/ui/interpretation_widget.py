@@ -138,24 +138,24 @@ def _call_generate_pdf_passport(
     target_breed,
     analysis_result,
     subtitle: Optional[str] = None,
+    queen_number: Optional[str] = None,
 ):
-    """Вызвать generate_pdf_passport с поддержкой опционального аргумента subtitle."""
+    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle и queen_number."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
         "analysis_result": analysis_result,
     }
-    if subtitle:
-        try:
-            params = inspect.signature(generate_pdf_passport).parameters
-            accepts_subtitle = (
-                "subtitle" in params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            )
-        except (TypeError, ValueError):
-            accepts_subtitle = True
-        if accepts_subtitle:
-            kwargs["subtitle"] = subtitle
+    try:
+        params = inspect.signature(generate_pdf_passport).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+    if subtitle and (has_var_kw or "subtitle" in params):
+        kwargs["subtitle"] = subtitle
+    if queen_number and (has_var_kw or "queen_number" in params):
+        kwargs["queen_number"] = queen_number
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -937,6 +937,27 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             self.breed_combo.blockSignals(False)
         self.target_breed = breed_key or "auto"
 
+    def refresh_breed_combo(self):
+        """Перечитать список пород в выпадающем меню после редактирования эталонов."""
+        if not hasattr(self, "breed_combo"):
+            return
+        prev = self.breed_combo.currentData() or self.target_breed or "auto"
+        self.breed_combo.blockSignals(True)
+        try:
+            self.breed_combo.clear()
+            self.breed_combo.addItem("Авто (по преобладающей породе)", "auto")
+            for b_key, b_name_ru in BREED_NAMES_RU.items():
+                self.breed_combo.addItem(b_name_ru, b_key)
+            idx = self.breed_combo.findData(prev)
+            if idx >= 0:
+                self.breed_combo.setCurrentIndex(idx)
+                self.target_breed = prev
+            else:
+                self.breed_combo.setCurrentIndex(0)
+                self.target_breed = "auto"
+        finally:
+            self.breed_combo.blockSignals(False)
+
     def set_merged_sample_name(self, name: str):
         """Обновить название объединённой семьи в метаданных (для бейджа и PDF-Паспорта)."""
         cleaned = (name or "").strip()
@@ -1263,6 +1284,11 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         if not path:
             return
         try:
+            queen_num = ""
+            if isinstance(self._current_data, ImageData):
+                queen_num = str(getattr(self._current_data, "queen_number", "") or "").strip()
+            elif isinstance(self.aggregate_meta, dict):
+                queen_num = str(self.aggregate_meta.get("queen_number") or "").strip()
             _call_generate_pdf_passport(
                 self._current_data,
                 path,
@@ -1270,6 +1296,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
                 target_breed=self.target_breed,
                 analysis_result=self._last_result,
                 subtitle=subtitle,
+                queen_number=queen_num,
             )
             QMessageBox.information(
                 self, "PDF-Паспорт готов", f"PDF-Паспорт успешно сохранён:\n{path}"

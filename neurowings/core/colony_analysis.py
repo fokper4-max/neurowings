@@ -20,6 +20,7 @@ import numpy as np
 from .constants import (
     BREEDS, CLASSIC_BREEDS, BREED_NAMES_RU, format_breed_ru
 )
+from .breed_standards import get_active_primary_breeds
 from .calculations import (
     ci_to_alpatov,
     ci_to_alpatov_classic,
@@ -310,14 +311,16 @@ class ColonyAnalysisService:
 
         # В эталонной программе Карташева (в. 2.5) идентифицированными считаются крылья,
         # попавшие хотя бы в одну из 4 классических пород Руттнера (CLASSIC_BREEDS).
-        # Если пользователь явно выбрал региональный экотип (Carpatica/Ukrainian/FarEast)
-        # или ни одно крыло не попало в CLASSIC_BREEDS, учитываем расширенный справочник.
+        # Если пользователь добавил свою породу или отключил часть классических -
+        # учитываем активный пул основных пород (get_active_primary_breeds()).
+        primary_breeds = get_active_primary_breeds()
+        primary_set = set(primary_breeds)
         classic_identified = sum(
             1 for _, w in active_entries
-            if w.analysis and w.analysis.breeds and any(b in CLASSIC_BREEDS for b in w.analysis.breeds)
+            if w.analysis and w.analysis.breeds and any(b in primary_set for b in w.analysis.breeds)
         )
         all_identified = sum(1 for _, w in active_entries if w.analysis and w.analysis.is_identified)
-        if target_breed and target_breed not in ("auto",) and target_breed not in CLASSIC_BREEDS:
+        if target_breed and target_breed not in ("auto",) and target_breed not in primary_set:
             res.identified = all_identified
         else:
             res.identified = classic_identified if classic_identified > 0 else all_identified
@@ -362,16 +365,24 @@ class ColonyAnalysisService:
             res.closest_breed = min(breed_distances, key=breed_distances.get)
 
         # Выбор преобладающей породы:
-        # Сначала смотрим классические 4 породы (для 100% обратной совместимости с тестами и Excel),
+        # Сначала смотрим основные активные породы (при заводских настройках - 4 классические породы 1:1 с Excel),
         # но ТОЛЬКО если есть хотя бы 1 идентифицированное крыло!
-        classic_max = max(CLASSIC_BREEDS, key=lambda b: (breed_counts.get(b, 0), breed_probabilities.get(b, 0.0)))
-        all_max = max(BREEDS.keys(), key=lambda b: (breed_counts.get(b, 0), breed_probabilities.get(b, 0.0)))
+        classic_max = (
+            max(primary_breeds, key=lambda b: (breed_counts.get(b, 0), breed_probabilities.get(b, 0.0)))
+            if primary_breeds
+            else None
+        )
+        all_max = (
+            max(BREEDS.keys(), key=lambda b: (breed_counts.get(b, 0), breed_probabilities.get(b, 0.0)))
+            if BREEDS
+            else None
+        )
 
-        if res.identified > 0 and breed_counts.get(classic_max, 0) > 0:
+        if res.identified > 0 and classic_max and breed_counts.get(classic_max, 0) > 0:
             res.dominant_breed = classic_max
             res.dominant_breed_str = classic_max
             res.dominant_breed_ru = format_breed_ru(classic_max)
-        elif res.identified > 0 and breed_counts.get(all_max, 0) > 0:
+        elif res.identified > 0 and all_max and breed_counts.get(all_max, 0) > 0:
             res.dominant_breed = all_max
             res.dominant_breed_str = all_max
             res.dominant_breed_ru = format_breed_ru(all_max)

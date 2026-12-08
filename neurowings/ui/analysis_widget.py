@@ -21,6 +21,7 @@ from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
+from ..core.breed_standards import explain_wing_out_of_standard
 from ..core.calculations import ci_to_alpatov
 from ..core.data_models import ImageData
 from ..core.colony_analysis import (
@@ -226,24 +227,31 @@ def _format_source_files_preview(source_paths: List[Path], limit: int = 5) -> st
     return ", ".join(names[:limit]) + "..."
 
 
-def _call_generate_pdf_passport(data, path, sample_name, target_breed, analysis_result, subtitle: Optional[str] = None):
-    """Вызвать generate_pdf_passport с поддержкой опционального аргумента subtitle."""
+def _call_generate_pdf_passport(
+    data,
+    path,
+    sample_name,
+    target_breed,
+    analysis_result,
+    subtitle: Optional[str] = None,
+    queen_number: Optional[str] = None,
+):
+    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle и queen_number."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
         "analysis_result": analysis_result,
     }
-    if subtitle:
-        try:
-            params = inspect.signature(generate_pdf_passport).parameters
-            accepts_subtitle = (
-                "subtitle" in params
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            )
-        except (TypeError, ValueError):
-            accepts_subtitle = True
-        if accepts_subtitle:
-            kwargs["subtitle"] = subtitle
+    try:
+        params = inspect.signature(generate_pdf_passport).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+    if subtitle and (has_var_kw or "subtitle" in params):
+        kwargs["subtitle"] = subtitle
+    if queen_number and (has_var_kw or "queen_number" in params):
+        kwargs["queen_number"] = queen_number
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -254,6 +262,8 @@ class AnalysisWidget(QWidget):
     goto_source_wing_signal = pyqtSignal(str, int)
     merged_name_changed = pyqtSignal(str)
     breed_score_mode_changed = pyqtSignal(str)
+    open_breed_standards_requested = pyqtSignal()
+    queen_number_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -304,18 +314,25 @@ class AnalysisWidget(QWidget):
         self.btn_best_bees.clicked.connect(self._highlight_best_bees)
         header.addWidget(self.btn_best_bees)
 
+        self.btn_breed_standards = QPushButton("📚 Эталоны пород")
+        self.btn_breed_standards.setToolTip(
+            "Посмотреть и отредактировать эталоны CI, DsA и HI, добавить или отключить породы"
+        )
+        self.btn_breed_standards.clicked.connect(self.open_breed_standards_requested.emit)
+        header.addWidget(self.btn_breed_standards)
+
         main_layout.addLayout(header)
 
-        # Переключатель правила начисления баллов в п.6 (Excel Карташова 100% vs 5 б. от 90%)
+        # Переключатель правила начисления баллов в п.6 + поле номера матки для паспорта
         score_mode_row = QHBoxLayout()
         score_mode_row.setSpacing(8)
-        lbl_score_mode = QLabel("Шкала баллов п.6 (совпадение с породой):")
+        lbl_score_mode = QLabel("Шкала п.6:")
         lbl_score_mode.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px;")
         score_mode_row.addWidget(lbl_score_mode)
 
         self.score_mode_combo = QComboBox()
-        self.score_mode_combo.setMinimumWidth(310)
-        self.score_mode_combo.setMaximumWidth(390)
+        self.score_mode_combo.setMinimumWidth(285)
+        self.score_mode_combo.setMaximumWidth(355)
         self.score_mode_combo.addItem(
             "По Excel Карташова (5 б. только за 100%)",
             BREED_SCORE_MODE_EXCEL,
@@ -331,6 +348,21 @@ class AnalysisWidget(QWidget):
         )
         self.score_mode_combo.currentIndexChanged.connect(self._on_score_mode_combo_changed)
         score_mode_row.addWidget(self.score_mode_combo)
+
+        lbl_queen = QLabel("№ матки:")
+        lbl_queen.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px; margin-left: 10px;")
+        score_mode_row.addWidget(lbl_queen)
+
+        self.queen_number_edit = QLineEdit()
+        self.queen_number_edit.setPlaceholderText("напр. 21-2026 (в PDF-паспорт)")
+        self.queen_number_edit.setMinimumWidth(165)
+        self.queen_number_edit.setMaximumWidth(230)
+        self.queen_number_edit.setToolTip(
+            "Необязательный номер матки - автоматически попадёт в шапку PDF-Паспорта и в Excel"
+        )
+        self.queen_number_edit.textChanged.connect(self._on_queen_number_edited)
+        score_mode_row.addWidget(self.queen_number_edit)
+
         score_mode_row.addStretch()
         main_layout.addLayout(score_mode_row)
 
@@ -878,6 +910,39 @@ class AnalysisWidget(QWidget):
             return None
         return ColonyAnalysisService.analyze_image(image_data, target_breed=target_breed, reanalyze_wings=True)
 
+    def _on_queen_number_edited(self, text: str):
+        cleaned = (text or "").strip()
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            self.aggregate_meta["queen_number"] = cleaned
+        elif self.current_data is not None and hasattr(self.current_data, "queen_number"):
+            self.current_data.queen_number = cleaned
+        self.queen_number_changed.emit(cleaned)
+
+    def get_queen_number(self) -> str:
+        if hasattr(self, "queen_number_edit"):
+            txt = (self.queen_number_edit.text() or "").strip()
+            if txt:
+                return txt
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            return str(self.aggregate_meta.get("queen_number") or "").strip()
+        if self.current_data is not None:
+            return str(getattr(self.current_data, "queen_number", "") or "").strip()
+        return ""
+
+    def _sync_queen_number_edit(self):
+        if not hasattr(self, "queen_number_edit"):
+            return
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            val = str(self.aggregate_meta.get("queen_number") or "")
+        elif self.current_data is not None:
+            val = str(getattr(self.current_data, "queen_number", "") or "")
+        else:
+            val = ""
+        if self.queen_number_edit.text() != val:
+            self.queen_number_edit.blockSignals(True)
+            self.queen_number_edit.setText(val)
+            self.queen_number_edit.blockSignals(False)
+
     def _on_score_mode_combo_changed(self, _index: int):
         mode = normalize_breed_score_mode(self.score_mode_combo.currentData())
         if mode == self.breed_score_mode:
@@ -935,6 +1000,7 @@ class AnalysisWidget(QWidget):
         self.current_data = image_data
         self.aggregate_mode = isinstance(image_data, list)
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
+        self._sync_queen_number_edit()
         if self.aggregate_mode:
             image_data_obj = SimpleNamespace(
                 wings=image_data, analysis_results={}, analyze_all_wings=lambda: None
@@ -1362,12 +1428,31 @@ class AnalysisWidget(QWidget):
                 continue
 
             alpatov = ci_to_alpatov(a.CI) * 100.0 if a.CI > 0 else 0.0
-            self.results_table.setItem(i, 1, QTableWidgetItem(f"{a.CI:.3f}"))
-            self.results_table.setItem(i, 2, QTableWidgetItem(f"{alpatov:.1f}%"))
-            self.results_table.setItem(i, 3, QTableWidgetItem(f"{a.DsA:.3f}"))
-            self.results_table.setItem(i, 4, QTableWidgetItem(f"{a.HI:.3f}"))
-            breeds_text = format_breed_ru(a.breeds, short=True) if a.breeds else "-"
-            self.results_table.setItem(i, 5, QTableWidgetItem(breeds_text))
+            ci_item = QTableWidgetItem(f"{a.CI:.3f}")
+            alp_item = QTableWidgetItem(f"{alpatov:.1f}%")
+            dsa_item = QTableWidgetItem(f"{a.DsA:.3f}")
+            hi_item = QTableWidgetItem(f"{a.HI:.3f}")
+
+            out_info = None
+            if a.breeds:
+                breeds_text = format_breed_ru(a.breeds, short=True)
+            elif a.is_valid:
+                out_info = explain_wing_out_of_standard(
+                    a.CI, a.DsA, a.HI, preferred_breed=res.eval_breed
+                )
+                breeds_text = out_info["short_reason"]
+            else:
+                breeds_text = a.invalid_reason or "-"
+
+            breed_item = QTableWidgetItem(breeds_text)
+            if out_info is not None:
+                breed_item.setToolTip(out_info["detail_tooltip"])
+
+            self.results_table.setItem(i, 1, ci_item)
+            self.results_table.setItem(i, 2, alp_item)
+            self.results_table.setItem(i, 3, dsa_item)
+            self.results_table.setItem(i, 4, hi_item)
+            self.results_table.setItem(i, 5, breed_item)
 
             if not enabled:
                 status = "⏸ Откл."
@@ -1382,6 +1467,8 @@ class AnalysisWidget(QWidget):
             status_item = QTableWidgetItem(status)
             if a.invalid_reason:
                 status_item.setToolTip(a.invalid_reason)
+            elif out_info is not None:
+                status_item.setToolTip(out_info["detail_tooltip"])
             elif getattr(a, "orientation_warning", ""):
                 status_item.setToolTip(a.orientation_warning)
 
@@ -1394,6 +1481,20 @@ class AnalysisWidget(QWidget):
                 if it:
                     it.setBackground(bg)
                     it.setForeground(QColor("#1a1a1a"))
+
+            # Подсвечиваем конкретную ячейку провинившегося индекса (напр. HI 0.922 < 0.923 на -0.001)
+            if out_info is not None and enabled:
+                missed_map = {"CI": ci_item, "DsA": dsa_item, "HI": hi_item}
+                for idx_name in out_info.get("missed_indices") or []:
+                    bad_cell = missed_map.get(idx_name)
+                    if bad_cell is not None:
+                        bad_cell.setBackground(QColor("#ffc9c9"))
+                        bad_cell.setForeground(QColor("#a61e1e"))
+                        f_bold = bad_cell.font()
+                        f_bold.setBold(True)
+                        bad_cell.setFont(f_bold)
+                        bad_cell.setToolTip(out_info["detail_tooltip"])
+                breed_item.setForeground(QColor("#8b1e24"))
 
         # Обновляем компактный статистический мини-блок под results_table
         self._update_results_stats_footer(res)
@@ -1462,6 +1563,7 @@ class AnalysisWidget(QWidget):
                 target_breed=self.target_breed,
                 analysis_result=analysis_res,
                 subtitle=subtitle,
+                queen_number=self.get_queen_number(),
             )
             QMessageBox.information(self, "PDF-Паспорт готов", f"PDF-Паспорт пчелосемьи успешно сохранён:\n{path}")
         except Exception as exc:
@@ -1562,17 +1664,23 @@ class AnalysisWidget(QWidget):
                 if item:
                     ws.cell(row + 3, col + 1, item.text())
 
+        extra_row = self.analysis_table.rowCount() + 4
+        queen_num = self.get_queen_number()
+        if queen_num:
+            ws.cell(extra_row, 1, "Номер матки:").font = Font(bold=True)
+            ws.cell(extra_row, 2, queen_num)
+            extra_row += 1
+
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
             source_paths = _extract_source_paths(self.aggregate_meta)
             sample_name = self._get_aggregate_sample_name()
-            note_row = self.analysis_table.rowCount() + 4
             if source_paths:
                 files_list = ", ".join(p.name for p in source_paths)
                 note_text = f"Объединённая семья «{sample_name}» ({_plural_files(len(source_paths))}): {files_list}"
             else:
                 note_text = f"Объединённая семья «{sample_name}»"
-            ws.cell(note_row, 1, "Примечание:").font = Font(bold=True)
-            ws.cell(note_row, 2, note_text)
+            ws.cell(extra_row, 1, "Примечание:").font = Font(bold=True)
+            ws.cell(extra_row, 2, note_text)
 
         ws2 = wb.create_sheet("Крылья")
         col_count = self.results_table.columnCount()

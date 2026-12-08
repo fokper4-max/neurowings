@@ -12,7 +12,7 @@ from PyQt5.QtGui import QColor
 # =============================================================================
 
 APP_NAME = "НейроКрылья"
-APP_VERSION = "2.6.1"  # Переключатель шкалы п.6 (Excel 100% / 5 б. от 90%) + авто ИИ-разбор простым языком
+APP_VERSION = "2.7.0"  # Редактор эталонов пород, подсказка отклонений крыла, график DsA/HI и № матки в PDF-паспорте
 APP_AUTHOR = "Дмитрий Дубровский"
 APP_MAX_URL = "https://max.ru/u/f9LHodD0cOIbZcReW1B_n2lDumCww_8mo2-Kjv_3dok65ZPHlJWUNkq-MVo"
 APP_TELEGRAM_LABEL = "@NeuroWings_bee"

@@ -166,19 +166,38 @@ class ImageData:
     is_processed: bool = False
     is_modified: bool = False
     source_format: str = ""
+    queen_number: str = ""
     analysis_results: Dict = field(default_factory=dict)
-    
-    def analyze_all_wings(self):
+
+    def analyze_all_wings(self, force: bool = False):
         """Анализировать все крылья"""
         self.analysis_results = {}
         is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
         for wing in self.wings:
             if is_aek:
-                if not self.is_modified and wing.analysis is not None:
+                if not force and not self.is_modified and wing.analysis is not None:
                     continue
                 wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
             else:
                 wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
+
+    def reidentify_all_wings(self):
+        """Перепроверить породную принадлежность всех крыльев по актуальному справочнику BREEDS."""
+        self.analysis_results = {}
+        for wing in self.wings:
+            a = wing.analysis
+            if a is not None and a.is_valid:
+                breeds, index_valid = identify_breed(a.CI, a.DsA, a.HI)
+                a.breeds = breeds
+                a.index_valid = index_valid
+                a.problem_points = get_problem_points(index_valid)
+                a.is_identified = len(breeds) > 0
+            else:
+                is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
+                if is_aek:
+                    wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
+                else:
+                    wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
 
 
 class EditMode(Enum):

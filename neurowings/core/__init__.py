@@ -43,6 +43,17 @@ from .aek_io import (
     parse_aek_file, load_aek_into_image, save_aek_from_image, save_aek_from_wings
 )
 
+from .breed_standards import (
+    DEFAULT_BREEDS,
+    get_all_breed_entries,
+    apply_breed_entries,
+    reset_breed_standards_to_defaults,
+    load_custom_breed_standards,
+    has_custom_breed_standards,
+    get_active_primary_breeds,
+    explain_wing_out_of_standard,
+)
+
 from .colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
@@ -109,6 +120,11 @@ __all__ = [
     'WingPoint', 'BBox', 'Wing', 'ImageData', 'EditMode',
     # aek_io
     'parse_aek_file', 'load_aek_into_image', 'save_aek_from_image', 'save_aek_from_wings',
+    # breed_standards
+    'DEFAULT_BREEDS', 'get_all_breed_entries', 'apply_breed_entries',
+    'reset_breed_standards_to_defaults', 'load_custom_breed_standards',
+    'has_custom_breed_standards', 'get_active_primary_breeds',
+    'explain_wing_out_of_standard',
     # colony_analysis
     'BREED_SCORE_MODE_EXCEL', 'BREED_SCORE_MODE_THRESHOLD_90',
     'normalize_breed_score_mode', 'calculate_breed_match_score',
