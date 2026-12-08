@@ -369,7 +369,7 @@ class Regression(unittest.TestCase):
   win.close()
 
  def test_kartashov_v25_parity_and_image_rotation(self):
-  """Проверка 1:1 совпадения с Excel Карташева в. 2.5, калибровки точек по Рис. 15 и поворота скана в UI."""
+  """Проверка 1:1 совпадения с Excel Карташёва в. 2.5, калибровки точек по Рис. 15 и поворота скана в UI."""
   from unittest.mock import patch
   from PIL import Image
   from neurowings.ui.main_window import MainWindow
@@ -377,7 +377,7 @@ class Regression(unittest.TestCase):
   from PyQt5.QtWidgets import QListWidgetItem
   from PyQt5.QtCore import Qt
 
-  # 1. Калибровка точек 3, 4, 6 по Рис. 15 Карташева
+  # 1. Калибровка точек 3, 4, 6 по Рис. 15 Карташёва
   pts = [(1161.0, 2838.0), (1810.0, 2789.0), (1430.0, 2787.0), (1244.0, 2791.0),
          (1422.0, 2668.0), (1506.0, 2623.0), (1556.0, 2628.0), (1404.0, 2497.0)]
   cal = ProcessingWorker._apply_kartashov_vein_axis_calibration(pts)
@@ -3279,7 +3279,7 @@ class Regression(unittest.TestCase):
      win.close()
 
  def test_breed_score_mode_toggle_excel_vs_threshold_90(self):
-  """Переключатель шкалы п.6 (Excel Карташова 100% vs испр. порог 5 б. от 90%): математика, ИИ, PDF, синхронизация вкладок и сохранение."""
+  """Переключатель шкалы п.6 (Excel Карташёва 100% vs испр. порог 5 б. от 90%): математика, ИИ, PDF, синхронизация вкладок и сохранение."""
   from unittest.mock import patch
   from neurowings.core import (
    BREED_SCORE_MODE_EXCEL,
@@ -3491,7 +3491,7 @@ class Regression(unittest.TestCase):
      self.assertNotIn("Mellifera", BREEDS)
      self.assertEqual(len(loaded), 7)
 
-     # Сброс к стандартам Карташова
+     # Сброс к стандартам Карташёва
      reset_breed_standards_to_defaults(save=True)
      self.assertIn("Mellifera", BREEDS)
      self.assertAlmostEqual(BREEDS["Carnica"]["HI"][0], 0.923, places=3)

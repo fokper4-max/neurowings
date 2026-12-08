@@ -1033,7 +1033,7 @@ class ProcessingWorker(QThread):
 
                                         # Масштабно-инвариантное уточнение Var D-rayP4:
                                         # Reinhard BGR нормализация для 2-pass Stage2 + SubPixel,
-                                        # консенсус с Portable на P1/P3/P6, калибровка Карташова
+                                        # консенсус с Portable на P1/P3/P6, калибровка Карташёва
                                         # и привязка пересечения осей жилок на P4.
                                         yolo_points = [(px + x1m, py + y1m) for px, py in yolo_points_crop]
                                         yolo_wing_points = [yolo_points[YOLO_TO_WINGSDIG[i]] for i in range(8)]
@@ -1238,7 +1238,7 @@ class ProcessingWorker(QThread):
         blend: float = 0.65,
     ) -> Tuple[float, float]:
         """
-        Геометрическая привязка точки к пересечению осей жилок по Рис. 15 Карташева
+        Геометрическая привязка точки к пересечению осей жилок по Рис. 15 Карташёва
         (применяется на острой Y-развилке P4 в каноническом масштабе 640 px):
         - Blackhat-карта тёмных жилок (инвариантна к оттенку и освещению).
         - Поиск доминирующих лучей жилок в кольце r in [r_in, r_out] (min_sep_deg=22).
@@ -1369,7 +1369,7 @@ class ProcessingWorker(QThread):
     ) -> List[Tuple[float, float]]:
         """
         Масштабно- и поворотно-инвариантная геометрическая доводка точек 1-8
-        на пересечение осевых линий жилок согласно Инструкции В.А. Карташева (Рис. 15, стр. 13),
+        на пересечение осевых линий жилок согласно Инструкции В.А. Карташёва (Рис. 15, стр. 13),
         откалиброванная по рецепту Var D-rayP4 (нейтральная по CI на P5-P8).
         """
         if len(pts) != 8:
@@ -1684,7 +1684,7 @@ class ProcessingWorker(QThread):
         - P1: консенсус 0.50*portable1 + 0.50*stage2_refined при dist <= 12/sc
         - P3: консенсус 0.55*stage2_refined + 0.45*portable2 при dist <= 12/sc
         - P6: консенсус 0.65*stage1_refined + 0.35*portable1 при dist <= 9/sc (иначе stage1_refined)
-        - P4: stage2_refined -> калибровка Карташова -> _snap_vein_ray_intersection на P4.
+        - P4: stage2_refined -> калибровка Карташёва -> _snap_vein_ray_intersection на P4.
         Возвращает (final_points_wd, stage1_points_wd).
         """
         stage1_ref, stage2_ref, port1_ref, port2_ref, sc, c_bgr_s = (

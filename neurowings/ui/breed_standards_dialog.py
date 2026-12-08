@@ -60,7 +60,7 @@ class BreedStandardsDialog(QDialog):
 
         info = QLabel(
             "Здесь собраны эталонные границы трёх промеров крыла (CI, DsA и HI), по которым программа определяет породу каждого крыла. "
-            "Можно смотреть стандарты Карташова в. 2.5, подправлять границы, отключать лишние породы галочкой или добавлять свои линии и породы."
+            "Можно смотреть стандарты Карташёва в. 2.5, подправлять границы, отключать лишние породы галочкой или добавлять свои линии и породы."
         )
         info.setWordWrap(True)
         info.setStyleSheet(
@@ -114,8 +114,8 @@ class BreedStandardsDialog(QDialog):
         self.btn_delete.clicked.connect(self._on_delete_selected)
         actions_row.addWidget(self.btn_delete)
 
-        self.btn_reset = QPushButton("↺ Сбросить к стандартам Карташова")
-        self.btn_reset.setToolTip("Вернуть исходные заводские эталоны Карташова в. 2.5")
+        self.btn_reset = QPushButton("↺ Сбросить к стандартам Карташёва")
+        self.btn_reset.setToolTip("Вернуть исходные заводские эталоны Карташёва в. 2.5")
         self.btn_reset.clicked.connect(self._on_reset_defaults)
         actions_row.addWidget(self.btn_reset)
 
@@ -286,7 +286,7 @@ class BreedStandardsDialog(QDialog):
             QMessageBox.information(
                 self,
                 "Стандартная порода",
-                "Встроенную породу Карташова удалить нельзя, чтобы не потерять стандарт.\n"
+                "Встроенную породу Карташёва удалить нельзя, чтобы не потерять стандарт.\n"
                 "Просто снимите галочку «Вкл.» в первом столбце - она перестанет участвовать в расчётах.",
             )
             return
@@ -296,7 +296,7 @@ class BreedStandardsDialog(QDialog):
         ans = QMessageBox.question(
             self,
             "Сбросить эталоны",
-            "Вернуть все породы и границы CI / DsA / HI к заводским стандартам Карташова в. 2.5?\n"
+            "Вернуть все породы и границы CI / DsA / HI к заводским стандартам Карташёва в. 2.5?\n"
             "(Добавленные вручную породы будут удалены.)",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,

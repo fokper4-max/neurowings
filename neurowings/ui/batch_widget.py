@@ -57,7 +57,7 @@ _MAX_PNG_ROWS = 60
 
 
 def _score_to_suitability(score: int, identified: int) -> str:
-    """Классифицировать пригодность семьи по 18-балльной шкале Карташова (5 категорий)."""
+    """Классифицировать пригодность семьи по 18-балльной шкале Карташёва (5 категорий)."""
     if int(identified) <= 0:
         return "Не пригодна"
     s = int(score)
@@ -212,7 +212,7 @@ class BatchResultsWidget(QWidget):
             "Дискоидальное смещение (DsA) - угол смещения жилки в градусах",
             "Гантельный индекс (HI) - соотношение длины ячеек крыла",
             "Основная порода семьи",
-            "Итоговый балл по Карташову (из 18): учитывает совпадение с породой, чистоту и насколько ровные промеры крыльев",
+            "Итоговый балл по Карташёву (из 18): учитывает совпадение с породой, чистоту и насколько ровные промеры крыльев",
         ]
         for idx, tip in enumerate(col_tips):
             hdr_item = self.batch_table.horizontalHeaderItem(idx)
@@ -1166,7 +1166,7 @@ class BatchResultsWidget(QWidget):
                         "#1971c2",
                     ),
                     (
-                        "Баллы Карташова (из 18)",
+                        "Баллы Карташёва (из 18)",
                         f"ср. {stats['score_mean']:.1f} из 18",
                         f"мин {stats['score_min']} .. макс {stats['score_max']}",
                         "#2b8a3e" if stats["score_mean"] >= 10 else ("#d97706" if stats["score_mean"] >= 5 else "#c92a2a"),
@@ -1319,7 +1319,7 @@ class BatchResultsWidget(QWidget):
                     ax_s.spines["bottom"].set_color("#ced4da")
                     ax_s.tick_params(axis="x", labelsize=7.8, colors="#495057")
                     ax_s.set_title(
-                        "Пригодность семей (шкала Карташова)",
+                        "Пригодность семей (шкала Карташёва)",
                         fontsize=9.8,
                         fontweight="bold",
                         color="#1a3a5c",
@@ -1526,7 +1526,7 @@ class BatchResultsWidget(QWidget):
                 fig.text(
                     0.5,
                     _y_norm(footer_top - 0.14),
-                    "Шкала Карташова (макс. 18): 17-18 Элита  |  15-16 Репродуктор  |  "
+                    "Шкала Карташёва (макс. 18): 17-18 Элита  |  15-16 Репродуктор  |  "
                     "10-14 Селекция  |  5-9 Себе и друзьям  |  <5 Не пригодна",
                     ha="center",
                     va="center",

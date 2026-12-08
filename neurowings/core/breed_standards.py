@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import constants as _const
 
-# Неизменяемый заводской снимок эталонов Карташова в. 2.5 (для сброса и проверок)
+# Неизменяемый заводской снимок эталонов Карташёва в. 2.5 (для сброса и проверок)
 DEFAULT_BREEDS: Dict[str, Dict[str, Tuple[float, float]]] = {
     k: {idx: (float(bounds[0]), float(bounds[1])) for idx, bounds in ranges.items()}
     for k, ranges in _const.BREEDS.items()
@@ -71,7 +71,7 @@ def _make_default_entry(key: str) -> Dict[str, Any]:
 
 
 def get_default_breed_entries() -> List[Dict[str, Any]]:
-    """Вернуть свежую копию заводских эталонов Карташова в. 2.5."""
+    """Вернуть свежую копию заводских эталонов Карташёва в. 2.5."""
     return [_make_default_entry(k) for k in DEFAULT_BREED_ORDER]
 
 
@@ -237,7 +237,7 @@ def get_all_breed_entries() -> List[Dict[str, Any]]:
 
 
 def has_custom_breed_standards() -> bool:
-    """Проверить, отличаются ли текущие эталоны от заводских стандартов Карташова в. 2.5."""
+    """Проверить, отличаются ли текущие эталоны от заводских стандартов Карташёва в. 2.5."""
     cur = get_all_breed_entries()
     defaults = get_default_breed_entries()
     if len(cur) != len(defaults):
@@ -288,7 +288,7 @@ def apply_breed_entries(
 
 
 def reset_breed_standards_to_defaults(*, save: bool = True) -> List[Dict[str, Any]]:
-    """Сбросить справочник пород к заводским эталонам Карташова в. 2.5."""
+    """Сбросить справочник пород к заводским эталонам Карташёва в. 2.5."""
     defaults = get_default_breed_entries()
     _sync_runtime_dicts(defaults)
     if save:
@@ -325,7 +325,7 @@ def load_custom_breed_standards() -> List[Dict[str, Any]]:
 def get_active_primary_breeds() -> List[str]:
     """Вернуть список основных пород для расчёта идентифицированных крыльев и графиков.
 
-    Когда справочник в заводском состоянии - ровно 4 классические породы Карташова (1:1 с Excel).
+    Когда справочник в заводском состоянии - ровно 4 классические породы Карташёва (1:1 с Excel).
     Если пользователь добавил свою породу или отключил какую-то классическую -
     учитываются все активные классические + все активные пользовательские породы.
     """

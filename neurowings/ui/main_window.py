@@ -1503,7 +1503,7 @@ class MainWindow(QMainWindow):
         label = (
             "Исправленный порог (5 б. от 90%)"
             if norm == BREED_SCORE_MODE_THRESHOLD_90
-            else "По Excel Карташова (5 б. только за 100%)"
+            else "По Excel Карташёва (5 б. только за 100%)"
         )
         self.statusBar().showMessage(f"Шкала п.6 переключена: {label}", 4000)
 
