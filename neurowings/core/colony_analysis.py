@@ -147,7 +147,7 @@ def _compute_index_stats(values: List[float], abs_mean_for_cv: bool = True) -> I
         return IndexStats()
     mean = float(np.mean(clean))
     std = float(np.std(clean, ddof=1)) if len(clean) > 1 else 0.0
-    # В Excel (Карташёв в. 2.5, лист «Индексы» строки 103-104 и лист «Анализ» строки 6-8):
+    # В Excel («Порода по крыльям» v.2.5 в. 2.5, лист «Индексы» строки 103-104 и лист «Анализ» строки 6-8):
     # СКО = ROUND(STDEV(...), 3), SE = СКО / SQRT(N), Квар = ROUND(СКО / МО, 3) * 100%
     std_rounded = round(std, 3)
     sem = float(std_rounded / math.sqrt(len(clean))) if clean else 0.0
@@ -311,7 +311,7 @@ class ColonyAnalysisService:
         res.valid_count = len(valid_numbers)
         res.wing_numbers_valid = valid_numbers
 
-        # В эталонной программе Карташёва (в. 2.5) идентифицированными считаются крылья,
+        # В эталонной программе «Порода по крыльям» v.2.5 (в. 2.5) идентифицированными считаются крылья,
         # попавшие хотя бы в одну из 4 классических пород Руттнера (CLASSIC_BREEDS).
         # Если пользователь добавил свою породу или отключил часть классических -
         # учитываем активный пул основных пород (get_active_primary_breeds()).
@@ -439,7 +439,7 @@ class ColonyAnalysisService:
                     res.wings_out_of_eval_breed.append(wing_num)
 
         # 1. Штраф за неидентифицированные крылья:
-        # В Excel Карташёва (лист «Анализ» строка 4): «За каждые 5% (после округления) начисляется "-1"»
+        # В Excel «Порода по крыльям» v.2.5 (лист «Анализ» строка 4): «За каждые 5% (после округления) начисляется "-1"»
         res.penalty_not_id = -int(math.floor(res.not_id_pct / 5.0 + 0.5)) if res.total > 0 else 0
 
         # 2. Вероятностная оценка и баллы (-5..5)
@@ -508,7 +508,7 @@ class ColonyAnalysisService:
         res.dsa_hybrid = HYBRIDIZATION_LABELS.get(res.dsa_hyb_score, "ГИБРИД")
         res.hi_hybrid = HYBRIDIZATION_LABELS.get(res.hi_hyb_score, "ГИБРИД")
 
-        # 7. Итого баллов (честная сумма 7 слагаемых по Карташёву v2.5, максимум 18 баллов)
+        # 7. Итого баллов (честная сумма 7 слагаемых по «Порода по крыльям» v.2.5 v2.5, максимум 18 баллов)
         res.total_score = (
             res.penalty_not_id
             + res.breed_score
@@ -599,7 +599,7 @@ def find_best_bees(
     wings: List[Wing],
     peak_width: int = 2,
 ) -> List[int]:
-    """Определить «лучших пчёл» семьи 1:1 по алгоритму Карташёва (Лучшая пчела.xlsm, лист «База» + Макрос2).
+    """Определить «лучших пчёл» семьи 1:1 по алгоритму «Порода по крыльям» v.2.5 (Лучшая пчела.xlsm, лист «База» + Макрос2).
 
     Тройная фильтрация по пикам графиков CI → DsA → HI:
     1) По всей пробе семьи через FREQUENCY(vals, bins) находится пиковая корзина m (в первых 31 корзинах)

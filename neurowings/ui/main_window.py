@@ -468,6 +468,7 @@ class MainWindow(QMainWindow):
         self.current_image: Optional[ImageData] = None
         self.current_folder: Optional[Path] = None
         self.target_breed: str = "auto"
+        self.mating_mode: str = "purebred"
         self._merged_queen_number: str = ""
         self._merged_tergite_color: str = ""
         load_custom_breed_standards()
@@ -828,6 +829,8 @@ class MainWindow(QMainWindow):
         self.interpretation_widget.target_breed_changed.connect(self._on_target_breed_changed)
         if hasattr(self.interpretation_widget, "breed_score_mode_changed"):
             self.interpretation_widget.breed_score_mode_changed.connect(self._on_breed_score_mode_changed)
+        if hasattr(self.interpretation_widget, "mating_mode_changed"):
+            self.interpretation_widget.mating_mode_changed.connect(self._on_mating_mode_changed)
         self.tab_widget.addTab(self.interpretation_widget, "🐝 Интерпретация")
 
         # Вкладка общей интерпретации (агрегат по всем фото)
@@ -1106,6 +1109,7 @@ class MainWindow(QMainWindow):
 
         help_menu = menubar.addMenu("Справка")
         help_menu.addAction("❓ Памятка пчеловода (Как пользоваться)", self._show_beekeeper_guide, "F1")
+        help_menu.addAction("📂 Открыть папку с журналом (логами)", self._open_logs_folder)
         help_menu.addSeparator()
         help_menu.addAction("Проверить обновление", lambda: self._check_for_updates(manual=True))
         help_menu.addSeparator()
@@ -1338,6 +1342,29 @@ class MainWindow(QMainWindow):
         dlg = BeekeeperGuideDialog(self)
         dlg.exec_()
 
+    @staticmethod
+    def _get_logs_dir() -> Path:
+        """Путь к папке журнала работы программы (neurowings.log)."""
+        base = os.getenv("LOCALAPPDATA") or str(Path.home() / ".local" / "state")
+        return Path(base) / "NeuroWings"
+
+    def _open_logs_folder(self):
+        """Открыть папку с файлом журнала neurowings.log в проводнике в 1 клик."""
+        log_dir = self._get_logs_dir()
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir)))
+        except Exception:
+            opened = False
+        if opened:
+            self.statusBar().showMessage(f"📂 Папка с журналом открыта: {log_dir}", 6000)
+        else:
+            QMessageBox.information(
+                self,
+                "Папка журнала (логов)",
+                f"Файл журнала neurowings.log находится в папке:\n{log_dir}",
+            )
+
     def _show_empty_canvas_hint(self):
         """Показать дружелюбную подсказку на пустом холсте."""
         if self.current_image is not None:
@@ -1518,7 +1545,7 @@ class MainWindow(QMainWindow):
                     img.is_modified = True
                     self._auto_save_tps(img)
 
-        self._update_wings_list()
+        self._update_wings_table()
         self._update_display()
         self._update_analysis_widget()
         self._update_batch_widget()
@@ -1551,7 +1578,7 @@ class MainWindow(QMainWindow):
                 self.interpretation_widget.refresh_breed_combo()
                 self.target_breed = self.interpretation_widget.target_breed
                 self.analysis_widget.target_breed = self.target_breed
-            self._update_wings_list()
+            self._update_wings_table()
             self._update_display()
             self._update_analysis_widget()
             self._update_batch_widget()
@@ -1576,13 +1603,22 @@ class MainWindow(QMainWindow):
         label = (
             "Исправленный порог (5 б. от 90%)"
             if norm == BREED_SCORE_MODE_THRESHOLD_90
-            else "По Excel Карташёва (5 б. только за 100%)"
+            else "По «Порода по крыльям» v.2.5 (5 б. только за 100%)"
         )
         self.statusBar().showMessage(f"Шкала п.6 переключена: {label}", 4000)
 
     def _on_target_breed_changed(self, breed_key: str):
         self.target_breed = breed_key or "auto"
         self.analysis_widget.target_breed = self.target_breed
+        self._update_analysis_widget()
+        self._update_batch_widget()
+
+    def _on_mating_mode_changed(self, mode: str):
+        """Синхронизация режима Чистопородная / Свободноспаренная между вкладками."""
+        norm = "free_mated" if str(mode or "") == "free_mated" else "purebred"
+        self.mating_mode = norm
+        if hasattr(self, "analysis_widget"):
+            self.analysis_widget.mating_mode = norm
         self._update_analysis_widget()
         self._update_batch_widget()
 
@@ -2147,6 +2183,14 @@ class MainWindow(QMainWindow):
                     pass
             img_data.is_processed = True
             img_data.analyze_all_wings()
+            if img_data.wings and hasattr(self, "statusBar"):
+                try:
+                    self.statusBar().showMessage(
+                        f"📂 Загружена сохранённая разметка ({tps_path.name}): {len(img_data.wings)} кр. - для нового распознавания с нуля нажмите «⚡ Обработать»",
+                        6000,
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             print(f"Ошибка TPS: {e}")
 
@@ -3269,7 +3313,7 @@ class MainWindow(QMainWindow):
         self._update_analysis_widget()
         self._update_interpretation_widgets()
 
-    def _update_display(self):
+    def _update_display(self, rebuild_table: bool = True):
         """Обновить отображение на сцене"""
         if not self.current_image:
             return
@@ -3307,7 +3351,8 @@ class MainWindow(QMainWindow):
         self.measurement_lines.clear()
 
         if self.current_image.path.suffix.lower() == ".aek" and self.pixmap_item is None:
-            self._update_wings_table()
+            if rebuild_table:
+                self._update_wings_table()
             self.lbl_filename.setText(f"Файл: {self.current_image.path.name}")
             self.lbl_size.setText("без скана (.aek)")
             total_wings = len(self.current_image.wings)
@@ -3461,7 +3506,8 @@ class MainWindow(QMainWindow):
                         self.scene.addItem(pt_item)
                         self.point_items.append(pt_item)
 
-        self._update_wings_table()
+        if rebuild_table:
+            self._update_wings_table()
 
         self.lbl_filename.setText(f"Файл: {self.current_image.path.name}")
         if getattr(self, "_current_display_is_proxy", False):
@@ -3505,10 +3551,12 @@ class MainWindow(QMainWindow):
 
             self.wings_table.setRowCount(len(self.current_image.wings))
 
+            readonly_flags = Qt.ItemIsSelectable | Qt.ItemIsEnabled
+            check_flags = readonly_flags | Qt.ItemIsUserCheckable
             for i, wing in enumerate(self.current_image.wings):
                 enabled = getattr(wing, "is_enabled", True)
                 num_item = QTableWidgetItem(str(i + 1))
-                num_item.setFlags(num_item.flags() | Qt.ItemIsUserCheckable)
+                num_item.setFlags(check_flags)
                 num_item.setCheckState(Qt.Checked if enabled else Qt.Unchecked)
                 num_item.setToolTip("Снимите галочку, чтобы временно исключить это крыло из расчёта семьи")
                 self.wings_table.setItem(i, 0, num_item)
@@ -3516,9 +3564,12 @@ class MainWindow(QMainWindow):
                 if wing.analysis:
                     breeds_ru = format_breed_ru(wing.analysis.breeds, short=True) if wing.analysis.breeds else "-"
                     breed_item = QTableWidgetItem(breeds_ru)
+                    breed_item.setFlags(readonly_flags)
                     breed_item.setToolTip(format_breed_ru(wing.analysis.breeds) if wing.analysis.breeds else "Вне стандарта чистых пород")
                     self.wings_table.setItem(i, 1, breed_item)
-                    self.wings_table.setItem(i, 2, QTableWidgetItem(f"{wing.analysis.CI:.2f}"))
+                    ci_item = QTableWidgetItem(f"{wing.analysis.CI:.2f}")
+                    ci_item.setFlags(readonly_flags)
+                    self.wings_table.setItem(i, 2, ci_item)
 
                     if not enabled:
                         status = "⏸"
@@ -3527,21 +3578,23 @@ class MainWindow(QMainWindow):
                     else:
                         status = "❌"
                     status_item = QTableWidgetItem(status)
+                    status_item.setFlags(readonly_flags)
                     tip = wing.analysis.invalid_reason or getattr(wing.analysis, "orientation_warning", "")
                     if tip:
                         status_item.setToolTip(tip)
                     self.wings_table.setItem(i, 3, status_item)
                 else:
-                    self.wings_table.setItem(i, 1, QTableWidgetItem("-"))
-                    self.wings_table.setItem(i, 2, QTableWidgetItem("-"))
-                    self.wings_table.setItem(i, 3, QTableWidgetItem("❌"))
+                    for c_idx, txt in ((1, "-"), (2, "-"), (3, "❌")):
+                        it = QTableWidgetItem(txt)
+                        it.setFlags(readonly_flags)
+                        self.wings_table.setItem(i, c_idx, it)
 
             self.wings_table.viewport().update()
         finally:
             self._updating_wings_table = False
 
     def _on_wings_table_item_changed(self, item: QTableWidgetItem):
-        """Включение/отключение крыла из расчёта по галочке в колонке 0"""
+        """Включение/отключение крыла из расчёта по галочке в колонке 0 (без пересборки таблицы внутри слота)."""
         if self._updating_wings_table or not self.current_image or item.column() != 0:
             return
         row = item.row()
@@ -3550,8 +3603,20 @@ class MainWindow(QMainWindow):
             wing = self.current_image.wings[row]
             if getattr(wing, "is_enabled", True) != new_enabled:
                 wing.is_enabled = new_enabled
+                self._updating_wings_table = True
+                try:
+                    status_item = self.wings_table.item(row, 3)
+                    if status_item is not None:
+                        if not new_enabled:
+                            status_item.setText("⏸")
+                        elif wing.analysis and wing.analysis.is_identified:
+                            status_item.setText("✅")
+                        else:
+                            status_item.setText("❌")
+                finally:
+                    self._updating_wings_table = False
                 self._auto_save_tps(self.current_image)
-                self._update_display()
+                self._update_display(rebuild_table=False)
                 self._update_analysis_widget()
                 self._update_interpretation_widgets()
                 self._update_batch_widget()
@@ -4939,6 +5004,7 @@ class MainWindow(QMainWindow):
                     agg_wings if agg_wings else [],
                     target_breed=self.target_breed,
                     aggregate_meta=meta,
+                    mating_mode=getattr(self, "mating_mode", "purebred"),
                     breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
@@ -4953,6 +5019,7 @@ class MainWindow(QMainWindow):
                     self.current_image,
                     target_breed=self.target_breed,
                     aggregate_meta=None,
+                    mating_mode=getattr(self, "mating_mode", "purebred"),
                     breed_score_mode=self.breed_score_mode,
                 )
             except TypeError:
@@ -5738,8 +5805,8 @@ class MainWindow(QMainWindow):
             "<li>✂ <b>Инструмент «Ножницы», поворот «↺ -90°» и управление списком файлов:</b> "
             "нарезка общих многосемейных сканов (5-10 семей на одном листе) с автопоиском и сеткой, "
             "поворот скана на 90° влево/вправо, 180° и отражение, а также быстрое удаление лишних файлов из левой панели (кнопка 🗑 / Ctrl+W) без удаления с диска.</li>"
-            "<li>📊 <b>3 варианта визуала графиков:</b> включая точный вид 1:1 как в Excel «Порода по крыльям в. 2.5» "
-            "(сводная матрица 2×2 и вариационные кривые по шкалам Карташёва).</li>"
+            "<li>📊 <b>3 варианта визуала графиков:</b> включая точный вид 1:1 как в Excel «Порода по крыльям» v.2.5 "
+            "(сводная матрица 2×2 и вариационные кривые по шкалам v.2.5).</li>"
             "<li>🏆 <b>Поиск лучших пчёл семьи:</b> трёхэтапная фильтрация ядра породы (CI → DsA → HI) по алгоритму «Лучшая пчела».</li>"
             "<li>🐝 <b>Режимы спаривания матки:</b> переключатель «Чистопородная / Свободноспаренная (±15%)».</li>"
             "<li>🎯 <b>Точный прицел и навигация:</b> контрастный курсор с открытым центром 25×25 px, постановка точек по Пробелу/Enter и миникарта скана <code>[M]</code>.</li>"

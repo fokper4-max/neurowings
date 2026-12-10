@@ -12,7 +12,7 @@ from PyQt5.QtGui import QColor
 # =============================================================================
 
 APP_NAME = "НейроКрылья"
-APP_VERSION = "2.7.2"  # Стиль точки 4 (Карташёв / CBeeWing), окрас брюшка (желтизна тергитов), пресет CBeeWing и разбивка вероятности п.6
+APP_VERSION = "2.7.3"  # Стиль точки 4 («Порода по крыльям» v.2.5 / CBeeWing), окрас брюшка (желтизна тергитов), пресет CBeeWing и разбивка вероятности п.6
 APP_AUTHOR = "Дмитрий Дубровский"
 APP_MAX_URL = "https://max.ru/u/f9LHodD0cOIbZcReW1B_n2lDumCww_8mo2-Kjv_3dok65ZPHlJWUNkq-MVo"
 APP_TELEGRAM_LABEL = "@NeuroWings_bee"

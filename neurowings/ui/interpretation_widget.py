@@ -776,6 +776,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 
     target_breed_changed = pyqtSignal(str)
     breed_score_mode_changed = pyqtSignal(str)
+    mating_mode_changed = pyqtSignal(str)
 
     def __init__(self, parent=None, title: str = "🐝 Интерпретация данных и вердикт по семье"):
         super().__init__(parent)
@@ -908,6 +909,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
     def _on_mating_mode_changed(self, _index: int):
         """Переключение режима Чистопородная / Свободноспаренная."""
         self.mating_mode = self.mating_combo.currentData() or "purebred"
+        self.mating_mode_changed.emit(self.mating_mode)
         if self._current_data is not None:
             self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
 

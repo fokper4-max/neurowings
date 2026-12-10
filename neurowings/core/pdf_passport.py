@@ -627,8 +627,8 @@ def generate_pdf_passport(
         footer_notes.append(f"Точка 4: {P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}")
 
     scale_line = (
-        "Шкала Карташёва v2.5 (до 18): 17-18 Элита  |  15-16 Репродуктор  |  "
-        "10-14 Селекция  |  5-9 На мёд  |  <5 Не пригодна"
+        "Шкала «Порода по крыльям» v.2.5 (до 18): 17-18 Элита | 15-16 Репродуктор | "
+        "10-14 Селекция | 5-9 На мёд | <5 Помесь"
     )
     if footer_notes:
         fig.text(
@@ -803,7 +803,7 @@ def _build_plain_language_page(
         )
         mode_hint = ""
         if getattr(res, "breed_score_mode", "excel_strict") == "excel_strict" and 90.0 <= res.breed_match_pct < 100.0:
-            mode_hint = " (По строгой шкале Карташёва 5 баллов дают только за 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат.)"
+            mode_hint = " (По строгой шкале «Порода по крыльям» v.2.5 5 баллов дают только за 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат.)"
         b1_bullets.append(
             f"• Совпадение с породой {breed_short}: в рамки попало {in_target} из {total} крыльев ({in_target_pct:.1f}%). "
             f"Общее совпадение по трём промерам сразу - {res.breed_match_pct:.1f}% "

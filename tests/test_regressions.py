@@ -3693,5 +3693,103 @@ class Regression(unittest.TestCase):
     finally:
      reset_breed_standards_to_defaults(save=False)
 
+ def test_v273_p4_standards_refresh_wings_checkbox_mating_sync_and_logs(self):
+  """Проверка v2.7.3: _on_p4_style_changed и _show_breed_standards без AttributeError, галочка wings_table, синхронизация mating_mode и логи."""
+  from unittest.mock import patch
+  from PyQt5.QtCore import Qt
+  from PyQt5.QtWidgets import QApplication, QDialog
+  from neurowings.core.calculations import P4_STYLE_KARTASHOV
+  from neurowings.core.data_models import ImageData, Wing, WingPoint
+  from neurowings.ui.main_window import MainWindow
+  from neurowings.ui.breed_standards_dialog import BreedStandardsDialog
+
+  # 1. Статическая проверка: в main_window.py нет вызовов несуществующего _update_wings_list
+  mw_src = (Path(__file__).resolve().parent.parent / "neurowings" / "ui" / "main_window.py").read_text(encoding="utf-8")
+  self.assertNotIn("_update_wings_list", mw_src)
+
+  app = QApplication.instance() or QApplication([])
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp_dir = Path(tmp)
+   img_path = tmp_dir / "sample_v273.jpg"
+   img_path.write_bytes(b"fake")
+   base_pts = [
+    (100.0, 200.0), (740.0, 200.0), (420.0, 230.0), (260.0, 235.0),
+    (425.0, 340.0), (510.0, 380.0), (565.0, 375.0), (410.0, 500.0),
+   ]
+   wings = [
+    Wing(
+     points=[WingPoint(x + i * 5.0, y, is_manual=False) for x, y in base_pts],
+     points_stage2=[WingPoint(x + i * 5.0, y, is_manual=False) for x, y in base_pts],
+     point_sources=["stage2"] * 8,
+    )
+    for i in range(4)
+   ]
+   img = ImageData(path=img_path, width=1200, height=800, wings=wings, is_processed=True)
+   img.analyze_all_wings()
+
+   with patch("pathlib.Path.home", return_value=tmp_dir), \
+        patch.object(MainWindow, "_load_models", lambda _self: None), \
+        patch.object(MainWindow, "_check_for_updates", lambda _self, *a, **kw: None):
+    win = MainWindow()
+    try:
+     win.images = {str(img_path): img}
+     win.current_image = img
+     win._update_display()
+     win._update_analysis_widget()
+     win._update_interpretation_widgets()
+     app.processEvents()
+
+     # 2. _on_p4_style_changed не падает и сразу обновляет обе вкладки и таблицу крыльев
+     hi_before = img.wings[0].analysis.HI
+     win._on_p4_style_changed(P4_STYLE_KARTASHOV)
+     app.processEvents()
+     self.assertLess(img.wings[0].analysis.HI, hi_before - 0.01)
+     self.assertEqual(win.analysis_widget.last_result.total, 4)
+     self.assertEqual(win.interpretation_widget._last_result.total, 4)
+
+     # 3. _show_breed_standards не падает при принятии изменений
+     with patch.object(BreedStandardsDialog, "exec_", return_value=QDialog.Accepted), \
+          patch.object(BreedStandardsDialog, "did_change", property(lambda _s: True)):
+      win._show_breed_standards()
+      app.processEvents()
+     self.assertEqual(win.wings_table.rowCount(), 4)
+
+     # 4. Ячейки wings_table не редактируемы, а снятие галочки сразу исключает крыло без пересборки таблицы
+     for col in range(4):
+      it = win.wings_table.item(0, col)
+      self.assertIsNotNone(it)
+      self.assertFalse(bool(it.flags() & Qt.ItemIsEditable))
+     win.wings_table.item(0, 0).setCheckState(Qt.Unchecked)
+     app.processEvents()
+     self.assertFalse(img.wings[0].is_enabled)
+     self.assertEqual(win.wings_table.item(0, 3).text(), "⏸")
+     self.assertEqual(win.analysis_widget.last_result.total, 3)
+     self.assertEqual(win.interpretation_widget._last_result.total, 3)
+
+     # 5. Синхронизация mating_mode между InterpretationWidget и AnalysisWidget
+     idx_free = win.interpretation_widget.mating_combo.findData("free_mated")
+     self.assertGreaterEqual(idx_free, 0)
+     win.interpretation_widget.mating_combo.setCurrentIndex(idx_free)
+     app.processEvents()
+     self.assertEqual(win.mating_mode, "free_mated")
+     self.assertEqual(win.analysis_widget.mating_mode, "free_mated")
+     self.assertEqual(
+      win.analysis_widget.last_result.total_score,
+      win.interpretation_widget._last_result.total_score,
+     )
+
+     # 6. Папка с журналом и пункт меню Справка
+     logs_dir = win._get_logs_dir()
+     self.assertEqual(logs_dir.name, "NeuroWings")
+     help_actions = [
+      a.text()
+      for m in win.menuBar().actions()
+      if m.menu() is not None
+      for a in m.menu().actions()
+     ]
+     self.assertTrue(any("журнал" in t.lower() for t in help_actions))
+    finally:
+     win.close()
+
 if __name__=='__main__':
  unittest.main()
