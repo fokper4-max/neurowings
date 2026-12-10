@@ -139,8 +139,10 @@ def _call_generate_pdf_passport(
     analysis_result,
     subtitle: Optional[str] = None,
     queen_number: Optional[str] = None,
+    tergite_color: Optional[str] = None,
+    p4_style: Optional[str] = None,
 ):
-    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle и queen_number."""
+    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
@@ -156,6 +158,10 @@ def _call_generate_pdf_passport(
         kwargs["subtitle"] = subtitle
     if queen_number and (has_var_kw or "queen_number" in params):
         kwargs["queen_number"] = queen_number
+    if tergite_color and (has_var_kw or "tergite_color" in params):
+        kwargs["tergite_color"] = tergite_color
+    if p4_style and (has_var_kw or "p4_style" in params):
+        kwargs["p4_style"] = p4_style
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -1161,9 +1167,18 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 
         # Подробная встроенная офлайн-расшифровка простым языком (готовый HTML от ai_interpreter)
         offline_raw = ""
+        tergite_color = ""
+        if isinstance(self._current_data, ImageData):
+            tergite_color = str(getattr(self._current_data, "tergite_color", "") or "").strip()
+        elif isinstance(self.aggregate_meta, dict):
+            tergite_color = str(self.aggregate_meta.get("tergite_color") or "").strip()
+
         try:
             offline_raw = build_offline_human_explanation(
-                res, wings=self._current_wings, mating_mode=self.mating_mode
+                res,
+                wings=self._current_wings,
+                mating_mode=self.mating_mode,
+                tergite_color=tergite_color,
             )
         except Exception:
             offline_raw = ""
@@ -1191,6 +1206,18 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             else ""
         )
 
+        tergite_row_html = (
+            f"  <li><b>Окрас брюшка (желтизна тергитов):</b> {html.escape(tergite_color)}</li>\n"
+            if tergite_color
+            else ""
+        )
+        prob_parts = getattr(res, "breed_prob_parts", None) or {}
+        parts_txt = (
+            f" <i>(CI {prob_parts.get('ci', 0.0) * 100.0:.0f}% × DsA {prob_parts.get('dsa', 0.0) * 100.0:.0f}% × HI {prob_parts.get('hi', 0.0) * 100.0:.0f}%)</i>"
+            if prob_parts
+            else ""
+        )
+
         self._base_html = f"""
 <table width="100%" cellspacing="0" cellpadding="0" style="background-color:{bg_hex}; border:2px solid {border_hex}; margin-bottom:10px;">
   <tr><td style="padding:10px 12px;">
@@ -1207,8 +1234,8 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
   <li><b>В стандарте породы ({html.escape(format_breed_ru(res.eval_breed, short=True))}):</b> {in_cnt} из {res.total} ({in_pct:.1f}%)</li>
   <li><b>Крылья с отклонением от стандарта:</b> {out_str}</li>
   <li><b>На какие породы похожи крылья пробы:</b> {breeds_breakdown_html}</li>
-  <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}% (+{res.breed_score} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''})</li>
-</ul>
+  <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}%{parts_txt} ({res.breed_score:+d} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''})</li>
+{tergite_row_html}</ul>
 
 <h4>🔬 Разбор трёх главных промеров крыла:</h4>
 <ul>
@@ -1226,6 +1253,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             sample_name=sample_name,
             mating_mode=self.mating_mode,
             aggregate_meta=self.aggregate_meta,
+            tergite_color=tergite_color,
         )
 
         self._apply_html(preserve_scroll=preserve_llm)
@@ -1285,10 +1313,13 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             return
         try:
             queen_num = ""
+            tergite_val = ""
             if isinstance(self._current_data, ImageData):
                 queen_num = str(getattr(self._current_data, "queen_number", "") or "").strip()
+                tergite_val = str(getattr(self._current_data, "tergite_color", "") or "").strip()
             elif isinstance(self.aggregate_meta, dict):
                 queen_num = str(self.aggregate_meta.get("queen_number") or "").strip()
+                tergite_val = str(self.aggregate_meta.get("tergite_color") or "").strip()
             _call_generate_pdf_passport(
                 self._current_data,
                 path,
@@ -1297,6 +1328,8 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
                 analysis_result=self._last_result,
                 subtitle=subtitle,
                 queen_number=queen_num,
+                tergite_color=tergite_val,
+                p4_style=getattr(self, "p4_style", "balanced"),
             )
             QMessageBox.information(
                 self, "PDF-Паспорт готов", f"PDF-Паспорт успешно сохранён:\n{path}"

@@ -12,7 +12,8 @@ from enum import Enum
 
 from .calculations import (
     calculate_indices, identify_breed, get_problem_points,
-    calculate_dsa_excel, dist, check_wing_orientation
+    calculate_dsa_excel, dist, check_wing_orientation,
+    P4_STYLE_BALANCED, normalize_p4_style, apply_p4_style_to_points,
 )
 
 
@@ -62,6 +63,54 @@ class Wing:
     is_enabled: bool = True
     # Выбранная модель для каждой точки: 'yolo', 'stage1', 'stage2'
     point_sources: List[str] = field(default_factory=lambda: ['stage2'] * 8)
+    # Базовый якорь автоматической точки P4 (в режиме balanced) для обратимого переключения школ
+    p4_balanced_anchor: Optional[Tuple[float, float]] = None
+    p4_style_applied: str = P4_STYLE_BALANCED
+
+    def can_apply_p4_style(self) -> bool:
+        """Проверить, была ли точка 4 (P4) поставлена автоматически (не вручную и не из эталонного .tps)."""
+        if len(self.points) != 8:
+            return False
+        if getattr(self.points[3], "is_manual", False):
+            return False
+        src3 = self.point_sources[3] if len(self.point_sources) > 3 else "manual"
+        if src3 in ("manual", "gt"):
+            return False
+        return True
+
+    def apply_p4_style(self, style: str, force: bool = False) -> bool:
+        """
+        Обратимо применить выбранный стиль постановки точки 4 (P4) к автоматическому крылу.
+        Ручные правки и импортированные эталоны (.tps / gt) не затрагиваются.
+        """
+        norm = normalize_p4_style(style)
+        if len(self.points) != 8:
+            return False
+        if not force and not self.can_apply_p4_style():
+            return False
+
+        active = self.get_active_points()
+        if len(active) != 8:
+            return False
+
+        if self.p4_balanced_anchor is None:
+            # Если стиль ранее не менялся - текущая активная P4 и есть базовый balanced-якорь
+            self.p4_balanced_anchor = (float(active[3][0]), float(active[3][1]))
+
+        anchor_pts = list(active)
+        anchor_pts[3] = (float(self.p4_balanced_anchor[0]), float(self.p4_balanced_anchor[1]))
+        shifted = apply_p4_style_to_points(anchor_pts, norm)
+        nx, ny = float(shifted[3][0]), float(shifted[3][1])
+
+        old_x, old_y = float(active[3][0]), float(active[3][1])
+        self.points[3].x = nx
+        self.points[3].y = ny
+        src3 = self.point_sources[3] if len(self.point_sources) > 3 else "manual"
+        if src3 == "stage2" and len(self.points_stage2) > 3:
+            self.points_stage2[3].x = nx
+            self.points_stage2[3].y = ny
+        self.p4_style_applied = norm
+        return math.hypot(nx - old_x, ny - old_y) > 1e-6
     
     def get_center(self) -> Tuple[float, float]:
         """Получить центр крыла"""
@@ -167,7 +216,19 @@ class ImageData:
     is_modified: bool = False
     source_format: str = ""
     queen_number: str = ""
+    tergite_color: str = ""
     analysis_results: Dict = field(default_factory=dict)
+
+    def apply_p4_style_all_wings(self, style: str) -> int:
+        """Применить стиль точки 4 ко всем автоматическим крыльям изображения и пересчитать индексы."""
+        norm = normalize_p4_style(style)
+        changed = 0
+        for wing in self.wings:
+            if wing.apply_p4_style(norm):
+                changed += 1
+        if changed > 0:
+            self.analyze_all_wings(force=True)
+        return changed
 
     def analyze_all_wings(self, force: bool = False):
         """Анализировать все крылья"""

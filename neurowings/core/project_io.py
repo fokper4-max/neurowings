@@ -8,6 +8,8 @@ def save_project(image, tps):
     path=Path(tps).with_suffix('.nw.json')
     payload={'schema':1,'image':image.path.name,'width':image.width,'height':image.height,
              'tps_sha256':hashlib.sha256(Path(tps).read_bytes()).hexdigest(),
+             'queen_number':str(getattr(image,'queen_number','') or ''),
+             'tergite_color':str(getattr(image,'tergite_color','') or ''),
              'wings':[asdict(w) for w in image.wings]}
     data=json.dumps(payload,ensure_ascii=False,allow_nan=False,default=float).encode('utf-8')
     fd,temp=tempfile.mkstemp(dir=path.parent,prefix=path.name,suffix='.tmp')
@@ -33,6 +35,15 @@ def load_project(image,tps):
         wing.point_sources=value.get('point_sources',['manual']*8)
         wing.is_enabled=bool(value.get('is_enabled', True))
         wing.bbox=BBox(**value['bbox']) if value.get('bbox') else None
+        anc = value.get('p4_balanced_anchor')
+        if isinstance(anc, (list, tuple)) and len(anc) == 2:
+            wing.p4_balanced_anchor = (float(anc[0]), float(anc[1]))
+        if value.get('p4_style_applied'):
+            wing.p4_style_applied = str(value.get('p4_style_applied'))
         wings.append(wing)
     image.wings=wings;image.width=data['width'];image.height=data['height']
+    if data.get('queen_number'):
+        image.queen_number = str(data.get('queen_number'))
+    if data.get('tergite_color'):
+        image.tergite_color = str(data.get('tergite_color'))
     return True

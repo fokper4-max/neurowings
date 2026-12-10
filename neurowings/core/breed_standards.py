@@ -446,6 +446,31 @@ def explain_wing_out_of_standard(
     }
 
 
+# Немецкий строгий стандарт Среднерусской (Mellifera) из CBeeWing / nordbiene.de (Кай Энгфер)
+CBEEWING_MELLIFERA_BOUNDS: Dict[str, List[float]] = {
+    "ci": [1.00, 1.90],
+    "dsa": [-12.00, 0.00],
+    "hi": [0.600, 0.923],
+}
+
+
+def get_cbeewing_preset_entries(base_entries: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """
+    Вернуть список эталонов с немецкими строгими границами Среднерусской (Mellifera)
+    из программы CBeeWing (Кай Энгфер / nordbiene.de: CI 1.00..1.90, DsA -12..0, HI 0.600..0.923).
+    Остальные породы сохраняются.
+    """
+    entries = copy.deepcopy(base_entries) if base_entries else get_default_breed_entries()
+    for e in entries:
+        if e.get("key") == "Mellifera":
+            e["ci"] = list(CBEEWING_MELLIFERA_BOUNDS["ci"])
+            e["dsa"] = list(CBEEWING_MELLIFERA_BOUNDS["dsa"])
+            e["hi"] = list(CBEEWING_MELLIFERA_BOUNDS["hi"])
+            e["enabled"] = True
+            break
+    return entries
+
+
 __all__ = [
     "DEFAULT_BREEDS",
     "DEFAULT_BREED_ORDER",
@@ -454,8 +479,10 @@ __all__ = [
     "DEFAULT_BREED_SHORT_NAMES_RU",
     "DEFAULT_BREED_COLORS_HEX",
     "CUSTOM_BREED_PALETTE",
+    "CBEEWING_MELLIFERA_BOUNDS",
     "get_breed_standards_path",
     "get_default_breed_entries",
+    "get_cbeewing_preset_entries",
     "get_all_breed_entries",
     "validate_breed_entry",
     "apply_breed_entries",

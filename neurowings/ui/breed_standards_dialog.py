@@ -31,6 +31,7 @@ from ..core.breed_standards import (
     CUSTOM_BREED_PALETTE,
     apply_breed_entries,
     get_all_breed_entries,
+    get_cbeewing_preset_entries,
     get_default_breed_entries,
     reset_breed_standards_to_defaults,
     validate_breed_entry,
@@ -43,8 +44,8 @@ class BreedStandardsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("📚 Эталоны пород пчёл (просмотр и редактирование)")
-        self.setMinimumSize(920, 480)
-        self.resize(980, 520)
+        self.setMinimumSize(940, 480)
+        self.resize(1040, 520)
         self._entries: List[Dict[str, Any]] = get_all_breed_entries()
         self._did_change = False
         self._setup_ui()
@@ -104,18 +105,26 @@ class BreedStandardsDialog(QDialog):
         actions_row = QHBoxLayout()
         actions_row.setSpacing(8)
 
-        self.btn_add = QPushButton("➕ Добавить породу")
+        self.btn_add = QPushButton("➕ Добавить")
         self.btn_add.setToolTip("Добавить новую породу или линию со своими границами CI, DsA и HI")
         self.btn_add.clicked.connect(self._on_add_breed)
         actions_row.addWidget(self.btn_add)
 
-        self.btn_delete = QPushButton("🗑 Удалить выбранную")
+        self.btn_delete = QPushButton("🗑 Удалить")
         self.btn_delete.setToolTip("Удалить добавленную породу (стандартные породы можно просто отключить галочкой)")
         self.btn_delete.clicked.connect(self._on_delete_selected)
         actions_row.addWidget(self.btn_delete)
 
-        self.btn_reset = QPushButton("↺ Сбросить к стандартам Карташёва")
-        self.btn_reset.setToolTip("Вернуть исходные заводские эталоны Карташёва в. 2.5")
+        self.btn_cbeewing = QPushButton("🇩🇪 СР: CBeeWing (Кай)")
+        self.btn_cbeewing.setToolTip(
+            "Подставить для Среднерусской (Mellifera) строгие немецкие границы CBeeWing / nordbiene.de "
+            "(Кай Энгфер: CI 1.00-1.90, DsA -12..0°, HI 0.600-0.923)"
+        )
+        self.btn_cbeewing.clicked.connect(self._on_apply_cbeewing_preset)
+        actions_row.addWidget(self.btn_cbeewing)
+
+        self.btn_reset = QPushButton("↺ Сброс (Карташёв)")
+        self.btn_reset.setToolTip("Вернуть исходные заводские эталоны А. Б. Карташёва в. 2.5")
         self.btn_reset.clicked.connect(self._on_reset_defaults)
         actions_row.addWidget(self.btn_reset)
 
@@ -291,6 +300,11 @@ class BreedStandardsDialog(QDialog):
             )
             return
         self.table.removeRow(row)
+
+    def _on_apply_cbeewing_preset(self):
+        current = self._collect_entries_from_table()
+        self._entries = get_cbeewing_preset_entries(current)
+        self._populate_table()
 
     def _on_reset_defaults(self):
         ans = QMessageBox.question(

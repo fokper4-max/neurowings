@@ -25,6 +25,7 @@ from .calculations import (
     ci_to_alpatov,
     ci_to_alpatov_classic,
     calculate_breed_probability,
+    calculate_breed_probability_parts,
     calculate_hybridization_score,
     calculate_ruttner_classes,
     calculate_breed_distance,
@@ -73,6 +74,7 @@ class ColonyAnalysisResult:
 
     breed_counts: Dict[str, int] = field(default_factory=dict)
     breed_probabilities: Dict[str, float] = field(default_factory=dict)
+    breed_prob_parts: Dict[str, float] = field(default_factory=dict)
     breed_distances: Dict[str, float] = field(default_factory=dict)
 
     dominant_breed: Optional[str] = None
@@ -445,9 +447,14 @@ class ColonyAnalysisService:
         if res.eval_breed and res.eval_breed in breed_probabilities:
             res.breed_match_pct = breed_probabilities[res.eval_breed] * 100.0
             res.breed_score = calculate_breed_match_score(res.breed_match_pct, score_mode)
+            if ci_values and dsa_values and hi_values:
+                res.breed_prob_parts = calculate_breed_probability_parts(
+                    ci_values, dsa_values, hi_values, res.eval_breed
+                )
         else:
             res.breed_match_pct = 0.0
             res.breed_score = 0
+            res.breed_prob_parts = {}
 
         cv_scale = 1.15 if is_free else 1.0
 

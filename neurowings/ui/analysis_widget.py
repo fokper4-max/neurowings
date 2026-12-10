@@ -20,9 +20,18 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
-from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
+from ..core.constants import (
+    BREEDS, BREED_NAMES_RU, TERGITE_COLOR_OPTIONS, format_breed_ru,
+)
 from ..core.breed_standards import explain_wing_out_of_standard
-from ..core.calculations import ci_to_alpatov
+from ..core.calculations import (
+    ci_to_alpatov,
+    P4_STYLE_BALANCED,
+    P4_STYLE_KARTASHOV,
+    P4_STYLE_CBEEWING,
+    P4_STYLE_LABELS,
+    normalize_p4_style,
+)
 from ..core.data_models import ImageData
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
@@ -235,8 +244,10 @@ def _call_generate_pdf_passport(
     analysis_result,
     subtitle: Optional[str] = None,
     queen_number: Optional[str] = None,
+    tergite_color: Optional[str] = None,
+    p4_style: Optional[str] = None,
 ):
-    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle и queen_number."""
+    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
@@ -252,6 +263,10 @@ def _call_generate_pdf_passport(
         kwargs["subtitle"] = subtitle
     if queen_number and (has_var_kw or "queen_number" in params):
         kwargs["queen_number"] = queen_number
+    if tergite_color and (has_var_kw or "tergite_color" in params):
+        kwargs["tergite_color"] = tergite_color
+    if p4_style and (has_var_kw or "p4_style" in params):
+        kwargs["p4_style"] = p4_style
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -262,8 +277,10 @@ class AnalysisWidget(QWidget):
     goto_source_wing_signal = pyqtSignal(str, int)
     merged_name_changed = pyqtSignal(str)
     breed_score_mode_changed = pyqtSignal(str)
+    p4_style_changed = pyqtSignal(str)
     open_breed_standards_requested = pyqtSignal()
     queen_number_changed = pyqtSignal(str)
+    tergite_color_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -276,6 +293,7 @@ class AnalysisWidget(QWidget):
         self.target_breed = "auto"
         self.mating_mode = "purebred"
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
+        self.p4_style = P4_STYLE_BALANCED
         self.last_result = None
         self._setup_ui()
 
@@ -323,7 +341,7 @@ class AnalysisWidget(QWidget):
 
         main_layout.addLayout(header)
 
-        # Переключатель правила начисления баллов в п.6 + поле номера матки для паспорта
+        # Строка 1 настроек: Шкала п.6 + стиль постановки точки 4 (P4)
         score_mode_row = QHBoxLayout()
         score_mode_row.setSpacing(8)
         lbl_score_mode = QLabel("Шкала п.6:")
@@ -331,8 +349,8 @@ class AnalysisWidget(QWidget):
         score_mode_row.addWidget(lbl_score_mode)
 
         self.score_mode_combo = QComboBox()
-        self.score_mode_combo.setMinimumWidth(285)
-        self.score_mode_combo.setMaximumWidth(355)
+        self.score_mode_combo.setMinimumWidth(265)
+        self.score_mode_combo.setMaximumWidth(330)
         self.score_mode_combo.addItem(
             "По Excel Карташёва (5 б. только за 100%)",
             BREED_SCORE_MODE_EXCEL,
@@ -349,22 +367,64 @@ class AnalysisWidget(QWidget):
         self.score_mode_combo.currentIndexChanged.connect(self._on_score_mode_combo_changed)
         score_mode_row.addWidget(self.score_mode_combo)
 
+        lbl_p4_style = QLabel("Точка 4 (P4):")
+        lbl_p4_style.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px; margin-left: 10px;")
+        score_mode_row.addWidget(lbl_p4_style)
+
+        self.p4_style_combo = QComboBox()
+        self.p4_style_combo.setMinimumWidth(245)
+        self.p4_style_combo.setMaximumWidth(330)
+        for style_key in (P4_STYLE_BALANCED, P4_STYLE_KARTASHOV, P4_STYLE_CBEEWING):
+            self.p4_style_combo.addItem(P4_STYLE_LABELS[style_key], style_key)
+        self.p4_style_combo.setToolTip(
+            "Выбор школы постановки точки 4 в острой развилке жилок (влияет на гантельный индекс HI):\n"
+            "• Стандарт NeuroWings (баланс) - по умолчанию, проверено на макрофото Карники и сканах;\n"
+            "• По осям жилок (А. Б. Карташёв, Рис. 15) - строго в пересечение осей тёмных жилок (чуть длиннее 3-4, ниже HI);\n"
+            "• Внутренний угол (CBeeWing / Кай Энгфер) - глубже в угол просвета ячейки (короче 3-4, выше HI).\n"
+            "Меняет только автоматически найденные точки 4; ручные правки и загруженные .tps не затрагиваются."
+        )
+        self.p4_style_combo.currentIndexChanged.connect(self._on_p4_style_combo_changed)
+        score_mode_row.addWidget(self.p4_style_combo)
+
+        score_mode_row.addStretch()
+        main_layout.addLayout(score_mode_row)
+
+        # Строка 2 настроек: Паспортные данные семьи (№ матки + окрас брюшка / желтизна тергитов)
+        passport_meta_row = QHBoxLayout()
+        passport_meta_row.setSpacing(8)
         lbl_queen = QLabel("№ матки:")
-        lbl_queen.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px; margin-left: 10px;")
-        score_mode_row.addWidget(lbl_queen)
+        lbl_queen.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px;")
+        passport_meta_row.addWidget(lbl_queen)
 
         self.queen_number_edit = QLineEdit()
         self.queen_number_edit.setPlaceholderText("напр. 21-2026 (в PDF-паспорт)")
         self.queen_number_edit.setMinimumWidth(165)
-        self.queen_number_edit.setMaximumWidth(230)
+        self.queen_number_edit.setMaximumWidth(220)
         self.queen_number_edit.setToolTip(
             "Необязательный номер матки - автоматически попадёт в шапку PDF-Паспорта и в Excel"
         )
         self.queen_number_edit.textChanged.connect(self._on_queen_number_edited)
-        score_mode_row.addWidget(self.queen_number_edit)
+        passport_meta_row.addWidget(self.queen_number_edit)
 
-        score_mode_row.addStretch()
-        main_layout.addLayout(score_mode_row)
+        lbl_tergite = QLabel("Окрас брюшка (тергиты):")
+        lbl_tergite.setStyleSheet("font-weight: bold; color: #334e68; font-size: 12px; margin-left: 10px;")
+        passport_meta_row.addWidget(lbl_tergite)
+
+        self.tergite_color_combo = QComboBox()
+        self.tergite_color_combo.setMinimumWidth(220)
+        self.tergite_color_combo.setMaximumWidth(290)
+        for val_key, label_txt in TERGITE_COLOR_OPTIONS:
+            self.tergite_color_combo.addItem(label_txt, val_key)
+        self.tergite_color_combo.setToolTip(
+            "Необязательный полевой признак - желтизна тергитов брюшка пчёл (по Руттнеру: O, e, E, 1-2R, 2-3R).\n"
+            "Попадает в шапку PDF-Паспорта, в Excel и помогает ИИ-расшифровке отличать близкие породы "
+            "(например, Карнику с тёмным брюшком от Итальянки с жёлтыми кольцами)."
+        )
+        self.tergite_color_combo.currentIndexChanged.connect(self._on_tergite_color_combo_changed)
+        passport_meta_row.addWidget(self.tergite_color_combo)
+
+        passport_meta_row.addStretch()
+        main_layout.addLayout(passport_meta_row)
 
         # Информационный баннер объединённой семьи (над analysis_table, не сдвигает её строки!)
         self.aggregate_banner = QFrame()
@@ -943,6 +1003,59 @@ class AnalysisWidget(QWidget):
             self.queen_number_edit.setText(val)
             self.queen_number_edit.blockSignals(False)
 
+    def _on_tergite_color_combo_changed(self, _index: int):
+        val = str(self.tergite_color_combo.currentData() or "").strip()
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            self.aggregate_meta["tergite_color"] = val
+        elif self.current_data is not None and hasattr(self.current_data, "tergite_color"):
+            self.current_data.tergite_color = val
+        self.tergite_color_changed.emit(val)
+
+    def get_tergite_color(self) -> str:
+        if hasattr(self, "tergite_color_combo"):
+            val = str(self.tergite_color_combo.currentData() or "").strip()
+            if val:
+                return val
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            return str(self.aggregate_meta.get("tergite_color") or "").strip()
+        if self.current_data is not None:
+            return str(getattr(self.current_data, "tergite_color", "") or "").strip()
+        return ""
+
+    def _sync_tergite_color_combo(self):
+        if not hasattr(self, "tergite_color_combo"):
+            return
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            val = str(self.aggregate_meta.get("tergite_color") or "").strip()
+        elif self.current_data is not None:
+            val = str(getattr(self.current_data, "tergite_color", "") or "").strip()
+        else:
+            val = ""
+        idx = self.tergite_color_combo.findData(val)
+        if idx < 0:
+            idx = 0
+        if idx != self.tergite_color_combo.currentIndex():
+            self.tergite_color_combo.blockSignals(True)
+            self.tergite_color_combo.setCurrentIndex(idx)
+            self.tergite_color_combo.blockSignals(False)
+
+    def _on_p4_style_combo_changed(self, _index: int):
+        style = normalize_p4_style(self.p4_style_combo.currentData())
+        if style == self.p4_style:
+            return
+        self.p4_style = style
+        self.p4_style_changed.emit(style)
+
+    def set_p4_style(self, style: str):
+        norm = normalize_p4_style(style)
+        self.p4_style = norm
+        if hasattr(self, "p4_style_combo"):
+            idx = self.p4_style_combo.findData(norm)
+            if idx >= 0 and idx != self.p4_style_combo.currentIndex():
+                self.p4_style_combo.blockSignals(True)
+                self.p4_style_combo.setCurrentIndex(idx)
+                self.p4_style_combo.blockSignals(False)
+
     def _on_score_mode_combo_changed(self, _index: int):
         mode = normalize_breed_score_mode(self.score_mode_combo.currentData())
         if mode == self.breed_score_mode:
@@ -1001,6 +1114,7 @@ class AnalysisWidget(QWidget):
         self.aggregate_mode = isinstance(image_data, list)
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
         self._sync_queen_number_edit()
+        self._sync_tergite_color_combo()
         if self.aggregate_mode:
             image_data_obj = SimpleNamespace(
                 wings=image_data, analysis_results={}, analyze_all_wings=lambda: None
@@ -1150,11 +1264,29 @@ class AnalysisWidget(QWidget):
         id_pct_display = round(res.breed_match_pct, 1)
         max_score_hint = getattr(res, "max_possible_score", 18)
         has_90_pct_hint = (90.0 <= res.breed_match_pct < 100.0 and id_pct_display < 100.0)
+        prob_parts = getattr(res, "breed_prob_parts", None) or {}
+        parts_inline = ""
+        parts_tip_line = ""
+        if prob_parts:
+            p_ci = prob_parts.get("ci", 0.0) * 100.0
+            p_dsa = prob_parts.get("dsa", 0.0) * 100.0
+            p_hi = prob_parts.get("hi", 0.0) * 100.0
+            parts_inline = f"CI {p_ci:.0f}% × DsA {p_dsa:.0f}% × HI {p_hi:.0f}%"
+            parts_tip_line = (
+                f"\nРазбивка 95%-го коридора по промерам: "
+                f"CI {p_ci:.1f}% × DsA {p_dsa:.1f}% × HI {p_hi:.1f}% = {id_pct_display:.1f}%."
+            )
+
         if effective_score_mode == BREED_SCORE_MODE_THRESHOLD_90:
-            breed_match_rule = "+5 от 90%, +4 от 80%, -1 за каждые 10% вниз (испр. порог)"
+            breed_match_rule = (
+                f"{parts_inline} | +5 от 90%, -1 за 10% (испр. порог)"
+                if parts_inline
+                else "+5 от 90%, +4 от 80%, -1 за каждые 10% вниз (испр. порог)"
+            )
             breed_match_tooltip = (
                 "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
-                "попадает внутрь стандарта оцениваемой породы.\n"
+                "попадает внутрь стандарта оцениваемой породы."
+                f"{parts_tip_line}\n"
                 "Включён исправленный порог п.6: 90.0-100.0% = +5 б., 80.0-89.9% = +4 б., "
                 "70.0-79.9% = +3 б., 60.0-69.9% = +2 б., 50.0-59.9% = +1 б., 40.0-49.9% = 0 б., 0% = -5 б."
             )
@@ -1168,12 +1300,17 @@ class AnalysisWidget(QWidget):
                 f"В Excel Карташёва 5 баллов дают только за ровно 100%; "
                 f"при учёте >90% как 5 б. будет +5 (итого {res.total_score + 1} из {max_score_hint})"
             )
-            breed_match_rule = "+5 за 100%, -1 за каждые 10% вниз"
+            breed_match_rule = (
+                f"{parts_inline} | +5 за 100%, -1 за 10%"
+                if parts_inline
+                else "+5 за 100%, -1 за каждые 10% вниз"
+            )
             if has_90_pct_hint:
                 breed_match_rule = f"{breed_match_rule} ({hint_90_text})"
             breed_match_tooltip = (
                 "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
-                "попадает внутрь стандарта оцениваемой породы.\n"
+                "попадает внутрь стандарта оцениваемой породы."
+                f"{parts_tip_line}\n"
                 "Формула Карташёва в. 2.5: 100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., "
                 "70-79.9% = +2 б., 60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
             )
@@ -1564,6 +1701,8 @@ class AnalysisWidget(QWidget):
                 analysis_result=analysis_res,
                 subtitle=subtitle,
                 queen_number=self.get_queen_number(),
+                tergite_color=self.get_tergite_color(),
+                p4_style=self.p4_style,
             )
             QMessageBox.information(self, "PDF-Паспорт готов", f"PDF-Паспорт пчелосемьи успешно сохранён:\n{path}")
         except Exception as exc:
@@ -1669,6 +1808,11 @@ class AnalysisWidget(QWidget):
         if queen_num:
             ws.cell(extra_row, 1, "Номер матки:").font = Font(bold=True)
             ws.cell(extra_row, 2, queen_num)
+            extra_row += 1
+        tergite_val = self.get_tergite_color()
+        if tergite_val:
+            ws.cell(extra_row, 1, "Окрас брюшка (тергиты):").font = Font(bold=True)
+            ws.cell(extra_row, 2, tergite_val)
             extra_row += 1
 
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):

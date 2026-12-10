@@ -314,26 +314,22 @@ def get_breed_scores(
 
 
 
-def calculate_breed_probability(
+def calculate_breed_probability_parts(
     ci_values: List[float],
     dsa_values: List[float],
     hi_values: List[float],
-    breed_name: str
-) -> float:
+    breed_name: str,
+) -> Dict[str, float]:
     """
-    Рассчитать вероятность соответствия породе 1:1 как в Excel (58 WD.xlsm, лист "Результаты", K23:K26).
+    Рассчитать доли перекрытия 95%-го коридора семьи с эталоном породы по CI, DsA и HI
+    и их произведение (1:1 как в Excel А. Б. Карташёва в. 2.5, лист «Результаты», K23:K26).
 
-    Excel делает так:
-    - Считает среднее и STDEV (выборочное, ddof=1) по значениям (как на листе "Индексы")
-    - STDEV округляется до 3 знаков (ROUND(...,3))
-    - Доверительный интервал (95%): [mean - stdev*1.96, mean + stdev*1.96]
-    - Вероятность = (объём пересечения интервала семьи с диапазонами породы по CI, DsA, HI)
-                    / (объём интервала семьи)
+    Возвращает словарь {"ci": p_ci, "dsa": p_dsa, "hi": p_hi, "total": p_ci * p_dsa * p_hi} (в долях 0..1).
     """
     from .constants import BREED_RANGES
 
     if breed_name not in BREED_RANGES:
-        return 0.0
+        return {"ci": 0.0, "dsa": 0.0, "hi": 0.0, "total": 0.0}
 
     def _mean_stdev(values: List[float]) -> Tuple[float, float]:
         vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
@@ -350,7 +346,6 @@ def calculate_breed_probability(
     def _interval(mean: float, stdev: float) -> tuple[float, float]:
         lo = mean - stdev * 1.96
         hi = mean + stdev * 1.96
-        # Excel не делает доп. округления тут, оставляем как есть
         return lo, hi
 
     def _overlap(a_lo: float, a_hi: float, b_lo: float, b_hi: float) -> float:
@@ -366,20 +361,129 @@ def calculate_breed_probability(
     dsa_lo, dsa_hi = _interval(dsa_mean, dsa_sd)
     hi_lo, hi_hi = _interval(hi_mean, hi_sd)
 
-    fam_vol = (ci_hi - ci_lo) * (dsa_hi - dsa_lo) * (hi_hi - hi_lo)
-    if fam_vol <= 0:
-        return float(all(BREED_RANGES[breed_name][key][0] <= value <= BREED_RANGES[breed_name][key][1] for key,value in [("CI",ci_mean),("DsA",dsa_mean),("HI",hi_mean)]))
-
     br = BREED_RANGES[breed_name]
-    ov_ci = _overlap(ci_lo, ci_hi, br['CI'][0], br['CI'][1])
-    ov_dsa = _overlap(dsa_lo, dsa_hi, br['DsA'][0], br['DsA'][1])
-    ov_hi = _overlap(hi_lo, hi_hi, br['HI'][0], br['HI'][1])
+    ci_w = ci_hi - ci_lo
+    dsa_w = dsa_hi - dsa_lo
+    hi_w = hi_hi - hi_lo
 
-    inter_vol = ov_ci * ov_dsa * ov_hi
-    return float(inter_vol / fam_vol)
+    p_ci = (_overlap(ci_lo, ci_hi, br['CI'][0], br['CI'][1]) / ci_w) if ci_w > 0 else float(br['CI'][0] <= ci_mean <= br['CI'][1])
+    p_dsa = (_overlap(dsa_lo, dsa_hi, br['DsA'][0], br['DsA'][1]) / dsa_w) if dsa_w > 0 else float(br['DsA'][0] <= dsa_mean <= br['DsA'][1])
+    p_hi = (_overlap(hi_lo, hi_hi, br['HI'][0], br['HI'][1]) / hi_w) if hi_w > 0 else float(br['HI'][0] <= hi_mean <= br['HI'][1])
+    total = float(p_ci * p_dsa * p_hi)
+    return {
+        "ci": float(p_ci),
+        "dsa": float(p_dsa),
+        "hi": float(p_hi),
+        "total": total,
+    }
 
 
-# Стандартные границы классов гистограмм листа «Графики» программы В.А. Карташёва
+def calculate_breed_probability(
+    ci_values: List[float],
+    dsa_values: List[float],
+    hi_values: List[float],
+    breed_name: str
+) -> float:
+    """
+    Рассчитать вероятность соответствия породе 1:1 как в Excel (58 WD.xlsm, лист "Результаты", K23:K26).
+
+    Excel делает так:
+    - Считает среднее и STDEV (выборочное, ddof=1) по значениям (как на листе "Индексы")
+    - STDEV округляется до 3 знаков (ROUND(...,3))
+    - Доверительный интервал (95%): [mean - stdev*1.96, mean + stdev*1.96]
+    - Вероятность = (объём пересечения интервала семьи с диапазонами породы по CI, DsA, HI)
+                    / (объём интервала семьи)
+    """
+    return calculate_breed_probability_parts(ci_values, dsa_values, hi_values, breed_name)["total"]
+
+
+# =============================================================================
+# СТИЛЬ ПОСТАНОВКИ ТОЧКИ 4 (P4 - ОСТРАЯ РАЗВИЛКА ЖИЛОК ДЛЯ HI)
+# =============================================================================
+
+P4_STYLE_BALANCED = "balanced"
+P4_STYLE_KARTASHOV = "kartashov_axes"
+P4_STYLE_CBEEWING = "cbeewing_inner"
+
+P4_STYLE_LABELS: Dict[str, str] = {
+    P4_STYLE_BALANCED: "Стандарт NeuroWings (баланс)",
+    P4_STYLE_KARTASHOV: "По осям жилок (А. Б. Карташёв, Рис. 15)",
+    P4_STYLE_CBEEWING: "Внутренний угол (CBeeWing / Кай Энгфер)",
+}
+
+P4_STYLE_SHORT_LABELS: Dict[str, str] = {
+    P4_STYLE_BALANCED: "баланс NeuroWings",
+    P4_STYLE_KARTASHOV: "оси жилок (А. Б. Карташёв)",
+    P4_STYLE_CBEEWING: "угол ячейки (CBeeWing)",
+}
+
+_P4_STYLE_DELTAS: Dict[str, float] = {
+    P4_STYLE_BALANCED: 0.0,
+    P4_STYLE_KARTASHOV: -0.0087,  # Строго к пересечению осей тёмных жилок (проверено на эталоне 4800 DPI А. Б. Карташёва)
+    P4_STYLE_CBEEWING: +0.0060,   # Глубже во внутренний угол просвета ячейки (школа CooRecorder / CBeeWing)
+}
+
+
+def normalize_p4_style(style: Optional[str]) -> str:
+    """Нормализовать код стиля постановки точки 4 ('balanced', 'kartashov_axes', 'cbeewing_inner')."""
+    s = str(style or "").strip().lower()
+    if s in _P4_STYLE_DELTAS:
+        return s
+    return P4_STYLE_BALANCED
+
+
+def p4_style_delta_span(style: Optional[str]) -> float:
+    """Вернуть относительный сдвиг точки P4 вдоль биссектрисы развилки (в долях от длины крыла P1-P2)."""
+    return float(_P4_STYLE_DELTAS[normalize_p4_style(style)])
+
+
+def apply_p4_style_to_points(
+    base_points: List[Point],
+    style: Optional[str] = P4_STYLE_BALANCED,
+) -> List[Point]:
+    """
+    Применить выбранную школу постановки точки 4 (P4) к 8 базовым точкам крыла (в режиме balanced).
+    Сдвигает только P4 (индекс 3) вдоль биссектрисы развилки жилок P4->P3 и P4->P5;
+    остальные 7 точек (и CI, и DsA) остаются полностью неизменными.
+    """
+    out = [(float(x), float(y)) for x, y in (base_points or [])]
+    if len(out) != 8:
+        return out
+    delta = p4_style_delta_span(style)
+    if abs(delta) < 1e-9:
+        return out
+
+    p1x, p1y = out[0]
+    p2x, p2y = out[1]
+    span = float(np.hypot(p2x - p1x, p2y - p1y))
+    if span < 20.0:
+        return out
+
+    p3x, p3y = out[2]
+    p4x, p4y = out[3]
+    p5x, p5y = out[4]
+
+    v43x, v43y = p3x - p4x, p3y - p4y
+    n43 = float(np.hypot(v43x, v43y))
+    v45x, v45y = p5x - p4x, p5y - p4y
+    n45 = float(np.hypot(v45x, v45y))
+    if n43 < 1e-3 or n45 < 1e-3:
+        return out
+
+    bx = v43x / n43 + v45x / n45
+    by = v43y / n43 + v45y / n45
+    nb = float(np.hypot(bx, by))
+    if nb < 1e-3:
+        return out
+
+    bx /= nb
+    by /= nb
+    shift = delta * span
+    out[3] = (float(p4x + shift * bx), float(p4y + shift * by))
+    return out
+
+
+# Стандартные границы классов гистограмм листа «Графики» программы А.Б. Карташёва
 # «Порода по крыльям» в. 2.5_16.11.22.xls (Руттнер для КИ, Крубер для ДС и ГИ)
 KARTASHOV_CI_BOUNDS: Tuple[float, ...] = (
     0.71, 0.76, 0.81, 0.87, 0.93, 1.00, 1.07, 1.14, 1.22, 1.31,
@@ -429,7 +533,7 @@ def calculate_hybridization_score(
     mating_mode: str = "purebred",
 ) -> int:
     """
-    Рассчитать баллы за гибридизацию строго 1:1 по алгоритму В.А. Карташёва
+    Рассчитать баллы за гибридизацию строго 1:1 по алгоритму А.Б. Карташёва
     («Порода по крыльям» в. 2.5_16.11.22.xls, листы «Графики» и «Анализ»).
 
     Использует фиксированные шкалы классов Руттнера (CI) и Крубера (DsA, HI)

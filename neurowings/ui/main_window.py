@@ -66,6 +66,11 @@ from ..core.aek_io import (
 )
 from ..core.pdf_passport import generate_pdf_passport
 from ..core.breed_standards import load_custom_breed_standards
+from ..core.calculations import (
+    P4_STYLE_BALANCED,
+    P4_STYLE_LABELS,
+    normalize_p4_style,
+)
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
@@ -464,9 +469,11 @@ class MainWindow(QMainWindow):
         self.current_folder: Optional[Path] = None
         self.target_breed: str = "auto"
         self._merged_queen_number: str = ""
+        self._merged_tergite_color: str = ""
         load_custom_breed_standards()
         self._calc_prefs_path = Path.home() / ".neurowings_calc_prefs.json"
         self.breed_score_mode: str = self._load_breed_score_mode()
+        self.p4_style: str = self._load_p4_style()
 
         # Модели и вычислительный профиль железа
         self.compute_profile = HardwareProfiler.apply_profile("auto")
@@ -794,7 +801,13 @@ class MainWindow(QMainWindow):
             self.analysis_widget.open_breed_standards_requested.connect(self._show_breed_standards)
         if hasattr(self.analysis_widget, "queen_number_changed"):
             self.analysis_widget.queen_number_changed.connect(self._on_queen_number_changed)
+        if hasattr(self.analysis_widget, "tergite_color_changed"):
+            self.analysis_widget.tergite_color_changed.connect(self._on_tergite_color_changed)
+        if hasattr(self.analysis_widget, "p4_style_changed"):
+            self.analysis_widget.p4_style_changed.connect(self._on_p4_style_changed)
         self.analysis_widget.set_breed_score_mode(self.breed_score_mode, refresh=False)
+        if hasattr(self.analysis_widget, "set_p4_style"):
+            self.analysis_widget.set_p4_style(self.p4_style)
         self.analysis_widget.save_tps_callback = self._save_tps
         self.tab_widget.addTab(self.analysis_widget, "📊 Анализ результатов")
 
@@ -811,6 +824,7 @@ class MainWindow(QMainWindow):
         # Вкладка интерпретации
         self.interpretation_widget = InterpretationWidget()
         self.interpretation_widget.set_breed_score_mode(self.breed_score_mode)
+        self.interpretation_widget.p4_style = self.p4_style
         self.interpretation_widget.target_breed_changed.connect(self._on_target_breed_changed)
         if hasattr(self.interpretation_widget, "breed_score_mode_changed"):
             self.interpretation_widget.breed_score_mode_changed.connect(self._on_breed_score_mode_changed)
@@ -1432,24 +1446,36 @@ class MainWindow(QMainWindow):
         elif current_w is self.global_interpretation_widget:
             self._update_global_interpretation(force=True)
 
-    def _load_breed_score_mode(self) -> str:
+    def _load_calc_prefs_dict(self) -> dict:
         try:
             if self._calc_prefs_path.exists():
                 data = json.loads(self._calc_prefs_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return normalize_breed_score_mode(data.get("breed_score_mode"))
+                    return data
         except Exception:
             pass
-        return BREED_SCORE_MODE_EXCEL
+        return {}
 
-    def _save_breed_score_mode(self) -> None:
+    def _save_calc_prefs(self) -> None:
         try:
+            payload = self._load_calc_prefs_dict()
+            payload["breed_score_mode"] = self.breed_score_mode
+            payload["p4_style"] = getattr(self, "p4_style", P4_STYLE_BALANCED)
             self._calc_prefs_path.write_text(
-                json.dumps({"breed_score_mode": self.breed_score_mode}, ensure_ascii=False, indent=2),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except Exception:
             pass
+
+    def _load_breed_score_mode(self) -> str:
+        return normalize_breed_score_mode(self._load_calc_prefs_dict().get("breed_score_mode"))
+
+    def _save_breed_score_mode(self) -> None:
+        self._save_calc_prefs()
+
+    def _load_p4_style(self) -> str:
+        return normalize_p4_style(self._load_calc_prefs_dict().get("p4_style"))
 
     def _on_queen_number_changed(self, queen_num: str):
         cleaned = (queen_num or "").strip()
@@ -1461,6 +1487,53 @@ class MainWindow(QMainWindow):
                 self.interpretation_widget.aggregate_meta["queen_number"] = cleaned
         elif self.current_image is not None:
             self.current_image.queen_number = cleaned
+
+    def _on_tergite_color_changed(self, tergite_val: str):
+        cleaned = (tergite_val or "").strip()
+        if self.single_wing_mode:
+            self._merged_tergite_color = cleaned
+            if hasattr(self, "interpretation_widget") and isinstance(
+                getattr(self.interpretation_widget, "aggregate_meta", None), dict
+            ):
+                self.interpretation_widget.aggregate_meta["tergite_color"] = cleaned
+        elif self.current_image is not None:
+            self.current_image.tergite_color = cleaned
+        self._update_interpretation_widgets()
+
+    def _on_p4_style_changed(self, style: str):
+        norm = normalize_p4_style(style)
+        self.p4_style = norm
+        self._save_calc_prefs()
+        if hasattr(self, "analysis_widget") and hasattr(self.analysis_widget, "set_p4_style"):
+            self.analysis_widget.set_p4_style(norm)
+        if hasattr(self, "interpretation_widget"):
+            self.interpretation_widget.p4_style = norm
+
+        total_updated = 0
+        for img in self.images.values():
+            if img and img.wings and hasattr(img, "apply_p4_style_all_wings"):
+                updated = img.apply_p4_style_all_wings(norm)
+                if updated > 0:
+                    total_updated += updated
+                    img.is_modified = True
+                    self._auto_save_tps(img)
+
+        self._update_wings_list()
+        self._update_display()
+        self._update_analysis_widget()
+        self._update_batch_widget()
+        self._update_interpretation_widgets()
+        label = P4_STYLE_LABELS.get(norm, norm)
+        if total_updated > 0:
+            self.statusBar().showMessage(
+                f"🎯 Точка 4 ({label}): пересчитано автоматических крыльев - {total_updated}",
+                4500,
+            )
+        else:
+            self.statusBar().showMessage(
+                f"🎯 Точка 4 переключена: {label} (применится к автоматическому распознаванию; ручные и .tps не затронуты)",
+                5000,
+            )
 
     def _show_breed_standards(self):
         """Открыть справочник и редактор эталонов пород с пересчётом всех вкладок."""
@@ -1514,141 +1587,281 @@ class MainWindow(QMainWindow):
         self._update_batch_widget()
 
     def _apply_light_theme(self):
-        """Применить светлую тему оформления (с адаптивным размером шрифта под разрешение монитора)"""
+        """Применить современную лёгкую светлую тему (чистый QSS, 0 лишней ОЗУ, адаптация под любое разрешение)."""
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.setStyle("Fusion")
         base_px = getattr(self, "_ui_font_px", 13)
+        if sys.platform == "win32":
+            font_family_rule = 'font-family: "Segoe UI", Arial, sans-serif;'
+        elif sys.platform == "darwin":
+            font_family_rule = 'font-family: "Helvetica Neue", Arial, sans-serif;'
+        else:
+            font_family_rule = 'font-family: "DejaVu Sans", Arial, sans-serif;'
         style = """
             QMainWindow, QWidget {
-                background-color: #f5f5f5;
-                color: #222222;
+                background-color: #f4f6fa;
+                color: #1e293b;
+                __FONT_FAMILY__
                 font-size: __BASE_PX__px;
             }
             QGroupBox {
                 background-color: #ffffff;
-                border: 1px solid #cccccc;
-                border-radius: 5px;
-                margin-top: 10px;
-                padding: 10px;
-                font-weight: bold;
+                border: 1px solid #dbe3ee;
+                border-radius: 8px;
+                margin-top: 12px;
+                padding: 10px 10px 8px 10px;
+                font-weight: 600;
+                color: #1e3a8a;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-            }
-            QTableWidget {
+                left: 12px;
+                padding: 0 6px;
                 background-color: #ffffff;
-                alternate-background-color: #f9f9f9;
-                gridline-color: #dddddd;
-                border: 1px solid #cccccc;
+                border-radius: 4px;
+            }
+            QTableWidget, QTableView {
+                background-color: #ffffff;
+                alternate-background-color: #f8fafc;
+                gridline-color: #e2e8f0;
+                border: 1px solid #dbe3ee;
+                border-radius: 6px;
+                selection-background-color: #dbeafe;
+                selection-color: #0f172a;
             }
             QTableWidget::item {
-                padding: 5px;
+                padding: 5px 6px;
             }
             QTableWidget::item:selected {
-                background-color: #4a90e2;
-                color: white;
+                background-color: #dbeafe;
+                color: #0f172a;
             }
             QHeaderView::section {
-                background-color: #e0e0e0;
-                color: #222222;
-                padding: 5px;
-                border: 1px solid #cccccc;
-                font-weight: bold;
+                background-color: #f1f5f9;
+                color: #334155;
+                padding: 6px 8px;
+                border: none;
+                border-right: 1px solid #e2e8f0;
+                border-bottom: 1px solid #cbd5e1;
+                font-weight: 600;
             }
             QPushButton, QToolButton {
                 background-color: #ffffff;
-                border: 1px solid #cccccc;
-                border-radius: 3px;
-                padding: 5px 10px;
-                color: #222222;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 5px 11px;
+                color: #1e293b;
             }
             QPushButton:hover, QToolButton:hover {
-                background-color: #e8f4fd;
-                border-color: #4a90e2;
+                background-color: #eff6ff;
+                border-color: #60a5fa;
+                color: #1d4ed8;
             }
             QPushButton:pressed, QToolButton:pressed {
-                background-color: #d0e8f7;
+                background-color: #dbeafe;
+                border-color: #2563eb;
+            }
+            QPushButton:checked, QToolButton:checked {
+                background-color: #dbeafe;
+                border-color: #2563eb;
+                color: #1d4ed8;
+                font-weight: 600;
+            }
+            QPushButton:disabled, QToolButton:disabled {
+                background-color: #f8fafc;
+                color: #94a3b8;
+                border-color: #e2e8f0;
+            }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+                background-color: #ffffff;
+                color: #1e293b;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 4px 8px;
+                min-height: 22px;
+            }
+            QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+                border-color: #94a3b8;
+            }
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+                border: 1.5px solid #2563eb;
+                background-color: #ffffff;
+            }
+            QComboBox {
+                padding-right: 24px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #ffffff;
+                color: #1e293b;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                selection-background-color: #eff6ff;
+                selection-color: #1d4ed8;
+                padding: 3px;
             }
             QListWidget {
                 background-color: #ffffff;
-                border: 1px solid #cccccc;
+                border: 1px solid #dbe3ee;
+                border-radius: 6px;
+                padding: 2px;
             }
             QListWidget::item {
-                padding: 5px;
+                padding: 5px 7px;
+                border-radius: 4px;
+            }
+            QListWidget::item:hover {
+                background-color: #f1f5f9;
             }
             QListWidget::item:selected {
-                background-color: #4a90e2;
-                color: white;
+                background-color: #dbeafe;
+                color: #0f172a;
+                font-weight: 600;
             }
             QLabel {
-                color: #222222;
+                color: #1e293b;
+                background-color: transparent;
             }
-            QCheckBox {
-                color: #222222;
-            }
-            QRadioButton {
-                color: #222222;
+            QCheckBox, QRadioButton {
+                color: #1e293b;
+                spacing: 6px;
+                background-color: transparent;
             }
             QTabWidget::pane {
-                border: 1px solid #cccccc;
+                border: 1px solid #dbe3ee;
+                border-radius: 6px;
                 background-color: #ffffff;
+                top: -1px;
             }
             QTabBar::tab {
-                background-color: #e0e0e0;
-                color: #222222;
-                border: 1px solid #cccccc;
+                background-color: #eef2f7;
+                color: #475569;
+                border: 1px solid #dbe3ee;
                 border-bottom: none;
-                padding: 6px 10px;
-                margin-right: 1px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                padding: 7px 13px;
+                margin-right: 3px;
             }
             QTabBar::tab:selected {
                 background-color: #ffffff;
-                color: #1864ab;
-                border-top: 2px solid #1971c2;
+                color: #1d4ed8;
+                border-top: 3px solid #2563eb;
                 padding-top: 5px;
+                font-weight: 600;
             }
-            QTabBar::tab:hover {
-                background-color: #e8f4fd;
+            QTabBar::tab:hover:!selected {
+                background-color: #e2e8f0;
+                color: #1e293b;
             }
             QMenuBar {
-                background-color: #f0f0f0;
-                color: #222222;
+                background-color: #ffffff;
+                color: #1e293b;
+                border-bottom: 1px solid #e2e8f0;
+                padding: 2px 4px;
+            }
+            QMenuBar::item {
+                padding: 4px 9px;
+                border-radius: 4px;
             }
             QMenuBar::item:selected {
-                background-color: #4a90e2;
-                color: white;
+                background-color: #eff6ff;
+                color: #1d4ed8;
             }
             QMenu {
                 background-color: #ffffff;
-                color: #222222;
-                border: 1px solid #cccccc;
+                color: #1e293b;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 18px 6px 12px;
+                border-radius: 4px;
             }
             QMenu::item:selected {
-                background-color: #4a90e2;
-                color: white;
+                background-color: #eff6ff;
+                color: #1d4ed8;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #e2e8f0;
+                margin: 4px 6px;
             }
             QToolBar {
-                background-color: #f0f0f0;
+                background-color: #ffffff;
                 border: none;
-                spacing: 3px;
+                border-bottom: 1px solid #e2e8f0;
+                spacing: 4px;
+                padding: 4px 6px;
             }
             QToolBar QToolButton {
-                padding: 4px 7px;
+                padding: 5px 9px;
+                border-radius: 6px;
             }
             QStatusBar {
-                background-color: #f0f0f0;
-                color: #222222;
+                background-color: #ffffff;
+                color: #475569;
+                border-top: 1px solid #e2e8f0;
+            }
+            QSplitter::handle {
+                background-color: #e2e8f0;
+            }
+            QSplitter::handle:hover {
+                background-color: #93c5fd;
             }
             QProgressBar {
-                border: 1px solid #cccccc;
-                border-radius: 3px;
+                border: 1px solid #cbd5e1;
+                border-radius: 6px;
                 text-align: center;
-                background-color: #ffffff;
+                background-color: #f1f5f9;
+                color: #1e293b;
+                font-weight: 600;
             }
             QProgressBar::chunk {
-                background-color: #4a90e2;
+                background-color: #2563eb;
+                border-radius: 5px;
             }
-        """.replace("__BASE_PX__", str(base_px))
+            QScrollBar:vertical {
+                background: transparent;
+                width: 9px;
+                margin: 2px;
+            }
+            QScrollBar::handle:vertical {
+                background: #cbd5e1;
+                border-radius: 4px;
+                min-height: 24px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            QScrollBar:horizontal {
+                background: transparent;
+                height: 9px;
+                margin: 2px;
+            }
+            QScrollBar::handle:horizontal {
+                background: #cbd5e1;
+                border-radius: 4px;
+                min-width: 24px;
+            }
+            QScrollBar::handle:horizontal:hover {
+                background: #94a3b8;
+            }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+                width: 0px;
+            }
+            QToolTip {
+                background-color: #1e293b;
+                color: #f8fafc;
+                border: 1px solid #334155;
+                border-radius: 5px;
+                padding: 5px 8px;
+            }
+        """.replace("__BASE_PX__", str(base_px)).replace("__FONT_FAMILY__", font_family_rule)
         self.setStyleSheet(style)
 
     def _load_models(self):
@@ -3554,6 +3767,8 @@ class MainWindow(QMainWindow):
 
         if recognized_wing is not None:
             wing = recognized_wing
+            if hasattr(wing, "apply_p4_style"):
+                wing.apply_p4_style(getattr(self, "p4_style", P4_STYLE_BALANCED))
             self.statusBar().showMessage("✅ Крыло в рамке автоматически распознано (8 точек)!")
         else:
             # Создаём 8 точек внутри рамки по анатомическому шаблону, чтобы их было видно и удобно поправить мышкой
@@ -3603,6 +3818,8 @@ class MainWindow(QMainWindow):
                     model_stage2_portable=self.model_stage2_portable,
                 )
                 if rec is not None:
+                    if hasattr(rec, "apply_p4_style"):
+                        rec.apply_p4_style(getattr(self, "p4_style", P4_STYLE_BALANCED))
                     wing.points = rec.points
                     wing.points_yolo = rec.points_yolo
                     if isinstance(getattr(rec, "points_stage1", None), list):
@@ -3610,6 +3827,8 @@ class MainWindow(QMainWindow):
                     if isinstance(getattr(rec, "points_stage2", None), list):
                         wing.points_stage2 = list(rec.points_stage2)
                     wing.point_sources = rec.point_sources
+                    wing.p4_balanced_anchor = getattr(rec, "p4_balanced_anchor", None)
+                    wing.p4_style_applied = getattr(rec, "p4_style_applied", P4_STYLE_BALANCED)
 
         self.current_image.is_modified = True
         self.current_image.analyze_all_wings()
@@ -3640,6 +3859,8 @@ class MainWindow(QMainWindow):
         )
         if rec is not None:
             self._remember_edit()
+            if hasattr(rec, "apply_p4_style"):
+                rec.apply_p4_style(getattr(self, "p4_style", P4_STYLE_BALANCED))
             wing.points = rec.points
             wing.points_yolo = rec.points_yolo
             if isinstance(getattr(rec, "points_stage1", None), list):
@@ -3647,6 +3868,8 @@ class MainWindow(QMainWindow):
             if isinstance(getattr(rec, "points_stage2", None), list):
                 wing.points_stage2 = list(rec.points_stage2)
             wing.point_sources = rec.point_sources
+            wing.p4_balanced_anchor = getattr(rec, "p4_balanced_anchor", None)
+            wing.p4_style_applied = getattr(rec, "p4_style_applied", P4_STYLE_BALANCED)
             self.current_image.is_modified = True
             self.current_image.analyze_all_wings()
             self._auto_save_tps(self.current_image)
@@ -3972,6 +4195,10 @@ class MainWindow(QMainWindow):
             if path_str in self.images:
                 img_data = self.images[path_str]
                 img_data.wings = sorted(wings, key=lambda w: (round(w.get_center()[1] / 400), w.get_center()[0]))
+                if hasattr(img_data, "apply_p4_style_all_wings"):
+                    for w in img_data.wings:
+                        if hasattr(w, "apply_p4_style"):
+                            w.apply_p4_style(getattr(self, "p4_style", P4_STYLE_BALANCED))
                 img_data.is_modified = True
                 img_data.analysis_results = {}
                 img_data.is_processed = True
@@ -4623,6 +4850,7 @@ class MainWindow(QMainWindow):
             "sample_name": sample_name,
             "auto_sample_name": auto_sample_name,
             "queen_number": getattr(self, "_merged_queen_number", ""),
+            "tergite_color": getattr(self, "_merged_tergite_color", ""),
             "source_paths": source_paths,
             "source_files": [p.name for p in source_paths],
             "wing_sources": wing_sources,

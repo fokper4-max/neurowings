@@ -3540,5 +3540,158 @@ class Regression(unittest.TestCase):
     finally:
      reset_breed_standards_to_defaults(save=False)
 
+ def test_p4_style_tergite_color_cbeewing_preset_and_prob_parts(self):
+  """Проверка v2.7.2: обратимый стиль точки 4, желтизна тергитов (UI/PDF/Excel/AI/JSON), пресет CBeeWing и 3D-разбивка п.6."""
+  from unittest.mock import patch
+  import openpyxl
+  from PyQt5.QtWidgets import QApplication
+  from neurowings.core.constants import TERGITE_COLOR_OPTIONS
+  from neurowings.core.calculations import (
+   P4_STYLE_BALANCED,
+   P4_STYLE_KARTASHOV,
+   P4_STYLE_CBEEWING,
+   calculate_breed_probability_parts,
+  )
+  from neurowings.core.breed_standards import (
+   CBEEWING_MELLIFERA_BOUNDS,
+   get_cbeewing_preset_entries,
+   reset_breed_standards_to_defaults,
+  )
+  from neurowings.core.data_models import ImageData, Wing, WingPoint
+  from neurowings.core.colony_analysis import analyze_colony
+  from neurowings.core.ai_interpreter import build_colony_ai_payload, build_offline_human_explanation
+  from neurowings.core.pdf_passport import generate_pdf_passport
+  from neurowings.core.project_io import save_project, load_project
+  from neurowings.core.tps_io import save_tps_from_image
+  from neurowings.ui.analysis_widget import AnalysisWidget
+  from neurowings.ui.breed_standards_dialog import BreedStandardsDialog
+
+  app = QApplication.instance() or QApplication([])
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp_dir = Path(tmp)
+   with patch("pathlib.Path.home", return_value=tmp_dir):
+    reset_breed_standards_to_defaults(save=False)
+    try:
+     # 1. Базовое автоматическое крыло (stage2) + ручное крыло (manual) + эталонное (.tps / gt)
+     base_pts = [
+      (100.0, 200.0), (740.0, 200.0), (420.0, 230.0), (260.0, 235.0),
+      (425.0, 340.0), (510.0, 380.0), (565.0, 375.0), (410.0, 500.0),
+     ]
+     auto_w = Wing(
+      points=[WingPoint(x, y, is_manual=False) for x, y in base_pts],
+      points_stage2=[WingPoint(x, y, is_manual=False) for x, y in base_pts],
+      point_sources=["stage2"] * 8,
+     )
+     manual_w = Wing(
+      points=[WingPoint(x, y, is_manual=True) for x, y in base_pts],
+      point_sources=["manual"] * 8,
+     )
+     gt_w = Wing(
+      points=[WingPoint(x, y, is_manual=False) for x, y in base_pts],
+      points_gt=[WingPoint(x, y, is_manual=False) for x, y in base_pts],
+      point_sources=["gt"] * 8,
+     )
+     img = ImageData(
+      path=tmp_dir / "sample_27.jpg",
+      wings=[auto_w, manual_w, gt_w],
+      width=1200,
+      height=800,
+      queen_number="27-SR",
+      tergite_color=TERGITE_COLOR_OPTIONS[1][0],
+     )
+     img.analyze_all_wings()
+     hi_bal = auto_w.analysis.HI
+     ci_bal = auto_w.analysis.CI
+     dsa_bal = auto_w.analysis.DsA
+     p4_orig = auto_w.get_active_points()[3]
+
+     # Переключаем на «По осям жилок (Карташёв)» -> сдвигается ТОЛЬКО auto_w, HI падает, CI и DsA неизменны
+     changed = img.apply_p4_style_all_wings(P4_STYLE_KARTASHOV)
+     self.assertEqual(changed, 1)
+     self.assertLess(auto_w.analysis.HI, hi_bal - 0.015)
+     self.assertAlmostEqual(auto_w.analysis.CI, ci_bal, places=6)
+     self.assertAlmostEqual(auto_w.analysis.DsA, dsa_bal, places=6)
+     self.assertEqual(manual_w.get_active_points()[3], base_pts[3])
+     self.assertEqual(gt_w.get_active_points()[3], base_pts[3])
+
+     # Переключаем на «CBeeWing (внутренний угол)» -> HI выше balanced
+     img.apply_p4_style_all_wings(P4_STYLE_CBEEWING)
+     self.assertGreater(auto_w.analysis.HI, hi_bal + 0.010)
+
+     # Возвращаем «Стандарт NeuroWings (баланс)» -> точный возврат в исходную точку P4 без дрейфа
+     img.apply_p4_style_all_wings(P4_STYLE_BALANCED)
+     p4_back = auto_w.get_active_points()[3]
+     self.assertAlmostEqual(p4_back[0], p4_orig[0], places=6)
+     self.assertAlmostEqual(p4_back[1], p4_orig[1], places=6)
+
+     # 2. Сохранение и загрузка queen_number, tergite_color, p4_balanced_anchor в .nw.json
+     tps_path = tmp_dir / "sample_27.tps"
+     save_tps_from_image(img, tps_path)
+     save_project(img, tps_path)
+     img2 = ImageData(path=tmp_dir / "sample_27.jpg", width=1200, height=800)
+     self.assertTrue(load_project(img2, tps_path))
+     self.assertEqual(img2.queen_number, "27-SR")
+     self.assertEqual(img2.tergite_color, TERGITE_COLOR_OPTIONS[1][0])
+     self.assertIsNotNone(img2.wings[0].p4_balanced_anchor)
+
+     # 3. Пресет CBeeWing в эталонах пород и диалоге BreedStandardsDialog
+     preset = get_cbeewing_preset_entries()
+     mell_entry = next(e for e in preset if e["key"] == "Mellifera")
+     self.assertEqual(mell_entry["ci"], CBEEWING_MELLIFERA_BOUNDS["ci"])
+     self.assertEqual(mell_entry["dsa"], CBEEWING_MELLIFERA_BOUNDS["dsa"])
+     self.assertEqual(mell_entry["hi"], CBEEWING_MELLIFERA_BOUNDS["hi"])
+     dlg = BreedStandardsDialog()
+     try:
+      dlg._on_apply_cbeewing_preset()
+      collected = dlg._collect_entries_from_table()
+      mell_c = next(e for e in collected if e["key"] == "Mellifera")
+      self.assertAlmostEqual(mell_c["ci"][1], 1.90, places=2)
+     finally:
+      dlg.close()
+
+     # 4. 3D-разбивка вероятности п.6 + UI AnalysisWidget (tergite_color, p4_style, Excel, PDF, AI)
+     parts = calculate_breed_probability_parts([1.6, 1.7, 1.8], [-3.0, -2.0, -1.0], [0.80, 0.85, 0.90], "Mellifera")
+     self.assertAlmostEqual(parts["ci"] * parts["dsa"] * parts["hi"], parts["total"], places=9)
+     res = analyze_colony(img, reanalyze_wings=False)
+     self.assertIn("ci", res.breed_prob_parts)
+
+     payload = build_colony_ai_payload(res, img.wings, sample_name="27", tergite_color=img.tergite_color)
+     self.assertEqual(payload["tergite_color"], img.tergite_color)
+     self.assertIn("ci_pct", payload["breed_prob_parts"])
+     off_html = build_offline_human_explanation(res, img.wings, tergite_color=img.tergite_color)
+     self.assertIn("Окрас брюшка (желтизна тергитов)", off_html)
+     self.assertIn("Важно помнить на пасеке", off_html)
+
+     aw = AnalysisWidget()
+     try:
+      aw.update_statistics(img)
+      app.processEvents()
+      self.assertEqual(aw.get_tergite_color(), img.tergite_color)
+      xlsx_path = tmp_dir / "sample_27.xlsx"
+      aw._do_export(str(xlsx_path))
+      wb = openpyxl.load_workbook(xlsx_path)
+      ws = wb["Анализ"]
+      flat = [str(ws.cell(r, c).value or "") for r in range(1, ws.max_row + 1) for c in range(1, 5)]
+      self.assertIn("Окрас брюшка (тергиты):", flat)
+      self.assertIn(img.tergite_color, flat)
+     finally:
+      aw.close()
+
+     pdf_path = tmp_dir / "sample_27_passport.pdf"
+     generate_pdf_passport(
+      img,
+      pdf_path,
+      sample_name="27 (бывшая 25)",
+      queen_number="27-SR",
+      tergite_color=img.tergite_color,
+      p4_style=P4_STYLE_KARTASHOV,
+     )
+     self.assertTrue(pdf_path.exists() and pdf_path.stat().st_size > 8000)
+     pdf_bytes = pdf_path.read_bytes()
+     self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+     self.assertGreaterEqual(pdf_bytes.count(b"/Type /Page\n") + pdf_bytes.count(b"/Type /Page "), 2)
+    finally:
+     reset_breed_standards_to_defaults(save=False)
+
 if __name__=='__main__':
  unittest.main()

@@ -199,7 +199,7 @@ class BeekeeperGuideDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("❓ Памятка пчеловода (v2.7.1): Определяем породу пчёл за 3 шага")
+        self.setWindowTitle("❓ Памятка пчеловода (v2.7.2): Определяем породу пчёл за 3 шага")
         dlg_w, dlg_h = 780, 660
         try:
             avail = QApplication.desktop().availableGeometry(parent or self)
@@ -215,7 +215,7 @@ class BeekeeperGuideDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        header = QLabel("🐝 Как определить породу пчёл по крыльям за 3 минуты (NeuroWings v2.7.1)")
+        header = QLabel("🐝 Как определить породу пчёл по крыльям за 3 минуты (NeuroWings v2.7.2)")
         header.setStyleSheet("font-size: 18px; font-weight: bold; color: #1864ab;")
         layout.addWidget(header)
 

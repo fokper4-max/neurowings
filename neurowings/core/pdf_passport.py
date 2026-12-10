@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NeuroWings - Генератор одностраничного PDF-Паспорта (Сертификата морфометрии пчелосемьи).
+NeuroWings - Генератор двухстраничного PDF-Паспорта морфометрии пчелосемьи
+(стр. 1 - сводная таблица и графики, стр. 2 - подробная расшифровка простыми словами для пчеловода).
 """
 
 from __future__ import annotations
@@ -87,9 +88,13 @@ def generate_pdf_passport(
     analysis_result: Optional[ColonyAnalysisResult] = None,
     subtitle: Optional[str] = None,
     queen_number: Optional[str] = None,
+    tergite_color: Optional[str] = None,
+    p4_style: Optional[str] = None,
 ) -> Path:
     """
-    Сгенерировать одностраничный PDF-Паспорт морфометрии пчелосемьи (формат A4).
+    Сгенерировать двухстраничный PDF-Паспорт морфометрии пчелосемьи (формат A4):
+    - Стр. 1: шапка с вердиктом, таблица промеров, 3 карты породности и 3 гистограммы.
+    - Стр. 2: подробная расшифровка всех цифр, графиков и практические советы простым разговорным языком.
 
     Параметры:
         data: ImageData или список крыльев Wing.
@@ -99,13 +104,15 @@ def generate_pdf_passport(
         analysis_result: Предрассчитанный ColonyAnalysisResult (опционально).
         subtitle: Дополнительная подпись под заголовком (например, список объединённых сканов).
         queen_number: Необязательный номер матки для печати в шапке паспорта.
+        tergite_color: Необязательный окрас брюшка (желтизна тергитов) для печати в шапке паспорта.
+        p4_style: Выбранный стиль постановки точки 4 (если не стандартный - отмечается в подвале).
 
     Возвращает путь к созданному PDF-файлу.
     """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import Rectangle, FancyBboxPatch
     from matplotlib.gridspec import GridSpec
 
     # Поддержка обоих порядков аргументов: (data, output_path) и (output_path, data)
@@ -120,13 +127,19 @@ def generate_pdf_passport(
         default_title = data.path.stem
         if not queen_number:
             queen_number = getattr(data, "queen_number", "")
+        if not tergite_color:
+            tergite_color = getattr(data, "tergite_color", "")
     else:
         wings = list(data or [])
         default_title = "Сводная проба"
 
     queen_clean = " ".join(str(queen_number or "").split()).strip()
-    if len(queen_clean) > 36:
-        queen_clean = queen_clean[:33].rstrip(" ,;:-") + "..."
+    if len(queen_clean) > 30:
+        queen_clean = queen_clean[:27].rstrip(" ,;:-") + "..."
+
+    tergite_clean = " ".join(str(tergite_color or "").split()).strip()
+    if len(tergite_clean) > 36:
+        tergite_clean = tergite_clean[:33].rstrip(" ,;:-") + "..."
 
     title_str = sample_name or default_title
     res = analysis_result or analyze_colony(
@@ -149,7 +162,7 @@ def generate_pdf_passport(
         left=0.07,
         right=0.96,
         top=0.96,
-        bottom=0.08,
+        bottom=0.088,
     )
 
     # 1. ШАПКА ПАСПОРТА
@@ -165,12 +178,13 @@ def generate_pdf_passport(
     }
     bg_hex, border_hex = level_colors.get(res.verdict_level, ("#f8f9fa", "#2c5aa0"))
 
-    header_box = Rectangle(
-        (0.0, 0.02), 1.0, 0.96,
+    header_box = FancyBboxPatch(
+        (0.004, 0.03), 0.992, 0.94,
+        boxstyle="round,pad=0.008,rounding_size=0.025",
         transform=ax_header.transAxes,
         facecolor=bg_hex,
         edgecolor=border_hex,
-        linewidth=1.8,
+        linewidth=1.6,
         zorder=1,
     )
     ax_header.add_patch(header_box)
@@ -181,13 +195,14 @@ def generate_pdf_passport(
         subtitle_clean = subtitle_clean[:92].rstrip(" ,;:-") + "..."
 
     title_display = f"ПАСПОРТ МОРФОМЕТРИИ ПЧЕЛОСЕМЬИ: «{title_str}»"
-    if len(title_display) > 53:
-        title_display = title_display[:49].rstrip(" ,;:-.") + "...»"
+    if len(title_display) > 62:
+        title_display = title_display[:58].rstrip(" ,;:-.") + "...»"
+    title_fs = 10.2 if len(title_display) <= 50 else (9.2 if len(title_display) <= 56 else 8.6)
 
     ax_header.text(
         0.03, 0.91,
         title_display,
-        fontsize=10.2, fontweight="bold", color="#1a1a1a", va="top",
+        fontsize=title_fs, fontweight="bold", color="#1a1a1a", va="top",
         transform=ax_header.transAxes, zorder=2,
     )
     ax_header.text(
@@ -219,22 +234,43 @@ def generate_pdf_passport(
         f"Порода: {res.eval_breed_ru}  |  "
         f"Балл: {res.total_score} из {res.max_possible_score}"
     )
-    breed_fontsize = 9.4 if len(breed_line) <= 68 else 8.6
+    badge_parts = []
     if queen_clean:
-        breed_fontsize = min(breed_fontsize, 8.9 if len(breed_line) <= 58 else 8.2)
+        badge_parts.append(f"Матка №: {queen_clean}")
+    if tergite_clean:
+        badge_parts.append(f"Тергиты: {tergite_clean}")
+    badge_text = " | ".join(badge_parts)
+
+    combined_header_len = len(breed_line) + len(badge_text)
+    breed_fontsize = 9.4 if len(breed_line) <= 68 else 8.6
+    if badge_text:
+        if combined_header_len > 92:
+            breed_fontsize = min(breed_fontsize, 7.9)
+        elif combined_header_len > 78:
+            breed_fontsize = min(breed_fontsize, 8.3)
+        else:
+            breed_fontsize = min(breed_fontsize, 8.7)
     ax_header.text(
         0.03, breed_y,
         breed_line,
         fontsize=breed_fontsize, fontweight="bold", color=border_hex, va="top",
         transform=ax_header.transAxes, zorder=2,
     )
-    if queen_clean:
+    if badge_text:
+        if combined_header_len > 96:
+            badge_fs = 6.5
+        elif len(badge_text) <= 32:
+            badge_fs = 8.2
+        elif len(badge_text) <= 48:
+            badge_fs = 7.4
+        else:
+            badge_fs = 6.8
         ax_header.text(
             0.97, breed_y,
-            f"Матка №: {queen_clean}",
-            fontsize=8.8, fontweight="bold", color="#1864ab", ha="right", va="top",
+            badge_text,
+            fontsize=badge_fs, fontweight="bold", color="#1864ab", ha="right", va="top",
             bbox=dict(
-                boxstyle="round,pad=0.22",
+                boxstyle="round,pad=0.20",
                 facecolor="#e7f5ff",
                 edgecolor="#74c0fc",
                 linewidth=0.8,
@@ -242,12 +278,23 @@ def generate_pdf_passport(
             transform=ax_header.transAxes, zorder=3,
         )
 
+    prob_parts = getattr(res, "breed_prob_parts", None) or {}
+    if prob_parts and res.eval_breed:
+        parts_txt = (
+            f" | Совпадение 95%: {res.breed_match_pct:.1f}% "
+            f"(CI {prob_parts.get('ci', 0.0) * 100.0:.0f}% × "
+            f"DsA {prob_parts.get('dsa', 0.0) * 100.0:.0f}% × "
+            f"HI {prob_parts.get('hi', 0.0) * 100.0:.0f}%)"
+        )
+    else:
+        parts_txt = ""
     stats_line = (
-        f"Крыльев: {res.total}  |  "
-        f"В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%)  |  "
-        f"В выбранной породе: {in_target_count} ({in_target_pct:.1f}%)"
+        f"Крыльев: {res.total} | "
+        f"В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%) | "
+        f"В породе: {in_target_count} ({in_target_pct:.1f}%)"
+        f"{parts_txt}"
     )
-    stats_fontsize = 8.4 if len(stats_line) <= 90 else 7.8
+    stats_fontsize = 8.2 if len(stats_line) <= 78 else (7.3 if len(stats_line) <= 104 else 6.7)
     ax_header.text(
         0.03, stats_y,
         stats_line,
@@ -270,15 +317,15 @@ def generate_pdf_passport(
     ax_table = fig.add_subplot(gs[1, :])
     ax_table.axis("off")
     ax_table.set_title(
-        "Основные промеры крыльев семьи",
-        fontsize=11, fontweight="bold", color="#2c5aa0", loc="left", pad=5,
+        "Основные промеры крыльев семьи (простыми словами)",
+        fontsize=10.8, fontweight="bold", color="#1e3a8a", loc="left", pad=5,
     )
 
     rutt = res.ruttner
     rutt_str = (
-        f"-: {rutt.get('minus', 0)} ({rutt.get('pct_minus', 0.0):.0f}%) | "
-        f"0: {rutt.get('zero', 0)} ({rutt.get('pct_zero', 0.0):.0f}%)\n"
-        f"+: {rutt.get('plus', 0)} ({rutt.get('pct_plus', 0.0):.0f}%)"
+        f"Минус: {rutt.get('minus', 0)} ({rutt.get('pct_minus', 0.0):.0f}%) | "
+        f"Ноль: {rutt.get('zero', 0)} ({rutt.get('pct_zero', 0.0):.0f}%)\n"
+        f"Плюс: {rutt.get('plus', 0)} ({rutt.get('pct_plus', 0.0):.0f}%)"
     )
 
     eval_ranges = BREEDS.get(res.eval_breed or "", {})
@@ -287,15 +334,15 @@ def generate_pdf_passport(
     hi_std_str = f"{eval_ranges['HI'][0]:.3f} .. {eval_ranges['HI'][1]:.3f}" if "HI" in eval_ranges else "-"
 
     col_labels = [
-        "Показатель",
+        "Промер крыла",
         "Среднее ±\nточность",
-        "СКО\n(σ)",
-        "Разброс\n(Kvar)",
-        "Мин .. Макс",
+        "Отклон.\n(СКО)",
+        "Ровность семьи\n(разброс Kvar)",
+        "От .. До\n(мин..макс)",
         "Стандарт\nпороды",
-        "Баллы\n(ровн./чист.)",
+        "Баллы\n(ровн. / чист.)",
     ]
-    col_widths = [0.205, 0.140, 0.075, 0.215, 0.135, 0.125, 0.105]
+    col_widths = [0.200, 0.140, 0.086, 0.232, 0.116, 0.118, 0.108]
 
     def _fmt_cv_integrity(cv_val: float, integrity_txt: str) -> str:
         if "(" in integrity_txt:
@@ -305,7 +352,7 @@ def generate_pdf_passport(
 
     table_rows = [
         [
-            "Кубит. индекс (CI)",
+            "Кубитальный (CI)\nпропорция жилок",
             f"{res.ci.mean:.3f} ± {res.ci.sem:.3f}\n({res.alpatov_pct:.1f}% Алпатова)",
             f"{res.ci.std:.3f}",
             _fmt_cv_integrity(res.ci.cv, res.ci_integrity),
@@ -314,16 +361,16 @@ def generate_pdf_passport(
             f"+{res.ci_score} / +{res.ci_hyb_score}",
         ],
         [
-            "Дискоид. смещение (DsA)",
+            "Дискоидальное (DsA)\nкомпас Север/Юг",
             f"{res.dsa.mean:+.2f}° ± {res.dsa.sem:.2f}°",
             f"{res.dsa.std:.2f}°",
-            f"Классы Руттнера:\n{rutt_str}",
+            f"Сдвиг жилки (Руттнер):\n{rutt_str}",
             f"{res.dsa.min_val:+.2f}° .. {res.dsa.max_val:+.2f}°",
             dsa_std_str,
             f"- / +{res.dsa_hyb_score}",
         ],
         [
-            "Гантельный индекс (HI)",
+            "Гантельный (HI)\nконтроль примесей",
             f"{res.hi.mean:.3f} ± {res.hi.sem:.3f}",
             f"{res.hi.std:.3f}",
             _fmt_cv_integrity(res.hi.cv, res.hi_integrity),
@@ -353,18 +400,27 @@ def generate_pdf_passport(
         cur_y -= rh
         row_ys.append(max(0.0, cur_y))
 
+    row_score_colors = {
+        1: "#ebfbee" if (res.ci_score + res.ci_hyb_score) >= 4 else ("#fff9db" if (res.ci_score + res.ci_hyb_score) >= 2 else "#fff5f5"),
+        2: "#ebfbee" if res.dsa_hyb_score >= 2 else ("#fff9db" if res.dsa_hyb_score >= 1 else "#fff5f5"),
+        3: "#ebfbee" if (res.hi_score + res.hi_hyb_score) >= 4 else ("#fff9db" if (res.hi_score + res.hi_hyb_score) >= 2 else "#fff5f5"),
+    }
     for (row_i, col_i), cell in tbl.get_celld().items():
-        cell.set_edgecolor("#cccccc")
-        cell.set_linewidth(0.8)
+        cell.set_edgecolor("#d6dee8")
+        cell.set_linewidth(0.75)
         cell.PAD = 0.03
         cell.set_height(row_heights[row_i])
         cell.set_y(row_ys[row_i])
         if row_i == 0:
-            cell.set_facecolor("#e7f5ff")
-            cell.set_text_props(fontsize=6.9, weight="bold", color="#1864ab", linespacing=1.15)
+            cell.set_facecolor("#e8f1fb")
+            cell.set_text_props(fontsize=6.8, weight="bold", color="#1e3a8a", linespacing=1.15)
+        elif col_i == 6:
+            cell.set_facecolor(row_score_colors.get(row_i, "#ffffff"))
+            cell.set_text_props(fontsize=7.2, weight="bold", color="#1e293b", linespacing=1.16)
         else:
-            cell.set_facecolor("#f8f9fa" if row_i % 2 == 0 else "#ffffff")
-            cell.set_text_props(fontsize=7.0, color="#222222", linespacing=1.16)
+            cell.set_facecolor("#f8fafc" if row_i % 2 == 0 else "#ffffff")
+            cell_fs = 6.5 if (row_i == 2 and col_i == 3) else 6.8
+            cell.set_text_props(fontsize=cell_fs, color="#1e293b", linespacing=1.16)
 
     # 3. ТРИ 2D-КАРТЫ ПОРОДНОСТИ: DsA ↔ CI, HI ↔ CI и DsA ↔ HI
     ax_2d_dsa = fig.add_subplot(gs[2, 0])
@@ -562,32 +618,597 @@ def generate_pdf_passport(
         ax_h.grid(True, linestyle="--", alpha=0.3)
 
     # 5. ПОДВАЛ
-    score_mode_note = (
-        "  |  Порог п.6: 5 б. от 90%"
-        if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90"
-        else ""
+    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS, normalize_p4_style
+    eff_p4_style = normalize_p4_style(p4_style)
+    footer_notes = []
+    if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
+        footer_notes.append("Порог п.6: 5 баллов от 90%")
+    if eff_p4_style != P4_STYLE_BALANCED:
+        footer_notes.append(f"Точка 4: {P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}")
+
+    scale_line = (
+        "Шкала Карташёва v2.5 (до 18): 17-18 Элита  |  15-16 Репродуктор  |  "
+        "10-14 Селекция  |  5-9 На мёд  |  <5 Не пригодна"
     )
+    if footer_notes:
+        fig.text(
+            0.5, 0.038,
+            scale_line,
+            ha="center", va="bottom", fontsize=7.1, color="#555555",
+        )
+        fig.text(
+            0.5, 0.023,
+            "Особые настройки расчёта: " + "  |  ".join(footer_notes),
+            ha="center", va="bottom", fontsize=6.9, color="#1e3a8a", fontweight="semibold",
+        )
+    else:
+        fig.text(
+            0.5, 0.028,
+            scale_line,
+            ha="center", va="bottom", fontsize=7.2, color="#555555",
+        )
     fig.text(
-        0.5, 0.028,
-        "Шкала Карташёва v2.5 (макс. 18): 17-18 Элита (родоначальница)  |  15-16 Репродуктор  |  10-14 Селекция  |  5-9 Пользовательная  |  <5 Не пригодна"
-        + score_mode_note,
-        ha="center", va="bottom", fontsize=7.1 if score_mode_note else 7.3, color="#555555",
+        0.5, 0.008,
+        f"Стр. 1 из 2  •  На стр. 2 - подробная расшифровка простыми словами  •  {APP_NAME} (NeuroWings) v{APP_VERSION} ({APP_TELEGRAM_LABEL})",
+        ha="center", va="bottom", fontsize=7.6, color="#64748b", style="italic",
     )
-    fig.text(
-        0.5, 0.010,
-        f"Создано в программе {APP_NAME} (NeuroWings) v{APP_VERSION} • {APP_TELEGRAM_LABEL}",
-        ha="center", va="bottom", fontsize=8.2, color="#555555", style="italic",
+
+    fig2 = _build_plain_language_page(
+        res=res,
+        title_str=title_str,
+        date_str=date_str,
+        queen_clean=queen_clean,
+        tergite_clean=tergite_clean,
+        eff_p4_style=eff_p4_style,
+        bg_hex=bg_hex,
+        border_hex=border_hex,
     )
+
+    from matplotlib.backends.backend_pdf import PdfPages
 
     fd, temp_pdf = tempfile.mkstemp(dir=target.parent, prefix=target.stem + "_", suffix=".pdf")
     os.close(fd)
     try:
-        fig.savefig(temp_pdf, format="pdf", facecolor="#ffffff")
+        with PdfPages(temp_pdf) as pdf:
+            pdf.savefig(fig, facecolor="#ffffff")
+            pdf.savefig(fig2, facecolor="#ffffff")
         plt.close(fig)
+        plt.close(fig2)
         os.replace(temp_pdf, target)
     finally:
         plt.close(fig)
+        plt.close(fig2)
         if os.path.exists(temp_pdf):
             os.unlink(temp_pdf)
 
     return target
+
+
+def _plural_ru_wings(n: int) -> str:
+    n_abs = abs(int(n))
+    n100 = n_abs % 100
+    n10 = n_abs % 10
+    if 11 <= n100 <= 14:
+        return f"{n} крыльев"
+    if n10 == 1:
+        return f"{n} крыло"
+    if 2 <= n10 <= 4:
+        return f"{n} крыла"
+    return f"{n} крыльев"
+
+
+def _build_plain_language_page(
+    *,
+    res: ColonyAnalysisResult,
+    title_str: str,
+    date_str: str,
+    queen_clean: str,
+    tergite_clean: str,
+    eff_p4_style: str,
+    bg_hex: str,
+    border_hex: str,
+):
+    """Построить 2-ю страницу PDF-паспорта: большая и понятная расшифровка для простого пчеловода."""
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import FancyBboxPatch
+    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS
+
+    fig2 = plt.figure(figsize=(8.27, 11.69), dpi=150)
+    fig2.patch.set_facecolor("#ffffff")
+    ax = fig2.add_axes([0.0, 0.0, 1.0, 1.0])
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.axis("off")
+
+    score = int(res.total_score)
+    max_score = int(res.max_possible_score or 18)
+    total = int(res.total)
+    valid = int(res.valid_count)
+    breed_ru = res.eval_breed_ru or "Помесь / вне стандарта"
+    breed_short = BREED_SHORT_NAMES_RU.get(res.eval_breed or "", breed_ru)
+    in_target = len(res.wings_in_eval_breed)
+    in_target_pct = (100.0 * in_target / total) if total > 0 else 0.0
+    wings_out = list(res.wings_out_of_eval_breed or [])
+    prob_parts = getattr(res, "breed_prob_parts", None) or {}
+    eval_ranges = BREEDS.get(res.eval_breed or "", {})
+
+    # --- Живой итог для новичка ---
+    if valid == 0:
+        lead_text = (
+            "Простыми словами: крыльев в расчёте пока нет. Загрузите скан крыльев в программе "
+            "и проверьте, что в таблице стоят галочки напротив размеченных крыльев."
+        )
+    elif res.identified == 0 and score < 5:
+        lead_text = (
+            f"Простыми словами: это пёстрая помесь или Бакфаст ({score} из {max_score} баллов). "
+            "Крылья не укладываются в рамки классических чистых пород. Для Бакфаста это абсолютно нормально; "
+            "если же вы держите чистую породу - такую семью оставляют на мёд, а в племя не берут."
+        )
+    elif score >= 17:
+        lead_text = (
+            f"Простыми словами: редкая эталонная семья породы {breed_ru} ({score} из {max_score} баллов). "
+            "Пчёлы ровные, как на подбор, без заметных следов чужой крови. Если семья хорошо зимует, "
+            "здорова и носит мёд - это золото для вывода племенных маток и трутней."
+        )
+    elif score >= 15:
+        lead_text = (
+            f"Простыми словами: очень крепкая чистопородная семья породы {breed_ru} ({score} из {max_score} баллов). "
+            "Пчёлы дружные и уверенно держат стандарт породы. При хорошей зимовке и характере "
+            "семья отлично подойдёт для вывода маток."
+        )
+    elif score >= 10:
+        lead_text = (
+            f"Простыми словами: хорошая рабочая и племенная семья породы {breed_ru} ({score} из {max_score} баллов). "
+            "Основная порода читается уверенно, но есть небольшой разброс или лёгкий след других трутней. "
+            "Подойдёт для медосбора, отбора и сохранения хорошей местной линии."
+        )
+    elif score >= 5:
+        lead_text = (
+            f"Простыми словами: рабочая семья на мёд (основа - {breed_ru}, но есть заметная примесь, "
+            f"{score} из {max_score} баллов). Такие семьи (помеси F1) нередко носят много мёда, но выводить "
+            "от них дочек на племя не стоит - в следующем поколении пчёлы могут стать злее и пестрее."
+        )
+    else:
+        lead_text = (
+            f"Простыми словами: сильная помесь или Бакфаст ({score} из {max_score} баллов). "
+            "Разброс крыльев слишком большой для чистой породы. В племя такую семью не пускают, "
+            "а решение о замене матки принимают по её работе в улье (зимовке, мёду и характеру)."
+        )
+
+    # --- Блок 1: Из чего сложился балл ---
+    b1_bullets: List[str] = []
+    if valid < 25:
+        b1_bullets.append(
+            f"• Объём пробы: проверили {_plural_ru_wings(valid)} (для надёжного вывода лучше 30-50 крыльев). "
+            "Итог пока предварительный - при случае доберите ещё немного пчёл из этого улья и объедините сканы."
+        )
+    else:
+        b1_bullets.append(
+            f"• Объём пробы: проверили {_plural_ru_wings(valid)} - этого достаточно, чтобы увидеть почти всех "
+            "трутней, с которыми облетелась матка."
+        )
+
+    if prob_parts and res.eval_breed:
+        ci_p = prob_parts.get("ci", 0.0) * 100.0
+        dsa_p = prob_parts.get("dsa", 0.0) * 100.0
+        hi_p = prob_parts.get("hi", 0.0) * 100.0
+        weakest_name, weakest_val = min(
+            [("пропорция жилок CI", ci_p), ("компас DsA", dsa_p), ("замок чистоты HI", hi_p)],
+            key=lambda kv: kv[1],
+        )
+        weak_hint = (
+            f" Сильнее всего процент снижает {weakest_name} ({weakest_val:.0f}%)."
+            if weakest_val < 95.0
+            else " Все три промера уверенно попадают в стандарт."
+        )
+        mode_hint = ""
+        if getattr(res, "breed_score_mode", "excel_strict") == "excel_strict" and 90.0 <= res.breed_match_pct < 100.0:
+            mode_hint = " (По строгой шкале Карташёва 5 баллов дают только за 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат.)"
+        b1_bullets.append(
+            f"• Совпадение с породой {breed_short}: в рамки попало {in_target} из {total} крыльев ({in_target_pct:.1f}%). "
+            f"Общее совпадение по трём промерам сразу - {res.breed_match_pct:.1f}% "
+            f"(CI {ci_p:.0f}% × DsA {dsa_p:.0f}% × HI {hi_p:.0f}%, за это дано {res.breed_score} из 5 б.)."
+            f"{weak_hint}{mode_hint}"
+        )
+
+    if res.not_identified > 0:
+        out_hint = ""
+        if wings_out:
+            nums_preview = ", ".join(f"№{n}" for n in wings_out[:6])
+            w_lbl = "крыло" if len(wings_out) == 1 else "крылья"
+            out_hint = f" В первую очередь проверьте в таблице {w_lbl} {nums_preview}: иногда точка чуть съехала или попалась залётная пчела."
+        verb_out = "вышло" if (res.not_identified % 10 == 1 and res.not_identified % 100 != 11) else "вышли"
+        b1_bullets.append(
+            f"• Выбросы (необычные крылья): {_plural_ru_wings(res.not_identified)} ({res.not_id_pct:.1f}%) "
+            f"{verb_out} за рамки чистых пород (штраф {res.penalty_not_id} б.).{out_hint}"
+        )
+    else:
+        b1_bullets.append(
+            "• Выбросов нет (0 штрафов): все проверенные крылья попали в рамки классических пород."
+        )
+
+    if res.ci_score == 2 and res.hi_score == 2:
+        b1_bullets.append(
+            f"• Ровность пчёл-сестёр (4 из 4 б.): пчёлы в семье очень похожи друг на друга "
+            f"(разброс CI {res.ci.cv:.1f}%, HI {res.hi.cv:.1f}%) - облёт прошёл дружно, без пестроты."
+        )
+    else:
+        bad_spread = []
+        if res.ci_score < 2:
+            bad_spread.append(f"пропорции CI ({res.ci.cv:.1f}%, {res.ci_score}/2 б.)")
+        if res.hi_score < 2:
+            bad_spread.append(f"замку HI ({res.hi.cv:.1f}%, {res.hi_score}/2 б.)")
+        b1_bullets.append(
+            f"• Ровность пчёл-сестёр: есть разброс по {' и '.join(bad_spread)}. "
+            "Простыми словами - пчёлы в одном улье заметно отличаются друг от друга, обычно из-за разных трутней при облёте."
+        )
+
+    if tergite_clean:
+        t_low = tergite_clean.lower()
+        if t_low.startswith("o"):
+            t_meaning = "тёмное брюшко без жёлтых колец - хороший внешний признак для северных и тёмных пород без явной южной примеси."
+        elif "2-3r" in t_low or "1-2r" in t_low or "кольц" in t_low:
+            if res.eval_breed == "Ligustica":
+                t_meaning = "жёлтые кольца на брюшке - норма для Итальянки, совпадает с крыльями."
+            else:
+                t_meaning = "жёлтые кольца на брюшке говорят о примеси южных пчёл (Итальянки или Бакфаста) - обязательно учитывайте это при отборе в племя."
+        else:
+            t_meaning = "небольшие жёлтые уголки или пятна встречаются у части линий Карники/Карпатки и помесей."
+        b1_bullets.append(f"• Окрас брюшка (тергиты): указано «{tergite_clean}» - {t_meaning}")
+
+    if eff_p4_style != P4_STYLE_BALANCED:
+        b1_bullets.append(
+            f"• Особый режим расчёта: выбрана постановка точки 4 «{P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}»."
+        )
+
+    # --- Блок 2: Три промера на пальцах (со светофором) ---
+    def _ci_plain_status() -> tuple[str, str, str]:
+        ci_m = res.ci.mean
+        ci_rng = eval_ranges.get("CI")
+        rng_txt = f"норма породы {ci_rng[0]:.2f}..{ci_rng[1]:.2f}" if ci_rng else ""
+        if ci_m < 1.95:
+            zone = "низкий показатель - типичен для Среднерусской пчелы"
+        elif ci_m <= 2.16:
+            zone = "верхняя граница Среднерусской или зона Кавказской"
+        elif ci_m <= 2.55:
+            zone = "средне-высокий - типичен для Карники, Карпатки, Итальянки или Кавказской"
+        else:
+            zone = "высокий - характерен для южных Карники, Карпатки и Итальянки"
+        tot_s = res.ci_score + res.ci_hyb_score
+        lvl = "good" if tot_s >= 4 else ("warn" if tot_s >= 2 else "bad")
+        body = (
+            "Что измеряет: длину двух соседних кусочков жилки на крыле (у северной пчелы цифра маленькая 1.3-1.9, "
+            "у южных Карники и Карпатки - большая 2.3-3.5). "
+            f"У вашей семьи: {ci_m:.2f} (по Алпатову {res.alpatov_pct:.1f}%"
+            f"{(', ' + rng_txt) if rng_txt else ''}) - {zone}; разброс {res.ci.cv:.1f}% ({res.ci_integrity})."
+        )
+        return "1. Пропорция жилок (CI, кубитальный индекс)", body, lvl
+
+    def _dsa_plain_status() -> tuple[str, str, str]:
+        dsa_m = res.dsa.mean
+        rutt = res.ruttner or {}
+        if dsa_m < -1.0:
+            zone = "уверенный минус - стрелка чётко смотрит на север (Среднерусская)"
+        elif dsa_m <= 0.8:
+            zone = "около нуля - пограничная зона (Кавказская или смешанный облёт)"
+        else:
+            zone = "устойчивый плюс - стрелка смотрит на юг (Карника, Карпатка или Итальянка)"
+        lvl = "good" if res.dsa_hyb_score >= 2 else ("warn" if res.dsa_hyb_score >= 1 else "bad")
+        body = (
+            "Что измеряет: куда сдвинута жилка в крыле. Минус (-) = северная Среднерусская, около 0° = Кавказская, "
+            "плюс (+) = южные Карника, Карпатка, Итальянка. "
+            f"У вашей семьи: {dsa_m:+.2f}° (минус {rutt.get('pct_minus', 0.0):.0f}%, ноль {rutt.get('pct_zero', 0.0):.0f}%, "
+            f"плюс {rutt.get('pct_plus', 0.0):.0f}%) - {zone}."
+        )
+        return "2. Компас «Север / Юг» (DsA, дискоидальное смещение)", body, lvl
+
+    def _hi_plain_status() -> tuple[str, str, str]:
+        hi_m = res.hi.mean
+        hi_rng = eval_ranges.get("HI")
+        rng_txt = f"норма {hi_rng[0]:.3f}..{hi_rng[1]:.3f}" if hi_rng else ""
+        if hi_m < 0.900:
+            zone = "ниже порога 0.923 - подходит для северной Среднерусской или Кавказской"
+        elif hi_m < 0.923:
+            zone = "у самой границы 0.923 - пограничная зона, возможен след соседних пород"
+        else:
+            zone = "выше порога 0.923 - подтверждает южную группу (Карника / Итальянка)"
+        tot_s = res.hi_score + res.hi_hyb_score
+        lvl = "good" if tot_s >= 4 else ("warn" if tot_s >= 2 else "bad")
+        body = (
+            "Что измеряет: самый строгий «замок» скрытых примесей. Главная граница - 0.923: у северной и кавказской "
+            "пчелы значение ниже 0.923, у южных (Карника, Итальянка) - выше 0.923. "
+            f"У вашей семьи: {hi_m:.3f} (от {res.hi.min_val:.3f} до {res.hi.max_val:.3f}"
+            f"{(', ' + rng_txt) if rng_txt else ''}) - {zone}; разброс {res.hi.cv:.1f}% ({res.hi_integrity})."
+        )
+        return "3. «Замок чистоты» (HI, гантельный индекс)", body, lvl
+
+    index_cards = [_ci_plain_status(), _dsa_plain_status(), _hi_plain_status()]
+
+    # --- Блок 3: Как читать графики на 1-й странице ---
+    graph_bullets = [
+        "• Цветные прямоугольники на 3 картах - это «домики» (границы стандартов) чистых пород пчёл.",
+        "• Зелёные точки - крылья, попавшие в свою породу; красные точки с цифрами - выбросы (цифра = номер крыла в таблице программы).",
+        "• Оранжевый крест (×) - центр всей семьи; оранжевый овал - где лежат 95% её пчёл. Чем плотнее кучка в своём «домике», тем чище семья.",
+        "• Три столбиковых графика внизу - «портрет дружности»: одна ровная горка внутри зелёной зоны нормы = семья ровная; две горки = примесь разных трутней.",
+    ]
+
+    # --- Блок 4: Практические советы пчеловоду ---
+    action_bullets: List[str] = []
+    if valid < 25:
+        need = max(5, 30 - valid)
+        action_bullets.append(
+            f"• Доберите ещё {need}-15 крыльев из этого улья и объедините сканы в программе галочкой «Объединить в 1 семью» - тогда вывод станет максимально точным."
+        )
+    if wings_out and len(wings_out) <= 8:
+        nums_str = ", ".join(f"№{n}" for n in wings_out[:6])
+        w_out_lbl = "выпадающее крыло" if len(wings_out) == 1 else "выпадающие крылья"
+        action_bullets.append(
+            f"• Проверьте глазами {w_out_lbl} ({nums_str}): если крыло порвано, точка чуть съехала с жилки или попалась залётная пчела - поправьте точку или снимите галочку."
+        )
+    if score >= 15:
+        action_bullets.append(
+            f"• Если семья хорошо зимует, здорова, не болеет и радует медосбором - смело берите от неё личинку на вывод маток и ставьте трутневые рамки для улучшения фона пасеки."
+        )
+    elif score >= 10:
+        action_bullets.append(
+            "• Хорошая семья для работы на мёд, отбора и сохранения местной линии. При выводе молодых маток постарайтесь насытить облёт трутнями от ваших лучших семей."
+        )
+    elif score >= 5:
+        action_bullets.append(
+            "• Держите семью как рабочий медовик (помеси F1 часто отлично собирают мёд), но на вывод маток лучше взять личинку из более ровной семьи, чтобы не получить злобливость в F2."
+        )
+    else:
+        action_bullets.append(
+            "• Если вы держите Бакфаст - просто оценивайте семью по мёду, миролюбию и зимовке. Если же нужна чистая порода - в племя семью не берите, решение по матке принимайте по её работе в улье."
+        )
+    action_bullets.append(
+        "• Обязательно сверяйте этот паспорт с живой работой семьи: зимовкой, чистотой расплода (отсутствием аскосфероза), спокойствием на сотах и количеством товарного мёда."
+    )
+
+    # --- Блок 5: Честная памятка на пасеке ---
+    wisdom_text = (
+        "Крылья по 30-50 пчёлам честно показывают облик всей семьи - пару «матка + все трутни облёта» "
+        "(в отличие от анализа ДНК по 1-3 пчёлам, который легко может случайно попасть на одного удачного или "
+        "неудачного трутня). При этом крылья оценивают только внешний облик (экстерьер), а не хозяйственные качества. "
+        "Не торопитесь менять матку и губить хорошую местную зимостойкую, здоровую и медовую семью с 75-90% "
+        "совпадения ради «идеальных 100% на бумаге» - потеря зимостойкости и разнокровия обходится пасеке намного "
+        "дороже. Всегда принимайте решение в комплексе: крылья + окрас брюшка + зимовка, здоровье и мёд."
+    )
+
+    # --- Динамическая вёрстка с гарантией отсутствия наложений и выхода за поля ---
+    left_x = 0.052
+    box_w = 0.896
+    pad_x = 0.020
+
+    def _wrap_block(text: str, width_chars: int) -> List[str]:
+        return textwrap.wrap(text, width=width_chars, break_long_words=False, break_on_hyphens=False) or [""]
+
+    def _compute_layout(scale: float):
+        fs_body = 8.15 * scale
+        fs_head = 9.4 * scale
+        fs_sub = 8.3 * scale
+        line_h = 0.0136 * scale
+        sub_h = 0.0148 * scale
+        head_h = 0.0215 * scale
+        pad_t = 0.0115 * scale
+        pad_b = 0.0105 * scale
+        gap = 0.0115 * scale
+        item_gap = 0.0042 * scale
+        wrap_w = int(round(95 / scale))
+        wrap_w_sub = int(round(91 / scale))
+
+        # Шапка стр. 2
+        lead_lines = _wrap_block(lead_text, int(round(92 / scale)))
+        meta_parts = [f"Дата: {date_str}"]
+        if queen_clean:
+            meta_parts.append(f"Матка №: {queen_clean}")
+        if tergite_clean:
+            meta_parts.append(f"Тергиты: {tergite_clean}")
+        meta_line = "  |  ".join(meta_parts)
+        h_header = pad_t + 0.024 * scale + 0.016 * scale + len(lead_lines) * (0.0145 * scale) + pad_b
+
+        # Блок 1
+        b1_wrapped = [_wrap_block(b, wrap_w) for b in b1_bullets]
+        b1_lines_n = sum(len(x) for x in b1_wrapped)
+        h_b1 = pad_t + head_h + b1_lines_n * line_h + max(0, len(b1_wrapped) - 1) * item_gap + pad_b
+
+        # Блок 2 (3 цветных под-блока)
+        b2_wrapped = [(t, _wrap_block(body, wrap_w_sub), lvl) for t, body, lvl in index_cards]
+        sub_heights = [0.008 * scale + sub_h + len(lines) * line_h + 0.007 * scale for _, lines, _ in b2_wrapped]
+        h_b2 = pad_t + head_h + sum(sub_heights) + 2 * (0.0065 * scale) + pad_b
+
+        # Блок 3
+        b3_wrapped = [_wrap_block(b, wrap_w) for b in graph_bullets]
+        b3_lines_n = sum(len(x) for x in b3_wrapped)
+        h_b3 = pad_t + head_h + b3_lines_n * line_h + max(0, len(b3_wrapped) - 1) * item_gap + pad_b
+
+        # Блок 4
+        b4_wrapped = [_wrap_block(b, wrap_w) for b in action_bullets[:4]]
+        b4_lines_n = sum(len(x) for x in b4_wrapped)
+        h_b4 = pad_t + head_h + b4_lines_n * line_h + max(0, len(b4_wrapped) - 1) * item_gap + pad_b
+
+        # Блок 5 (памятка)
+        w_lines = _wrap_block(wisdom_text, wrap_w)
+        h_b5 = pad_t + head_h + len(w_lines) * line_h + pad_b
+
+        total_h = h_header + h_b1 + h_b2 + h_b3 + h_b4 + h_b5 + 5 * gap
+        return {
+            "scale": scale,
+            "total_h": total_h,
+            "fs_body": fs_body,
+            "fs_head": fs_head,
+            "fs_sub": fs_sub,
+            "line_h": line_h,
+            "sub_h": sub_h,
+            "head_h": head_h,
+            "pad_t": pad_t,
+            "pad_b": pad_b,
+            "gap": gap,
+            "item_gap": item_gap,
+            "lead_lines": lead_lines,
+            "meta_line": meta_line,
+            "h_header": h_header,
+            "b1_wrapped": b1_wrapped,
+            "h_b1": h_b1,
+            "b2_wrapped": b2_wrapped,
+            "sub_heights": sub_heights,
+            "h_b2": h_b2,
+            "b3_wrapped": b3_wrapped,
+            "h_b3": h_b3,
+            "b4_wrapped": b4_wrapped,
+            "h_b4": h_b4,
+            "w_lines": w_lines,
+            "h_b5": h_b5,
+        }
+
+    avail_h = 0.930  # от y=0.968 до y=0.038
+    lay = _compute_layout(1.0)
+    if lay["total_h"] > avail_h:
+        # Плавно поджимаем масштаб, чтобы всё 100% поместилось с запасом
+        for cand_scale in (0.95, 0.91, 0.87, 0.83, 0.79):
+            lay = _compute_layout(cand_scale)
+            if lay["total_h"] <= avail_h:
+                break
+
+    def _draw_card(y_top: float, height: float, face: str, edge: str, lw: float = 1.0):
+        box = FancyBboxPatch(
+            (left_x, y_top - height), box_w, height,
+            boxstyle="round,pad=0.002,rounding_size=0.012",
+            facecolor=face, edgecolor=edge, linewidth=lw, zorder=1,
+        )
+        ax.add_patch(box)
+
+    sc = lay["scale"]
+    y_cur = 0.968
+
+    # 1) Шапка страницы 2
+    _draw_card(y_cur, lay["h_header"], bg_hex, border_hex, lw=1.5)
+    p2_title = f"ПРОСТАЯ РАСШИФРОВКА ПАСПОРТА: «{title_str}»"
+    if len(p2_title) > 58:
+        p2_title = p2_title[:54].rstrip(" ,;:-.") + "...»"
+    p2_tfs = (10.1 if len(p2_title) <= 50 else 9.0) * sc
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"],
+        p2_title,
+        fontsize=p2_tfs, fontweight="bold", color="#1a1a1a", va="top", zorder=2,
+    )
+    ax.text(
+        left_x + box_w - pad_x, y_cur - lay["pad_t"] - 0.001,
+        "Стр. 2 из 2",
+        fontsize=8.0 * sc, fontweight="bold", color="#1e3a8a", ha="right", va="top",
+        bbox=dict(boxstyle="round,pad=0.20", facecolor="#e7f5ff", edgecolor="#74c0fc", linewidth=0.8),
+        zorder=3,
+    )
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"] - 0.023 * sc,
+        lay["meta_line"],
+        fontsize=7.6 * sc, color="#475569", va="top", zorder=2,
+    )
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"] - 0.040 * sc,
+        "\n".join(lay["lead_lines"]),
+        fontsize=8.6 * sc, fontweight="semibold", color="#1e293b", va="top", linespacing=1.28, zorder=2,
+    )
+    y_cur -= lay["h_header"] + lay["gap"]
+
+    # Хелпер для обычной карточки с буллитами
+    def _draw_bullets_card(title: str, wrapped_items: List[List[str]], height: float, face="#ffffff", edge="#dbe3ee", title_color="#1e3a8a"):
+        nonlocal y_cur
+        _draw_card(y_cur, height, face, edge, lw=1.0)
+        ax.text(
+            left_x + pad_x, y_cur - lay["pad_t"],
+            title,
+            fontsize=lay["fs_head"], fontweight="bold", color=title_color, va="top", zorder=2,
+        )
+        ty = y_cur - lay["pad_t"] - lay["head_h"]
+        for lines in wrapped_items:
+            ax.text(
+                left_x + pad_x, ty,
+                "\n".join(lines),
+                fontsize=lay["fs_body"], color="#1e293b", va="top", linespacing=1.26, zorder=2,
+            )
+            ty -= len(lines) * lay["line_h"] + lay["item_gap"]
+        y_cur -= height + lay["gap"]
+
+    # 2) Карточка 1: Откуда взялся балл
+    _draw_bullets_card(
+        f"1. Из чего сложился балл ({score} из {max_score})?",
+        lay["b1_wrapped"],
+        lay["h_b1"],
+        face="#ffffff",
+        edge="#cbd5e1",
+    )
+
+    # 3) Карточка 2: Три промера на пальцах (со светофором)
+    _draw_card(y_cur, lay["h_b2"], "#ffffff", "#cbd5e1", lw=1.0)
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"],
+        "2. Три промера крыла на пальцах (простыми словами, без науки)",
+        fontsize=lay["fs_head"], fontweight="bold", color="#1e3a8a", va="top", zorder=2,
+    )
+    sub_palette = {
+        "good": ("#f1fbf4", "#8ce99a", "#2b8a3e"),
+        "warn": ("#fffbeb", "#ffd43b", "#d97706"),
+        "bad": ("#fff5f5", "#ffa8a8", "#c92a2a"),
+    }
+    sy = y_cur - lay["pad_t"] - lay["head_h"]
+    for (s_title, s_lines, lvl), sh in zip(lay["b2_wrapped"], lay["sub_heights"]):
+        sf, se, st_col = sub_palette.get(lvl, ("#f8fafc", "#cbd5e1", "#334155"))
+        sub_box = FancyBboxPatch(
+            (left_x + pad_x * 0.75, sy - sh), box_w - pad_x * 1.5, sh,
+            boxstyle="round,pad=0.001,rounding_size=0.008",
+            facecolor=sf, edgecolor=se, linewidth=0.9, zorder=2,
+        )
+        ax.add_patch(sub_box)
+        ax.text(
+            left_x + pad_x * 1.35, sy - 0.006 * sc,
+            s_title,
+            fontsize=lay["fs_sub"], fontweight="bold", color=st_col, va="top", zorder=3,
+        )
+        ax.text(
+            left_x + pad_x * 1.35, sy - 0.006 * sc - lay["sub_h"],
+            "\n".join(s_lines),
+            fontsize=lay["fs_body"], color="#1e293b", va="top", linespacing=1.24, zorder=3,
+        )
+        sy -= sh + 0.0065 * sc
+    y_cur -= lay["h_b2"] + lay["gap"]
+
+    # 4) Карточка 3: Как читать графики на 1-й странице
+    _draw_bullets_card(
+        "3. Как читать цветные графики на 1-й странице за 30 секунд",
+        lay["b3_wrapped"],
+        lay["h_b3"],
+        face="#f8fafc",
+        edge="#cbd5e1",
+    )
+
+    # 5) Карточка 4: Что делать пчеловоду на практике
+    _draw_bullets_card(
+        "4. Что делать пчеловоду с этой семьёй на практике",
+        lay["b4_wrapped"],
+        lay["h_b4"],
+        face="#ffffff",
+        edge="#cbd5e1",
+        title_color="#14532d",
+    )
+
+    # 6) Карточка 5: Честная памятка на пасеке
+    _draw_card(y_cur, lay["h_b5"], "#eff6ff", "#93c5fd", lw=1.1)
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"],
+        "Важно помнить на пасеке (крылья, зимовка и честный отбор)",
+        fontsize=lay["fs_head"], fontweight="bold", color="#1e40af", va="top", zorder=2,
+    )
+    ax.text(
+        left_x + pad_x, y_cur - lay["pad_t"] - lay["head_h"],
+        "\n".join(lay["w_lines"]),
+        fontsize=lay["fs_body"], color="#1e3a5f", va="top", linespacing=1.27, zorder=2,
+    )
+
+    # Подвал стр. 2
+    fig2.text(
+        0.5, 0.010,
+        f"Стр. 2 из 2  •  Создано в программе {APP_NAME} (NeuroWings) v{APP_VERSION} ({APP_TELEGRAM_LABEL})",
+        ha="center", va="bottom", fontsize=7.8, color="#64748b", style="italic",
+    )
+    return fig2
