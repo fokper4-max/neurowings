@@ -157,11 +157,16 @@ jobs:
         env:
           QT_QPA_PLATFORM: 'offscreen'
           PYTHONUTF8: '1'
+          PYTHONFAULTHANDLER: '1'
+          PYTHONUNBUFFERED: '1'
           YOLO_OFFLINE: 'true'
           YOLO_AUTOINSTALL: 'false'
         run: |
-          $ErrorActionPreference = 'Stop'
-          python -m unittest discover -s tests -p "test_*.py" -v
+          $ErrorActionPreference = 'Continue'
+          python -X faulthandler -u -m unittest discover -s tests -p "test_*.py" -v
+          $code = $LASTEXITCODE
+          Write-Host "UNITTEST_EXIT_CODE=$code (0x$($code.ToString('X8')))"
+          if ($code -ne 0) { exit $code }
 
       - name: Generate embedded AI defaults from GitHub Secret
         shell: pwsh
