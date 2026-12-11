@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .constants import (
-    BREEDS, CLASSIC_BREEDS, BREED_NAMES_RU, format_breed_ru
+    BREEDS, CLASSIC_BREEDS, BREED_NAMES_RU, BREED_BIOLOGY_NOTES, format_breed_ru
 )
 from .breed_standards import get_active_primary_breeds
 from .calculations import (
@@ -29,8 +29,11 @@ from .calculations import (
     calculate_hybridization_score,
     calculate_ruttner_classes,
     calculate_breed_distance,
+    analyze_ruttner_ci_distribution,
+    is_kausche_outlier,
+    measure_kausche_angle,
 )
-from .data_models import Wing, ImageData
+from .data_models import Wing, ImageData, wing_span_to_mm
 
 
 MIN_FAMILY_WINGS = 15
@@ -115,6 +118,14 @@ class ColonyAnalysisResult:
     wings_in_eval_breed: List[int] = field(default_factory=list)
     wings_out_of_eval_breed: List[int] = field(default_factory=list)
     wings_out_of_all_breeds: List[int] = field(default_factory=list)
+    kausche_outliers: List[int] = field(default_factory=list)
+    kausche_mean_deg: float = 0.0
+    bimodality: Dict[str, object] = field(default_factory=dict)
+    wing_span_mm_mean: Optional[float] = None
+    wing_span_mm_cv: Optional[float] = None
+    wing_size_warning: str = ""
+    comb_age: str = ""
+    breed_biology: Dict[str, str] = field(default_factory=dict)
 
     def to_summary_dict(self) -> Dict[str, object]:
         """Словарь для сохранения в ImageData.analysis_results."""
@@ -142,6 +153,10 @@ class ColonyAnalysisResult:
             "breed_score_mode": self.breed_score_mode,
             "verdict_title": self.verdict_title,
             "verdict_recommendation": self.verdict_recommendation,
+            "kausche_outliers_count": len(self.kausche_outliers),
+            "is_bimodal": bool(self.bimodality.get("is_bimodal")),
+            "comb_age": self.comb_age,
+            "wing_span_mm_mean": self.wing_span_mm_mean,
         }
 
 
@@ -151,7 +166,7 @@ def _compute_index_stats(values: List[float], abs_mean_for_cv: bool = True) -> I
         return IndexStats()
     mean = float(np.mean(clean))
     std = float(np.std(clean, ddof=1)) if len(clean) > 1 else 0.0
-    # В Excel («Порода по крыльям» v.2.5 в. 2.5, лист «Индексы» строки 103-104 и лист «Анализ» строки 6-8):
+    # В Excel («Порода по крыльям» v.2.5, лист «Индексы» строки 103-104 и лист «Анализ» строки 6-8):
     # СКО = ROUND(STDEV(...), 3), SE = СКО / SQRT(N), Квар = ROUND(СКО / МО, 3) * 100%
     std_rounded = round(std, 3)
     sem = float(std_rounded / math.sqrt(len(clean))) if clean else 0.0
@@ -267,6 +282,23 @@ def _build_verdict(
     )
 
 
+def _wing_size_warning(comb_age: str, wing_span_mm_cv: Optional[float]) -> str:
+    messages = []
+    if comb_age == "dark":
+        messages.append(
+            "Старый тёмный сот (12+ поколений). По В. В. Малкову пчёлы и их крылья "
+            "на таких сотах могут быть мельче даже при том же генотипе. Это фенокопия, "
+            "то есть изменение размера из-за условий роста."
+        )
+    if wing_span_mm_cv is not None and wing_span_mm_cv > 5.0:
+        messages.append(
+            "Разброс размеров крыльев выше 5% (Kvar). Возможные причины - нехватка "
+            "белкового корма, переохлаждение или стресс из-за клеща. "
+            "Г. Ф. Таранов описывал, как кормление влияет на размер пчёл."
+        )
+    return "\n".join(messages)
+
+
 class ColonyAnalysisService:
     """Сервис расчёта статистики и породной оценки пчелосемьи."""
 
@@ -276,11 +308,12 @@ class ColonyAnalysisService:
         target_breed: Optional[str] = None,
         mating_mode: str = "purebred",
         breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
+        comb_age: str = "",
+        image_dpi: Optional[float] = None,
     ) -> ColonyAnalysisResult:
         score_mode = normalize_breed_score_mode(breed_score_mode)
-        res = ColonyAnalysisResult(breed_score_mode=score_mode)
-        if not wings:
-            return res
+        res = ColonyAnalysisResult(breed_score_mode=score_mode, comb_age=str(comb_age or "").strip())
+        wings = wings or []
 
         is_free = (mating_mode == "free_mated")
         res.total_wings_all = len(wings)
@@ -292,9 +325,12 @@ class ColonyAnalysisService:
         res.total = len(active_entries)
 
         if res.total == 0:
-            res.verdict_title, res.verdict_recommendation, res.verdict_level = _build_verdict(
-                0, "-", 0, 0, mating_mode=mating_mode
-            )
+            if wings:
+                res.verdict_title, res.verdict_recommendation, res.verdict_level = _build_verdict(
+                    0, "-", 0, 0, mating_mode=mating_mode
+                )
+            res.bimodality = analyze_ruttner_ci_distribution([])
+            res.wing_size_warning = _wing_size_warning(res.comb_age, None)
             return res
 
         ci_values: List[float] = []
@@ -302,10 +338,29 @@ class ColonyAnalysisService:
         hi_values: List[float] = []
         alpatov_values: List[float] = []
         valid_numbers: List[int] = []
+        kausche_angles: List[float] = []
+        wing_spans_mm: List[float] = []
 
         for wing_num, w in active_entries:
+            if w.analysis:
+                span_mm = getattr(w.analysis, "wing_span_mm", None)
+                if span_mm is None:
+                    span_mm = wing_span_to_mm(getattr(w.analysis, "wing_span_px", 0.0), image_dpi)
+                if span_mm is not None and 1.5 <= span_mm <= 12.0:
+                    wing_spans_mm.append(span_mm)
             if w.analysis and w.analysis.is_valid:
                 valid_numbers.append(wing_num)
+                angle = getattr(w.analysis, "kausche_angle", 0.0)
+                allow_zero = False
+                if angle == 0.0:
+                    measured = getattr(w.analysis, "kausche_angle_measured", None)
+                    if measured is None:
+                        measured = measure_kausche_angle(w.get_active_points()) == 0.0
+                    allow_zero = measured
+                if math.isfinite(angle) and (angle > 0.0 or allow_zero):
+                    kausche_angles.append(angle)
+                    if is_kausche_outlier(angle, allow_zero=allow_zero):
+                        res.kausche_outliers.append(wing_num)
                 if w.analysis.CI > 0:
                     ci_values.append(float(w.analysis.CI))
                     alpatov_values.append(ci_to_alpatov(w.analysis.CI) * 100.0)
@@ -315,8 +370,15 @@ class ColonyAnalysisService:
 
         res.valid_count = len(valid_numbers)
         res.wing_numbers_valid = valid_numbers
+        if kausche_angles:
+            res.kausche_mean_deg = sum(kausche_angles) / len(kausche_angles)
+        if wing_spans_mm:
+            res.wing_span_mm_mean = float(np.mean(wing_spans_mm))
+            if len(wing_spans_mm) >= 3:
+                res.wing_span_mm_cv = 100.0 * float(np.std(wing_spans_mm, ddof=1)) / res.wing_span_mm_mean
+        res.wing_size_warning = _wing_size_warning(res.comb_age, res.wing_span_mm_cv)
 
-        # В эталонной программе «Порода по крыльям» v.2.5 (в. 2.5) идентифицированными считаются крылья,
+        # В программе «Порода по крыльям» v.2.5 идентифицированными считаются крылья,
         # попавшие хотя бы в одну из 4 классических пород Руттнера (CLASSIC_BREEDS).
         # Если пользователь добавил свою породу или отключил часть классических -
         # учитываем активный пул основных пород (get_active_primary_breeds()).
@@ -411,6 +473,9 @@ class ColonyAnalysisService:
             res.eval_breed = res.dominant_breed
 
         res.eval_breed_ru = format_breed_ru(res.eval_breed)
+        res.bimodality = analyze_ruttner_ci_distribution(ci_values, eval_breed=res.eval_breed)
+        if res.eval_breed:
+            res.breed_biology = dict(BREED_BIOLOGY_NOTES.get(res.eval_breed, {}))
 
         # Какие крылья укладываются в стандарт целевой породы (eval_breed)
         means_in_expanded_breed = False
@@ -519,7 +584,7 @@ class ColonyAnalysisService:
         res.dsa_hybrid = HYBRIDIZATION_LABELS.get(res.dsa_hyb_score, "ГИБРИД")
         res.hi_hybrid = HYBRIDIZATION_LABELS.get(res.hi_hyb_score, "ГИБРИД")
 
-        # 7. Итого баллов (честная сумма 7 слагаемых по «Порода по крыльям» v.2.5 v2.5, максимум 18 баллов)
+        # 7. Итого баллов (сумма 7 слагаемых по «Порода по крыльям» v.2.5, максимум 18 баллов)
         res.total_score = (
             res.penalty_not_id
             + res.breed_score
@@ -547,17 +612,26 @@ class ColonyAnalysisService:
         reanalyze_wings: bool = True,
         mating_mode: str = "purebred",
         breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
+        comb_age: Optional[str] = None,
+        image_dpi: Optional[float] = None,
     ) -> ColonyAnalysisResult:
         score_mode = normalize_breed_score_mode(breed_score_mode)
+        eff_comb_age = getattr(image_data, "comb_age", "") if comb_age is None else comb_age
+        eff_dpi = getattr(image_data, "dpi", None) if image_dpi is None else image_dpi
         if not image_data or not image_data.wings:
-            return ColonyAnalysisResult(breed_score_mode=score_mode)
+            return ColonyAnalysisService.analyze_wings([], breed_score_mode=score_mode, comb_age=eff_comb_age)
         if reanalyze_wings and hasattr(image_data, "analyze_all_wings"):
-            image_data.analyze_all_wings()
+            if eff_dpi is None:
+                image_data.analyze_all_wings()
+            else:
+                image_data.analyze_all_wings(image_dpi=eff_dpi)
         result = ColonyAnalysisService.analyze_wings(
             image_data.wings,
             target_breed=target_breed,
             mating_mode=mating_mode,
             breed_score_mode=score_mode,
+            comb_age=eff_comb_age,
+            image_dpi=eff_dpi,
         )
         if hasattr(image_data, "analysis_results") and isinstance(image_data.analysis_results, dict):
             image_data.analysis_results.update(result.to_summary_dict())

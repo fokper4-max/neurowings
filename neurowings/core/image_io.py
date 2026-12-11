@@ -4,9 +4,10 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import math
+from numbers import Real
 from pathlib import Path
 import threading
-from typing import TYPE_CHECKING, List, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -101,6 +102,26 @@ def clear_image_cache() -> None:
         _RGB_CACHE.clear()
         _DISPLAY_PIXMAP_CACHE.clear()
         _DISPLAY_TILES_CACHE.clear()
+
+
+def read_image_dpi(path: Union[str, Path]) -> Optional[float]:
+    """Прочитать DPI из заголовка изображения без загрузки пикселей."""
+    try:
+        with Image.open(path) as image:
+            dpi = image.info.get("dpi")
+        # Pillow уже возвращает плотность JFIF с единицей 1 в точках на дюйм.
+        if isinstance(dpi, tuple):
+            xdpi, ydpi = dpi
+            if not (isinstance(xdpi, Real) and isinstance(ydpi, Real) and xdpi > 0 and ydpi > 0):
+                return None
+            if abs(xdpi - ydpi) / max(xdpi, ydpi) > 0.05:
+                return None
+            dpi = (float(xdpi) + float(ydpi)) / 2.0
+        if isinstance(dpi, Real) and 150.0 <= dpi <= 20000.0:
+            return float(dpi)
+    except Exception:
+        return None
+    return None
 
 
 def read_rgb(path) -> np.ndarray:

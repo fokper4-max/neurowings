@@ -4,7 +4,6 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import sys
 import tempfile
 import traceback
@@ -23,7 +22,7 @@ def run_smoke_export(output_dir: str) -> int:
         from .core.calculations import identify_breed
         from .core.colony_analysis import ColonyAnalysisService, analyze_colony
         from .core.data_models import Wing, WingAnalysis, WingPoint
-        from .core.pdf_passport import generate_pdf_passport
+        from .core.pdf_passport import generate_apiary_pdf_book, generate_pdf_passport
 
         # 1. Create 12 synthetic reference Carnica wings with real points and WingAnalysis
         base_points = [
@@ -101,6 +100,19 @@ def run_smoke_export(output_dir: str) -> int:
         pdf_header = pdf_path.read_bytes()[:5]
         assert pdf_header == b"%PDF-", f"Invalid PDF header: {pdf_header!r}"
 
+        book_path = generate_apiary_pdf_book(
+            [
+                {"name": "Улей №8", "data": wings, "result": res, "queen_number": "8"},
+                {"name": "Улей №9", "data": wings[::2], "queen_number": "9", "comb_age": "light"},
+            ],
+            out / "smoke_apiary_passports.pdf",
+            target_breed="Carnica",
+        )
+        book_size = book_path.stat().st_size
+        with book_path.open("rb") as book:
+            assert book.read(5) == b"%PDF-", "В сборнике нет заголовка PDF."
+        assert book_size > 5 * 1024, "Сборник паспортов меньше 5 КБ."
+
         # 3. Generate and read back Excel workbook with styles and cyrillic text
         import openpyxl
         from openpyxl.styles import Font, PatternFill
@@ -155,6 +167,8 @@ def run_smoke_export(output_dir: str) -> int:
             "max_possible_score": res.max_possible_score,
             "pdf_path": str(pdf_path),
             "pdf_size": pdf_size,
+            "book_path": str(book_path),
+            "book_size": book_size,
             "xlsx_path": str(xlsx_path),
             "xlsx_size": xlsx_size,
             "certifi_bundle": str(ca_bundle),
@@ -166,25 +180,107 @@ def run_smoke_export(output_dir: str) -> int:
         traceback.print_exc()
         return 1
 
-def _write_recognition_result(photo, output, wings):
+
+def _write_analysis_excel(path, name, data, result, opts):
+    from openpyxl import Workbook
+    from .core.calculations import P4_STYLE_SHORT_LABELS
+
+    wb = Workbook()
+    try:
+        sheet = wb.active
+        sheet.title = "Анализ"
+        for label, value in (
+            ("Семья", name),
+            ("Порода", result.eval_breed_ru),
+            ("Итоговый балл", result.total_score),
+            ("Максимальный балл", result.max_possible_score),
+            ("Соответствие породе", result.breed_match_pct / 100),
+            ("Измерено крыльев", result.valid_count),
+            ("Заключение", result.verdict_title),
+            ("Точка 4", P4_STYLE_SHORT_LABELS[opts.p4_style]),
+            ("Режим семьи", "Свободноспаренная" if opts.mating_mode == "free_mated" else "Чистопородная"),
+            ("Шкала п.6", "5 баллов от 90%" if opts.score_mode == "threshold_90" else "«Порода по крыльям» v.2.5"),
+        ):
+            sheet.append([label, value])
+            cell = sheet.cell(sheet.max_row, 2)
+            if isinstance(value, str):
+                cell.data_type = "s"
+            elif label == "Соответствие породе":
+                cell.number_format = "0.0%"
+        sheet.append([])
+        sheet.append(["Показатель", "Среднее", "Минимум", "Максимум"])
+        for label, stats in (("Кубитальный индекс", result.ci),
+                             ("Дискоидальное смещение, °", result.dsa),
+                             ("Гантельный индекс", result.hi)):
+            sheet.append([label, stats.mean, stats.min_val, stats.max_val])
+        for column, width in (("A", 33), ("B", 60), ("C", 15), ("D", 15)):
+            sheet.column_dimensions[column].width = width
+
+        measurements = wb.create_sheet("Крылья")
+        measurements.append(["Номер крыла", "Кубитальный индекс", "Дискоидальное смещение, °", "Гантельный индекс"])
+        for number in result.wing_numbers_valid:
+            analysis = data.wings[number - 1].analysis
+            measurements.append([number, analysis.CI, analysis.DsA, analysis.HI])
+        measurements.freeze_panes = "A2"
+        for column in "ABCD":
+            measurements.column_dimensions[column].width = 27
+        wb.save(path)
+    finally:
+        wb.close()
+
+
+def _publish_files(paths, output):
+    """Опубликовать готовый комплект без замены существующих файлов."""
+    created = []
+    try:
+        for path in paths:
+            destination = output / path.name
+            try:
+                os.link(path, destination)
+            except FileExistsError:
+                raise
+            except OSError:
+                # Для дисков без жёстких ссылок резервируем имя перед переносом.
+                destination.open("xb").close()
+                created.append(destination)
+                os.replace(path, destination)
+            else:
+                created.append(destination)
+    except BaseException:
+        for destination in created:
+            destination.unlink(missing_ok=True)
+        raise
+
+
+def _write_recognition_result(photo, output, wings, opts):
     from PIL import Image, ImageDraw, ImageFont
 
     from .core.data_models import ImageData
-    from .core.image_io import read_rgb
+    from .core.image_io import read_image_dpi, read_rgb
     from .core.tps_io import save_tps_from_image
 
     output.mkdir(parents=True, exist_ok=True)
     rgb = read_rgb(photo)
+    dpi = read_image_dpi(photo)
     wings.sort(key=lambda wing: (round(wing.get_center()[1] / 400), wing.get_center()[0]))
-    rows = [wing.get_active_points() for wing in wings]
     normalized_name = f"{photo.stem}-normalized.jpg"
     overlay_name = f"{photo.stem}-points.jpg"
+    data = ImageData(output / normalized_name, wings=wings, width=rgb.shape[1], height=rgb.shape[0], dpi=dpi)
+    for wing in wings:
+        if opts.p4_style != "balanced" and wing.apply_p4_style(opts.p4_style):
+            # Без модели уточнения активные координаты читаются из points_yolo.
+            if wing.point_sources[3] == "yolo" and len(wing.points_yolo) > 3:
+                wing.points_yolo[3].x = wing.points[3].x
+                wing.points_yolo[3].y = wing.points[3].y
+        wing.analyze(image_height=data.height, image_width=data.width, image_dpi=dpi)
+    rows = [wing.get_active_points() for wing in wings]
+    result = None
+    report_paths = {}
 
     with tempfile.TemporaryDirectory(dir=output) as staging:
         staging = Path(staging)
         normalized = staging / normalized_name
         Image.fromarray(rgb).save(normalized, quality=98)
-        data = ImageData(normalized, wings=wings, width=rgb.shape[1], height=rgb.shape[0])
         tps_path = normalized.with_suffix(".tps")
         save_tps_from_image(data, tps_path)
         (staging / "points.json").write_text(json.dumps(rows, default=float), encoding="utf-8")
@@ -207,19 +303,28 @@ def _write_recognition_result(photo, output, wings):
             draw.text((cx, cy - 120), f"[{i}]", fill="blue", font=wing_font, stroke_width=1, stroke_fill="white")
         overlay.save(staging / overlay_name, quality=95)
 
-        created = []
-        try:
-            for name in (normalized_name, tps_path.name, "points.json", overlay_name):
-                destination = output / name
-                with (staging / name).open("rb") as source, destination.open("xb") as target:
-                    created.append(destination)
-                    shutil.copyfileobj(source, target)
-        except OSError:
-            for destination in created:
-                destination.unlink()
-            raise
+        if opts.pdf or opts.xlsx:
+            from .core.colony_analysis import analyze_colony
+            result = analyze_colony(data, reanalyze_wings=False, breed_score_mode=opts.score_mode,
+                                    mating_mode=opts.mating_mode)
+            if not result.valid_count:
+                raise ValueError("Для отчёта нужны крылья с готовыми измерениями.")
+            if opts.pdf:
+                from .core.pdf_passport import generate_pdf_passport
+                pdf = staging / "passport.pdf"
+                generate_pdf_passport(data, pdf, sample_name=photo.stem, analysis_result=result,
+                                      p4_style=opts.p4_style)
+                report_paths["pdf"] = str(output / pdf.name)
+            if opts.xlsx:
+                xlsx = staging / "analysis.xlsx"
+                _write_analysis_excel(xlsx, photo.stem, data, result, opts)
+                report_paths["xlsx"] = str(output / xlsx.name)
+        _publish_files(staging.iterdir(), output)
 
-    return len(wings), sum(map(len, rows))
+    report = {"source": str(photo), "output": str(output), "wings": len(wings),
+              "points": sum(map(len, rows)), **report_paths}
+    entry = {"name": photo.stem, "data": data, "result": result}
+    return report, entry
 
 
 def main(args=None):
@@ -227,6 +332,14 @@ def main(args=None):
     parser.add_argument("--recognize", required=True, type=Path, metavar="СКАН_ИЛИ_ПАПКА")
     parser.add_argument("--output", required=True, type=Path, metavar="ПАПКА_РЕЗУЛЬТАТОВ")
     parser.add_argument("--power-mode", default="auto", choices=["auto", "ultra_quality", "turbo_speed", "eco"])
+    parser.add_argument("--pdf", action="store_true", help="Сохранить паспорт каждой семьи и сборник для нескольких сканов.")
+    parser.add_argument("--xlsx", action="store_true", help="Сохранить таблицу измерений каждой семьи в Excel.")
+    parser.add_argument("--p4-style", default="balanced", choices=["balanced", "kartashov_axes", "cbeewing_inner"],
+                        help="Способ постановки точки 4 на крыле.")
+    parser.add_argument("--mating-mode", default="purebred", choices=["purebred", "free_mated"],
+                        help="Режим оценки семьи по типу спаривания матки.")
+    parser.add_argument("--score-mode", default="excel_strict", choices=["excel_strict", "threshold_90"],
+                        help="Шкала оценки соответствия породе.")
     opts = parser.parse_args(args)
 
     from .core.constants import ALLOWED_IMAGE_EXTENSIONS, APP_VERSION
@@ -247,11 +360,16 @@ def main(args=None):
         photos = [source] if source.is_file() else []
     if not photos:
         parser.error(f"Не найдено снимков для обработки: {source}")
+    make_book = opts.pdf and is_batch and len(photos) > 1
+    book_path = output / "apiary_passports.pdf"
+    if make_book and book_path.exists():
+        parser.error(f"Сборник уже существует. Выберите другую папку результатов: {book_path}")
 
     import torch
     from ultralytics import YOLO
 
     from .core.hardware_profiler import HardwareProfiler
+    from .core.breed_standards import load_custom_breed_standards
     from .core.image_io import validate_image
     from .core.models import load_stage2_model, load_subpixel_model, load_stage2_portable_model
     from .workers.processing import ProcessingWorker
@@ -273,7 +391,9 @@ def main(args=None):
     subpixel = load_subpixel_model(subpixel_path, device) if subpixel_path.exists() else None
     portable = load_stage2_portable_model(portable_path, device) if portable_path.exists() else None
 
+    load_custom_breed_standards()
     report = []
+    entries = []
     for photo in photos:
         try:
             validate_image(photo)
@@ -290,11 +410,13 @@ def main(args=None):
             if errors or str(photo) not in result:
                 raise RuntimeError(errors[0] if errors else "Нет результата обработки.")
             result_dir = output / photo.relative_to(source) if is_batch else output
-            wings, points = _write_recognition_result(photo, result_dir, result[str(photo)])
-        except (OSError, ValueError, RuntimeError) as exc:
+            row, entry = _write_recognition_result(photo, result_dir, result[str(photo)], opts)
+        except (OSError, ValueError, RuntimeError, ImportError) as exc:
             print(f"Ошибка обработки «{photo.name}»: {exc}", file=sys.stderr, flush=True)
             continue
-        report.append({"source": str(photo), "output": str(result_dir), "wings": wings, "points": points})
+        report.append(row)
+        if make_book:
+            entries.append(entry)
 
     if is_batch:
         payload = {
@@ -305,8 +427,24 @@ def main(args=None):
             "points": sum(item["points"] for item in report),
             "files": report,
         }
+        if entries:
+            from .core.pdf_passport import generate_apiary_pdf_book
+            try:
+                with tempfile.TemporaryDirectory(dir=output) as staging:
+                    book = generate_apiary_pdf_book(entries, Path(staging) / book_path.name,
+                                                    breed_score_mode=opts.score_mode,
+                                                    mating_mode=opts.mating_mode, p4_style=opts.p4_style)
+                    _publish_files([book], output)
+                payload["apiary_pdf"] = str(book_path)
+            except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                print(f"Ошибка создания сборника: {exc}", file=sys.stderr, flush=True)
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
+                return 1
     elif report:
         payload = {"wings": report[0]["wings"], "points": report[0]["points"], "version": APP_VERSION}
+        for key in ("pdf", "xlsx"):
+            if key in report[0]:
+                payload[key] = report[0][key]
     else:
         return 1
     print(json.dumps(payload, ensure_ascii=False), flush=True)

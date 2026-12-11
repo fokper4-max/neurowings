@@ -5,7 +5,7 @@
 ; Настройки
 
 !define PRODUCT_NAME "НейроКрылья"
-!define PRODUCT_VERSION "2.7.5"
+!define PRODUCT_VERSION "2.8.0"
 !define PRODUCT_PUBLISHER "Команда НейроКрылья"
 !define PRODUCT_WEB_SITE "https://github.com/fokper4-max/neurowings"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
@@ -44,7 +44,7 @@ Var VCRedistVersion
 !define MUI_UNICON "..\neurowings\assets\app_icon.ico"
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "..\LICENSE.txt"
+!insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES

@@ -45,6 +45,7 @@ from ..core.ai_interpreter import (
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
+    ColonyAnalysisService,
     MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     analyze_colony,
@@ -52,6 +53,7 @@ from ..core.colony_analysis import (
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.data_models import ImageData
 from ..core.pdf_passport import generate_pdf_passport
+from .dialogs import install_russian_dialog_buttons
 
 
 def _plural_ru(n: int, form1: str, form2: str, form5: str) -> str:
@@ -144,8 +146,9 @@ def _call_generate_pdf_passport(
     p4_style: Optional[str] = None,
     apiary: str = "",
     notes: str = "",
+    comb_age: str = "",
 ):
-    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
+    """Передать данные семьи в PDF-паспорт."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
@@ -169,6 +172,8 @@ def _call_generate_pdf_passport(
         kwargs["apiary"] = apiary
     if notes and (has_var_kw or "notes" in params):
         kwargs["notes"] = notes
+    if comb_age and (has_var_kw or "comb_age" in params):
+        kwargs["comb_age"] = comb_age
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -787,6 +792,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 
     def __init__(self, parent=None, title: str = "🐝 Интерпретация данных и вердикт по семье"):
         super().__init__(parent)
+        install_russian_dialog_buttons()
         self.title_text = title
         self._rendered_sample_name = None
         self._current_data = None
@@ -1057,26 +1063,18 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             self.set_message("Нет данных для интерпретации")
             return
 
+        kwargs = {
+            "target_breed": self.target_breed,
+            "mating_mode": self.mating_mode,
+            "breed_score_mode": self.breed_score_mode,
+            "comb_age": self._get_comb_age(),
+        }
         if isinstance(image_data, list):
-            wings = image_data
+            self._current_wings = image_data
+            res = ColonyAnalysisService.analyze_wings(image_data, **kwargs)
         else:
-            image_data.analyze_all_wings()
-            wings = image_data.wings
-
-        if not wings:
-            self._current_wings = None
-            self._last_result = None
-            self.set_message("Нет данных для интерпретации")
-            return
-
-        self._current_wings = wings
-        res = analyze_colony(
-            wings,
-            target_breed=self.target_breed,
-            reanalyze_wings=False,
-            mating_mode=self.mating_mode,
-            breed_score_mode=self.breed_score_mode,
-        )
+            res = ColonyAnalysisService.analyze_image(image_data, **kwargs)
+            self._current_wings = image_data.wings
         self._last_result = res
 
         if not res.ci.values:
@@ -1084,6 +1082,11 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             return
 
         self._render_result(res, preserve_llm=False)
+
+    def _get_comb_age(self) -> str:
+        if isinstance(self.aggregate_meta, dict):
+            return str(self.aggregate_meta.get("comb_age") or "").strip()
+        return str(getattr(self._current_data, "comb_age", "") or "").strip()
 
     def _get_current_sample_name(self) -> str:
         if isinstance(self._current_data, ImageData):
@@ -1263,6 +1266,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             mating_mode=self.mating_mode,
             aggregate_meta=self.aggregate_meta,
             tergite_color=tergite_color,
+            comb_age=res.comb_age,
         )
 
         self._apply_html(preserve_scroll=preserve_llm)
@@ -1312,7 +1316,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             default_path = "Паспорт_пчелосемьи.pdf"
             sample_name = "Сводная проба"
 
-        get_folder = getattr(self.window(), "_get_start_folder", None)
+        get_folder = getattr(self.window(), "_get_dialog_dir", None)
         if get_folder is not None:
             default_path = str(get_folder() / Path(default_path).name)
         path, _ = QFileDialog.getSaveFileName(
@@ -1320,6 +1324,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             "Сохранить PDF-Паспорт пчелосемьи",
             default_path,
             "PDF Документ (*.pdf)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if not path:
             return
@@ -1350,8 +1355,9 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
                 p4_style=getattr(self, "p4_style", "balanced"),
                 apiary=apiary,
                 notes=notes,
+                comb_age=self._get_comb_age(),
             )
-            set_folder = getattr(self.window(), "_set_current_folder", None)
+            set_folder = getattr(self.window(), "_remember_dialog_dir", None)
             if set_folder is not None:
                 set_folder(Path(path).parent)
             QMessageBox.information(

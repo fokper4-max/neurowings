@@ -7,13 +7,14 @@ NeuroWings - Виджет сводной таблицы по пасеке (v2.5.
 import os
 import tempfile
 from collections import Counter
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLabel, QPushButton, QHeaderView, QFileDialog, QMessageBox,
@@ -23,7 +24,7 @@ from PyQt5.QtGui import QColor, QFont
 
 from ..core.constants import (
     APP_NAME, APP_TELEGRAM_LABEL, APP_VERSION,
-    BREEDS, BREED_COLORS_HEX, format_breed_ru,
+    BREEDS, BREED_COLORS_HEX, format_breed_ru, format_comb_age_ru,
 )
 from ..core.data_models import ImageData
 from ..core.colony_analysis import (
@@ -90,6 +91,8 @@ def _truncate_text(text: str, max_len: int) -> str:
 class BatchResultsWidget(QWidget):
     """Виджет сводной таблицы по всем файлам (пасеке)."""
 
+    export_apiary_pdf_requested = pyqtSignal()
+
     _score_to_suitability = staticmethod(_score_to_suitability)
 
     def __init__(self, parent=None):
@@ -100,6 +103,7 @@ class BatchResultsWidget(QWidget):
         self._sort_col: Optional[int] = None
         self._sort_order: Qt.SortOrder = Qt.AscendingOrder
         self._refresh_callback = None
+        self._pdf_export_callback = None
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self.mating_mode = "purebred"
         self.target_breed = "auto"
@@ -130,6 +134,14 @@ class BatchResultsWidget(QWidget):
         self.btn_export_png = QPushButton("📸 Сохранить сводку (PNG)")
         self.btn_export_png.clicked.connect(self._on_export_png_clicked)
         header.addWidget(self.btn_export_png)
+
+        self.btn_export_pdf_book = QPushButton("📚 PDF-Паспорта пасеки")
+        self.btn_export_pdf_book.setStyleSheet("font-size: 12px; padding: 4px 6px;")
+        self.btn_export_pdf_book.setToolTip(
+            "Сохранить PDF-паспорта всех семей пасеки одной книгой."
+        )
+        self.btn_export_pdf_book.clicked.connect(self._request_pdf_export)
+        header.addWidget(self.btn_export_pdf_book)
 
         layout.addLayout(header)
 
@@ -282,6 +294,17 @@ class BatchResultsWidget(QWidget):
         """Запросить обновление"""
         if self._refresh_callback:
             self._refresh_callback()
+
+    def set_pdf_export_callback(self, callback):
+        """Установить обработчик сохранения PDF-паспортов пасеки."""
+        self._pdf_export_callback = callback
+
+    def _request_pdf_export(self):
+        """Запросить экспорт один раз через обработчик или сигнал."""
+        if self._pdf_export_callback is not None:
+            self._pdf_export_callback()
+        else:
+            self.export_apiary_pdf_requested.emit()
 
     def _reset_filters(self):
         """Сбросить фильтр по породе и минимальному баллу."""
@@ -671,6 +694,10 @@ class BatchResultsWidget(QWidget):
                 "score": int(m_res.total_score),
                 "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.total),
                 "verdict": m_res.verdict_title,
+                "queen_number": merged_entry.get("queen_number", ""),
+                "tergite_color": merged_entry.get("tergite_color", ""),
+                "comb_age": merged_entry.get("comb_age", ""),
+                "kausche_count": len(getattr(m_res, "kausche_outliers", []) or []),
             }
             self._merged_row = merged_data
             self.batch_results["__merged__"] = merged_data
@@ -720,67 +747,16 @@ class BatchResultsWidget(QWidget):
                 "score": score,
                 "suitability": _score_to_suitability(score, identified, total),
                 "verdict": res.verdict_title,
+                "queen_number": getattr(img_data, "queen_number", ""),
+                "tergite_color": getattr(img_data, "tergite_color", ""),
+                "comb_age": getattr(img_data, "comb_age", ""),
+                "kausche_count": len(getattr(res, "kausche_outliers", []) or []),
             }
             self._raw_rows.append(row_data)
             self.batch_results[path] = row_data
 
         self._populate_breed_filter_options()
         self._render_batch_table()
-
-    def _calc_score(self, total, identified, mean_ci, mean_dsa, mean_hi, cv_ci, cv_hi):
-        """
-        Рассчитать балл по унифицированной 18-балльной шкале (для обратной совместимости).
-        """
-        if total <= 0 or identified <= 0:
-            return -int(np.ceil(100.0 / 5.0)) if total > 0 else 0
-
-        score = 0
-
-        # 1. Штраф за неидентифицированные крылья
-        not_id_pct = 100.0 * (total - identified) / total
-        score -= int(np.ceil(not_id_pct / 5.0))
-
-        # 2. Вероятностная оценка (0..5 баллов)
-        id_pct = 100.0 * identified / total
-        diff = (id_pct - 100.0) / 10.0
-        roundup_val = int(np.ceil(diff)) if diff >= 0 else int(np.floor(diff))
-        score += max(0, 5 + roundup_val)
-
-        # 3. Целостность по кубитальному индексу (0..2 балла, как в AnalysisWidget)
-        if cv_ci < 12.5:
-            score += 2
-        elif cv_ci < 20.0:
-            score += 1
-
-        # 4. Целостность по гантельному индексу (0..2 балла, как в AnalysisWidget)
-        if cv_hi < 6.5:
-            score += 2
-        elif cv_hi < 7.5:
-            score += 1
-
-        # 5. Гибридизация по индексам (до 9 баллов суммарно)
-        if mean_ci < 1.7 or mean_ci >= 2.3:
-            score += 3
-        elif mean_ci < 1.9 or mean_ci >= 2.16:
-            score += 2
-        else:
-            score += 1
-
-        if mean_dsa <= -3 or mean_dsa >= 1.5:
-            score += 3
-        elif mean_dsa <= -1 or mean_dsa >= 0.5:
-            score += 2
-        else:
-            score += 1
-
-        if mean_hi < 0.85 or mean_hi >= 0.95:
-            score += 3
-        elif mean_hi < 0.90 or mean_hi >= 0.923:
-            score += 2
-        else:
-            score += 1
-
-        return score
 
     def _default_export_dir(self) -> Path:
         """Вернуть папку первого загруженного скана (или текущий каталог)."""
@@ -840,6 +816,15 @@ class BatchResultsWidget(QWidget):
         import openpyxl
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
+        def _write_excel_cell(sheet, row: int, column: int, value: Any):
+            cell = sheet.cell(row, column)
+            cell.value = value
+            if isinstance(value, str):
+                # Текст пользователя не должен превращаться в формулу Excel.
+                # Сохраняем исходную строку, включая пробелы и символы =, +, -, @.
+                cell.data_type = "s"
+            return cell
+
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = "Сводная таблица"
@@ -868,7 +853,7 @@ class BatchResultsWidget(QWidget):
         summary_top_border = Border(left=thin_side, right=thin_side, top=med_top, bottom=thin_side)
 
         for col, h in enumerate(headers, 1):
-            cell = ws.cell(1, col, h)
+            cell = _write_excel_cell(ws, 1, col, h)
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -925,7 +910,7 @@ class BatchResultsWidget(QWidget):
             )
 
             for col_idx, val in enumerate(row_vals, 1):
-                c = ws.cell(row_idx, col_idx, val)
+                c = _write_excel_cell(ws, row_idx, col_idx, val)
                 c.border = cell_border
                 if col_idx in num_formats:
                     c.number_format = num_formats[col_idx]
@@ -978,14 +963,14 @@ class BatchResultsWidget(QWidget):
             for s_idx, (label, agg_fn) in enumerate(summary_specs):
                 r_idx = current_row + s_idx
                 border_to_use = summary_top_border if s_idx == 0 else cell_border
-                for c_idx in range(1, 14):
+                for c_idx in range(1, len(headers) + 1):
                     if c_idx == 1:
                         val: Any = label
                     elif c_idx in cols_data:
                         val = agg_fn(cols_data[c_idx], c_idx)
                     else:
                         val = ""
-                    cell = ws.cell(r_idx, c_idx, val)
+                    cell = _write_excel_cell(ws, r_idx, c_idx, val)
                     cell.fill = summary_fill
                     cell.font = summary_font
                     cell.border = border_to_use
@@ -1004,6 +989,42 @@ class BatchResultsWidget(QWidget):
             max_length = max(len(str(cell.value if cell.value is not None else "")) for cell in col_cells)
             col_letter = col_cells[0].column_letter
             ws.column_dimensions[col_letter].width = min(max(max_length + 3, 10), 42)
+
+        details_ws = wb.copy_worksheet(ws)
+        details_ws.title = "Детали пасеки"
+        details_ws.freeze_panes = ws.freeze_panes
+        detail_headers = ["№ матки", "Окрас брюшка", "Возраст сота", "Аномалий Кауше"]
+        for col_idx, title in enumerate(detail_headers, 14):
+            cell = _write_excel_cell(details_ws, 1, col_idx, title)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = cell_border
+
+        detail_rows = ([merged_row] if merged_row is not None else []) + indiv_rows
+        for row_idx, data in enumerate(detail_rows, 2):
+            detail_values = [
+                str(data.get("queen_number", "") or ""),
+                str(data.get("tergite_color", "") or ""),
+                format_comb_age_ru(data.get("comb_age", "")),
+                int(data.get("kausche_count", 0) or 0),
+            ]
+            for col_idx, value in enumerate(detail_values, 14):
+                cell = _write_excel_cell(details_ws, row_idx, col_idx, value)
+                cell.border = cell_border
+                cell.alignment = Alignment(
+                    horizontal="right" if col_idx == 17 else "left", vertical="center"
+                )
+                if col_idx == 17:
+                    cell.number_format = "0"
+                if merged_row is not None and row_idx == 2:
+                    cell.fill = copy(details_ws.cell(row_idx, 1).fill)
+                    cell.font = copy(details_ws.cell(row_idx, 1).font)
+
+        for col_idx in range(14, 18):
+            col_cells = list(details_ws.iter_cols(min_col=col_idx, max_col=col_idx))[0]
+            max_length = max(len(str(cell.value if cell.value is not None else "")) for cell in col_cells)
+            details_ws.column_dimensions[col_cells[0].column_letter].width = min(max(max_length + 3, 10), 42)
 
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)

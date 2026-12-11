@@ -8,22 +8,28 @@ NeuroWings - Генератор двухстраничного PDF-Паспор�
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import textwrap
+from collections import Counter
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.style
 import numpy as np
 
+from . import constants
 from .constants import (
     APP_NAME, APP_VERSION, APP_TELEGRAM_LABEL,
     BREEDS, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
 )
 from .data_models import Wing, ImageData
-from .colony_analysis import ColonyAnalysisResult, analyze_colony
+from .colony_analysis import MIN_FAMILY_WINGS, ColonyAnalysisResult, analyze_colony
 
 
 def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="Область 95% семьи"):
@@ -83,13 +89,87 @@ def _compute_axis_limits(
     return lo, hi
 
 
-@matplotlib.style.context("default")
-@matplotlib.rc_context({
-    "pdf.fonttype": 42,
-    "ps.fonttype": 42,
-    "font.family": "DejaVu Sans",
-    "text.parse_math": False,
-})
+_COMB_LABELS = {
+    "light": "Светлый (1-3 пок.)",
+    "medium": "Коричневый (4-11 пок.)",
+    "dark": "Старый тёмный (12+ пок.)",
+}
+
+# До обновления справочника используем наблюдения, которые можно проверить на пасеке.
+_FORAGE_NOTES = {
+    "Carnica": "Отметьте, как семья работает на весеннем цветении садов и рапса.",
+    "Carpatica": "Сравните привес улья во время цветения садов и лугов.",
+    "Mellifera": "Запишите привес улья во время цветения липы и гречихи.",
+    "Caucasica": "Понаблюдайте за работой пчёл на цветущем клевере.",
+    "Ligustica": "Сравните сбор мёда в начале и на пике летнего цветения.",
+    "Macedonica": "Отметьте привес улья во время цветения местных медоносов.",
+}
+_FALLBACK_BIOLOGY = {
+    breed: {
+        "winter_temp": "Запишите температуру в зимовнике и расход корма за зиму.",
+        "forage_pollination": note,
+        "management_tip": "Сравните записи с другими семьями той же пасеки.",
+    }
+    for breed, note in _FORAGE_NOTES.items()
+}
+
+
+def _plain_text(value, limit):
+    text = " ".join(str(value if value is not None else "").split())
+    text = text.replace(chr(0x2014), "-").replace(chr(0x2013), "-")
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
+
+
+@dataclass
+class _Passport:
+    name: str
+    result: ColonyAnalysisResult
+    queen_number: str
+    tergite_color: str
+    comb_age: str
+    subtitle: str
+    family_details: tuple[str, ...]
+
+
+def _passport(data, res, name=None, queen_number=None, tergite_color=None,
+              comb_age=None, apiary=None, notes=None, subtitle=None):
+    def metadata(field, override):
+        return getattr(data, field, "") if override is None else override
+
+    default_name = data.path.stem if isinstance(data, ImageData) else "Сводная проба"
+    age = metadata("comb_age", comb_age)
+    details = []
+    for label, value, limit in (("Пасека", metadata("apiary", apiary), 100),
+                                ("Заметки", metadata("notes", notes), 300)):
+        if cleaned := _plain_text(value, limit):
+            details.append(f"{label}: {cleaned}")
+    return _Passport(
+        _plain_text(name or default_name, 220), res,
+        _plain_text(queen_number or getattr(data, "queen_number", ""), 30),
+        _plain_text(tergite_color or getattr(data, "tergite_color", ""), 36),
+        _plain_text(_COMB_LABELS.get(age, age), 40), _plain_text(subtitle, 95),
+        tuple(details),
+    )
+
+
+@contextmanager
+def _atomic_pdf(target):
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=target.parent, suffix=".pdf")
+    os.close(fd)
+    try:
+        with matplotlib.style.context("default"), matplotlib.rc_context({
+            "pdf.fonttype": 42, "ps.fonttype": 42,
+            "font.family": "DejaVu Sans", "text.parse_math": False,
+        }), PdfPages(temporary) as pdf:
+            yield pdf
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def generate_pdf_passport(
     data: Union[ImageData, List[Wing]],
     output_path: Union[str, Path],
@@ -102,68 +182,213 @@ def generate_pdf_passport(
     p4_style: Optional[str] = None,
     apiary: Optional[str] = None,
     notes: Optional[str] = None,
+    comb_age: Optional[str] = None,
 ) -> Path:
-    """
-    Сгенерировать двухстраничный PDF-Паспорт морфометрии пчелосемьи (формат A4):
-    - Стр. 1: шапка с вердиктом, таблица промеров, 3 карты породности и 3 гистограммы.
-    - Стр. 2: подробная расшифровка всех цифр, графиков и практические советы простым разговорным языком.
+    """Сохранить две страницы паспорта. Поддерживается и прежний порядок (путь, данные)."""
+    if isinstance(data, (str, Path)) and not isinstance(output_path, (str, Path)):
+        data, output_path = output_path, data
+    target = Path(output_path)
+    result = analysis_result or analyze_colony(
+        data, target_breed=target_breed, reanalyze_wings=not isinstance(data, list),
+    )
+    family = _passport(data, result, sample_name, queen_number, tergite_color,
+                       comb_age, apiary, notes, subtitle)
+    with _atomic_pdf(target) as pdf:
+        _render_passport_pages(pdf, family, p4_style)
+    return target
 
-    Параметры:
-        data: ImageData или список крыльев Wing.
-        output_path: Путь к создаваемому PDF-файлу.
-        sample_name: Название пробы / семьи для заголовка.
-        target_breed: Целевая порода для оценки (или None / "auto").
-        analysis_result: Предрассчитанный ColonyAnalysisResult (опционально).
-        subtitle: Дополнительная подпись под заголовком (например, список объединённых сканов).
-        queen_number: Необязательный номер матки для печати в шапке паспорта.
-        tergite_color: Необязательный окрас брюшка (желтизна тергитов) для печати в шапке паспорта.
-        p4_style: Выбранный стиль постановки точки 4 (если не стандартный - отмечается в подвале).
 
-    Возвращает путь к созданному PDF-файлу.
-    """
-    import matplotlib.pyplot as plt
+_CATEGORIES = ("Элита", "Репродуктор", "Селекция", "Пользовательная", "Помесь")
+_SMALL_SAMPLE_CATEGORY = "Мало крыльев"
+
+
+def _category(result):
+    if result.total < MIN_FAMILY_WINGS:
+        return _SMALL_SAMPLE_CATEGORY
+    for label, threshold in zip(_CATEGORIES, (17, 15, 10, 5)):
+        if result.total_score >= threshold:
+            return label
+    return _CATEGORIES[-1]
+
+
+def _apiary_families(entries, target_breed, breed_score_mode, mating_mode):
+    families = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        data = entry.get("data")
+        wings = data.wings if isinstance(data, ImageData) else data
+        if not isinstance(wings, (list, tuple)):
+            continue
+        active = [w for w in wings if isinstance(w, Wing) and w.is_enabled
+                  and not getattr(w, "template_points_pending", False)]
+        if not any((w.analysis and w.analysis.is_valid) or len(w.points) == 8 for w in active):
+            continue
+        result = entry.get("result")
+        if result is None:
+            # Считаем недостающие промеры, сохраняя ручные измерения и номера крыльев.
+            image = copy(data) if isinstance(data, ImageData) else ImageData(Path("."))
+            originals = [w for w in active if w.analysis is None and len(w.points) == 8]
+            image.analysis_results = {}
+            if entry.get("comb_age") is not None and hasattr(image, "comb_age"):
+                image.comb_age = entry["comb_age"]
+            image.wings = [copy(w) for w in originals]
+            if originals:
+                image.analyze_all_wings()
+            measured = {id(w): new for w, new in zip(originals, image.wings)}
+            image.wings = [measured.get(id(w), w) for w in wings if isinstance(w, Wing)]
+            result = analyze_colony(image, target_breed=target_breed, reanalyze_wings=False,
+                                    breed_score_mode=breed_score_mode, mating_mode=mating_mode)
+        if not result.total or not result.valid_count:
+            continue
+        fields = {key: entry.get(key) for key in
+                  ("name", "queen_number", "tergite_color", "comb_age", "apiary", "notes", "subtitle")}
+        families.append(_passport(data, result, **fields))
+    return families
+
+
+def _render_apiary_summary(pdf, families, title):
+    from matplotlib.figure import Figure
+
+    count = len(families)
+    mean = sum(f.result.total_score for f in families) / count
+    categories = Counter(_category(f.result) for f in families)
+    rows_per_page = 30
+    pages = (count + rows_per_page - 1) // rows_per_page
+    for page in range(pages):
+        fig = Figure(figsize=(8.27, 11.69))
+        ax = fig.add_axes([0.06, 0.045, 0.88, 0.91])
+        ax.axis("off")
+        ax.text(0, 1, "Сводка по пасеке", fontsize=20, weight="bold", color="#1b4965", va="top")
+        ax.text(0, 0.955, _plain_text(title, 72), fontsize=10, va="top")
+        ax.text(0, 0.915, f"{datetime.now():%d.%m.%Y}    Семей: {count}    Средний балл: {mean:.1f}",
+                fontsize=11, weight="bold", va="top")
+        ax.text(0, 0.877, "   |   ".join(f"{k}: {categories[k]}" for k in (*_CATEGORIES, _SMALL_SAMPLE_CATEGORY)),
+                fontsize=8, va="top", color="#34495e")
+        start = page * rows_per_page
+        rows = []
+        for family in families[start:start + rows_per_page]:
+            res = family.result
+            rows.append([_plain_text(family.name, 22), _plain_text(family.queen_number, 13) or "-",
+                         _plain_text(BREED_SHORT_NAMES_RU.get(res.eval_breed, res.eval_breed_ru), 17),
+                         f"{res.breed_match_pct:.1f}", str(res.total_score), _category(res)])
+        height = (len(rows) + 1) * 0.025
+        table = ax.table(cellText=rows,
+                         colLabels=["Семья", "№ матки", "Порода", "Совпадение, %", "Балл", "Категория"],
+                         colWidths=[0.205, 0.135, 0.185, 0.16, 0.075, 0.24],
+                         cellLoc="left", colLoc="left", bbox=[0, 0.835 - height, 1, height])
+        table.auto_set_font_size(False)
+        table.set_fontsize(7.8)
+        for (row, _), cell in table.get_celld().items():
+            cell.set_edgecolor("#d8e1e8")
+            cell.set_linewidth(0.5)
+            if row == 0:
+                cell.set_facecolor("#1b4965")
+                cell.set_text_props(color="white", weight="bold")
+            elif row % 2 == 0:
+                cell.set_facecolor("#f1f6fa")
+        ax.text(1, 0, f"Сводка {page + 1} из {pages}", ha="right", fontsize=8, color="#64748b")
+        pdf.savefig(fig, facecolor="#ffffff")
+
+
+def generate_apiary_pdf_book(
+    entries: List[Dict[str, object]],
+    output_path: Union[str, Path],
+    apiary_title: str = "Сводный сборник паспортов пасеки",
+    target_breed: Optional[str] = None,
+    breed_score_mode: str = "excel_strict",
+    mating_mode: str = "purebred",
+    p4_style: Optional[str] = None,
+) -> Path:
+    """Сохранить общую таблицу и по две страницы на каждую измеренную семью."""
+    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode)
+    if not families:
+        raise ValueError("Нет семей с измеренными крыльями для выгрузки PDF.")
+    target = Path(output_path)
+    with _atomic_pdf(target) as pdf:
+        _render_apiary_summary(pdf, families, apiary_title)
+        for family in families:
+            _render_passport_pages(pdf, family, p4_style)
+    return target
+
+
+def _safe_pdf_stem(name):
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
+    # Оставляем место для суффикса и расширения даже на дисках с лимитом 255 байт.
+    stem = stem.encode("utf-8")[:210].decode("utf-8", errors="ignore").rstrip(". ") or "Семья"
+    device = stem.split(".", 1)[0].rstrip().upper()
+    if re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", device):
+        stem = "_" + stem
+    return stem
+
+
+def export_apiary_pdf_folder(
+    entries: List[Dict[str, object]],
+    folder_path: Union[str, Path],
+    target_breed: Optional[str] = None,
+    breed_score_mode: str = "excel_strict",
+    mating_mode: str = "purebred",
+    p4_style: Optional[str] = None,
+) -> List[Path]:
+    """Сохранить отдельные паспорта. Существующие имена пропускаются."""
+    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode)
+    folder = Path(folder_path)
+    folder.mkdir(parents=True, exist_ok=True)
+    used = {path.name.casefold() for path in folder.iterdir()}
+    paths = []
+    for family in families:
+        stem = _safe_pdf_stem(family.name)
+        number = 0
+        while True:
+            number += 1
+            name = (stem if number == 1 else f"{stem}_{number}") + ".pdf"
+            if name.casefold() in used:
+                continue
+            target = folder / name
+            try:
+                target.touch(exist_ok=False)
+            except FileExistsError:
+                continue
+            break
+        try:
+            with _atomic_pdf(target) as pdf:
+                _render_passport_pages(pdf, family, p4_style)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        used.add(name.casefold())
+        paths.append(target)
+    return paths
+
+
+def _render_passport_pages(pdf, family, p4_style):
+    from .calculations import normalize_p4_style
+
+    date = datetime.now().strftime("%d.%m.%Y %H:%M")
+    style = normalize_p4_style(p4_style)
+    bg, border = {
+        "elite": ("#ebfbee", "#2b8a3e"), "good": ("#ebfbee", "#2b8a3e"),
+        "warn": ("#fff9db", "#e67700"), "bad": ("#fff5f5", "#c92a2a"),
+        "neutral": ("#f8f9fa", "#495057"),
+    }.get(family.result.verdict_level, ("#f8f9fa", "#2c5aa0"))
+    pdf.savefig(_build_measurement_page(family, date, style, bg, border), facecolor="#ffffff")
+    pdf.savefig(_build_plain_language_page(
+        res=family.result, title_str=family.name, date_str=date,
+        queen_clean=family.queen_number, tergite_clean=family.tergite_color,
+        family_details=family.family_details, eff_p4_style=style, bg_hex=bg, border_hex=border,
+    ), facecolor="#ffffff")
+
+
+def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
+    from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle, FancyBboxPatch
     from matplotlib.gridspec import GridSpec
 
-    # Поддержка обоих порядков аргументов: (data, output_path) и (output_path, data)
-    if isinstance(data, (str, Path)) and not isinstance(output_path, (str, Path)):
-        data, output_path = output_path, data
-
-    target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    if isinstance(data, ImageData):
-        wings = data.wings
-        default_title = data.path.stem
-        if not queen_number:
-            queen_number = getattr(data, "queen_number", "")
-        if not tergite_color:
-            tergite_color = getattr(data, "tergite_color", "")
-        if apiary is None:
-            apiary = getattr(data, "apiary", "")
-        if notes is None:
-            notes = getattr(data, "notes", "")
-    else:
-        wings = list(data or [])
-        default_title = "Сводная проба"
-
-    queen_clean = " ".join(str(queen_number or "").split()).strip()
-    if len(queen_clean) > 30:
-        queen_clean = queen_clean[:27].rstrip(" ,;:-") + "..."
-
-    tergite_clean = " ".join(str(tergite_color or "").split()).strip()
-    if len(tergite_clean) > 36:
-        tergite_clean = tergite_clean[:33].rstrip(" ,;:-") + "..."
-
-    title_str = sample_name or default_title
-    res = analysis_result or analyze_colony(
-        data,
-        target_breed=target_breed,
-        reanalyze_wings=not isinstance(data, list),
-    )
-
+    res = family.result
+    title_str = family.name
+    queen_clean, tergite_clean = family.queen_number, family.tergite_color
     # Лист A4 вертикальный (8.27 x 11.69 дюймов)
-    fig = plt.figure(figsize=(8.27, 11.69), dpi=150)
+    fig = Figure(figsize=(8.27, 11.69), dpi=150)
     fig.patch.set_facecolor("#ffffff")
 
     gs = GridSpec(
@@ -182,15 +407,6 @@ def generate_pdf_passport(
     ax_header = fig.add_subplot(gs[0, :])
     ax_header.axis("off")
 
-    level_colors = {
-        "elite": ("#ebfbee", "#2b8a3e"),
-        "good": ("#ebfbee", "#2b8a3e"),
-        "warn": ("#fff9db", "#e67700"),
-        "bad": ("#fff5f5", "#c92a2a"),
-        "neutral": ("#f8f9fa", "#495057"),
-    }
-    bg_hex, border_hex = level_colors.get(res.verdict_level, ("#f8f9fa", "#2c5aa0"))
-
     header_box = FancyBboxPatch(
         (0.004, 0.03), 0.992, 0.94,
         boxstyle="round,pad=0.008,rounding_size=0.025",
@@ -202,11 +418,7 @@ def generate_pdf_passport(
     )
     ax_header.add_patch(header_box)
 
-    date_str = datetime.now().strftime("%d.%m.%Y %H:%M")
-    subtitle_clean = " ".join(str(subtitle).split()) if subtitle else ""
-    if len(subtitle_clean) > 95:
-        subtitle_clean = subtitle_clean[:92].rstrip(" ,;:-") + "..."
-
+    subtitle_clean = family.subtitle
     title_display = f"ПАСПОРТ МОРФОМЕТРИИ ПЧЕЛОСЕМЬИ: «{title_str}»"
     if len(title_display) > 62:
         title_display = title_display[:58].rstrip(" ,;:-.") + "...»"
@@ -228,7 +440,7 @@ def generate_pdf_passport(
     if subtitle_clean:
         ax_header.text(
             0.03, 0.76,
-            subtitle_clean,
+            _plain_text(subtitle_clean, 62) if family.comb_age else subtitle_clean,
             fontsize=7.9, color="#495057", va="top",
             transform=ax_header.transAxes, zorder=2,
         )
@@ -236,9 +448,9 @@ def generate_pdf_passport(
         stats_y = 0.46
         verdict_y = 0.30
     else:
-        breed_y = 0.73
-        stats_y = 0.55
-        verdict_y = 0.37
+        breed_y, stats_y, verdict_y = 0.73, 0.55, 0.37
+        if family.comb_age and (queen_clean or tergite_clean):
+            breed_y, stats_y, verdict_y = 0.61, 0.46, 0.30
 
     in_target_count = len(res.wings_in_eval_breed)
     in_target_pct = (100.0 * in_target_count / res.total) if res.total > 0 else 0.0
@@ -252,9 +464,17 @@ def generate_pdf_passport(
         badge_parts.append(f"Матка №: {queen_clean}")
     if tergite_clean:
         badge_parts.append(f"Тергиты: {tergite_clean}")
+    if family.comb_age:
+        # Возраст сота получает свою строку под датой, даже при длинном номере матки.
+        ax_header.text(0.97, 0.76, f"Сот: {family.comb_age}", fontsize=7.4,
+                       ha="right", va="top", color="#1864ab", transform=ax_header.transAxes)
     badge_text = " | ".join(badge_parts)
 
     combined_header_len = len(breed_line) + len(badge_text)
+    separate_badge_row = bool(badge_text) and combined_header_len > 85
+    if separate_badge_row:
+        breed_y = 0.65 if family.comb_age or subtitle_clean else 0.76
+        stats_y, verdict_y = breed_y - 0.26, breed_y - 0.39
     breed_fontsize = 9.4 if len(breed_line) <= 68 else 8.6
     if badge_text:
         if combined_header_len > 92:
@@ -279,9 +499,11 @@ def generate_pdf_passport(
         else:
             badge_fs = 6.8
         ax_header.text(
-            0.97, breed_y,
+            0.03 if separate_badge_row else 0.97,
+            breed_y - 0.13 if separate_badge_row else breed_y,
             badge_text,
-            fontsize=badge_fs, fontweight="bold", color="#1864ab", ha="right", va="top",
+            fontsize=badge_fs, fontweight="bold", color="#1864ab",
+            ha="left" if separate_badge_row else "right", va="top",
             bbox=dict(
                 boxstyle="round,pad=0.20",
                 facecolor="#e7f5ff",
@@ -631,8 +853,7 @@ def generate_pdf_passport(
         ax_h.grid(True, linestyle="--", alpha=0.3)
 
     # 5. ПОДВАЛ
-    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS, normalize_p4_style
-    eff_p4_style = normalize_p4_style(p4_style)
+    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS
     footer_notes = []
     if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
         footer_notes.append("Порог п.6: 5 баллов от 90%")
@@ -666,43 +887,7 @@ def generate_pdf_passport(
         ha="center", va="bottom", fontsize=7.6, color="#64748b", style="italic",
     )
 
-    fig2 = _build_plain_language_page(
-        res=res,
-        title_str=title_str,
-        date_str=date_str,
-        queen_clean=queen_clean,
-        tergite_clean=tergite_clean,
-        family_details=tuple(
-            f"{label}: {cleaned}"
-            for label, value, limit in (("Пасека", apiary, 100), ("Заметки", notes, 300))
-            if (cleaned := textwrap.shorten(
-                str(value or "").replace(chr(0x2014), "-").replace(chr(0x2013), "-"),
-                width=limit, placeholder="...",
-            ))
-        ),
-        eff_p4_style=eff_p4_style,
-        bg_hex=bg_hex,
-        border_hex=border_hex,
-    )
-
-    from matplotlib.backends.backend_pdf import PdfPages
-
-    fd, temp_pdf = tempfile.mkstemp(dir=target.parent, prefix=target.stem + "_", suffix=".pdf")
-    os.close(fd)
-    try:
-        with PdfPages(temp_pdf) as pdf:
-            pdf.savefig(fig, facecolor="#ffffff")
-            pdf.savefig(fig2, facecolor="#ffffff")
-        plt.close(fig)
-        plt.close(fig2)
-        os.replace(temp_pdf, target)
-    finally:
-        plt.close(fig)
-        plt.close(fig2)
-        if os.path.exists(temp_pdf):
-            os.unlink(temp_pdf)
-
-    return target
+    return fig
 
 
 def _plural_ru_wings(n: int) -> str:
@@ -723,6 +908,42 @@ def _format_wing_numbers(numbers: List[int]) -> str:
     return f"{preview} и ещё {len(numbers) - 6}" if len(numbers) > 6 else preview
 
 
+def _quality_notes(result):
+    notes = []
+    outliers = getattr(result, "kausche_outliers", None)
+    if outliers is not None:
+        if isinstance(outliers, (tuple, list, set)):
+            count = len(outliers)
+            ids = ", ".join(str(n) for n in list(outliers)[:6])
+            hint = f" (№ {ids}{', ...' if count > 6 else ''})" if ids else ""
+        else:
+            count, hint = outliers, ""
+        notes.append(f"Угол Кауше: отмечено отклонений - {count}{hint}.")
+    summary = (getattr(result, "bimodality", None) or {}).get("summary_ru")
+    if summary:
+        notes.append(_plain_text(summary, 180))
+    span = getattr(result, "wing_span_mm_mean", None)
+    if span is not None and np.isfinite(span) and span > 0:
+        notes.append(f"Средний размер крыла: {span:.2f} мм.")
+    warning = getattr(result, "wing_size_warning", "")
+    if warning:
+        notes.append(_plain_text(warning, 140) if isinstance(warning, str) else "Проверьте размер крыльев и масштаб скана.")
+    return notes
+
+
+def _biology_notes(result):
+    supplied = getattr(result, "breed_biology", None) or {}
+    catalog = getattr(constants, "BREED_BIOLOGY_NOTES", {}) or {}
+    fallback = catalog.get(result.eval_breed) or _FALLBACK_BIOLOGY.get(result.eval_breed, {})
+    notes = []
+    for field, title in (("winter_temp", "Зимовка"), ("forage_pollination", "Медосбор"),
+                         ("management_tip", "На пасеке")):
+        value = supplied.get(field) or fallback.get(field)
+        if value:
+            notes.append(f"{title}: {_plain_text(value, 175)}")
+    return notes
+
+
 def _build_plain_language_page(
     *,
     res: ColonyAnalysisResult,
@@ -736,11 +957,11 @@ def _build_plain_language_page(
     border_hex: str,
 ):
     """Построить 2-ю страницу PDF-паспорта: большая и понятная расшифровка для простого пчеловода."""
-    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
     from matplotlib.patches import FancyBboxPatch
     from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS
 
-    fig2 = plt.figure(figsize=(8.27, 11.69), dpi=150)
+    fig2 = Figure(figsize=(8.27, 11.69), dpi=150)
     fig2.patch.set_facecolor("#ffffff")
     ax = fig2.add_axes([0.0, 0.0, 1.0, 1.0])
     ax.set_xlim(0.0, 1.0)
@@ -961,12 +1182,22 @@ def _build_plain_language_page(
         "• Три столбиковых графика внизу - «портрет дружности»: одна ровная горка внутри зелёной зоны нормы = семья ровная; две горки = примесь разных трутней.",
     ]
 
+    quality = _quality_notes(res)
+    graph_title = "3. Как читать цветные графики на 1-й странице за 30 секунд"
+    if quality:
+        graph_title = "3. Графики и качество пробы"
+        graph_bullets = [
+            "• На картах точка - одно крыло, рамка - диапазон породы. Красные точки лежат за его пределами.",
+            "• Крест показывает средние промеры семьи, овал - область 95%. На гистограммах видны частые значения.",
+            *("• " + line for line in quality),
+        ]
+
     # --- Блок 4: Практические советы пчеловоду ---
     action_bullets: List[str] = []
     if valid < 25:
         need = max(5, 30 - valid)
         action_bullets.append(
-            f"• Доберите ещё {need}-15 крыльев из этого улья и объедините сканы в программе галочкой «Объединить в 1 семью» - тогда вывод станет максимально точным."
+            f"• Доберите ещё {need} крыльев из этого улья и объедините сканы в программе галочкой «Объединить в 1 семью» - тогда вывод станет максимально точным."
         )
     if wings_out and len(wings_out) <= 8:
         nums_str = ", ".join(f"№{n}" for n in wings_out[:6])
@@ -1004,13 +1235,19 @@ def _build_plain_language_page(
         "дороже. Всегда принимайте решение в комплексе: крылья + окрас брюшка + зимовка, здоровье и мёд."
     )
 
+    biology = _biology_notes(res)
+    wisdom_title = "Важно помнить на пасеке (крылья, зимовка и честный отбор)"
+    if biology:
+        wisdom_title = "Практические ориентиры породы (зимовка и медосбор)"
+        biology.append("При отборе учитывайте и промеры крыльев, и зимовку, здоровье и медосбор самой семьи.")
+
     # --- Динамическая вёрстка с гарантией отсутствия наложений и выхода за поля ---
     left_x = 0.052
     box_w = 0.896
     pad_x = 0.020
 
     def _wrap_block(text: str, width_chars: int) -> List[str]:
-        return textwrap.wrap(text, width=width_chars, break_long_words=False, break_on_hyphens=False) or [""]
+        return textwrap.wrap(text, width=width_chars, break_on_hyphens=False) or [""]
 
     def _compute_layout(scale: float):
         fs_body = 8.15 * scale
@@ -1059,7 +1296,8 @@ def _build_plain_language_page(
         h_b4 = pad_t + head_h + b4_lines_n * line_h + max(0, len(b4_wrapped) - 1) * item_gap + pad_b
 
         # Блок 5 (памятка)
-        w_lines = _wrap_block(wisdom_text, wrap_w)
+        w_lines = ([line for item in biology for line in _wrap_block(item, wrap_w)]
+                   if biology else _wrap_block(wisdom_text, wrap_w))
         h_b5 = pad_t + head_h + len(w_lines) * line_h + pad_b
 
         total_h = h_header + h_b1 + h_b2 + h_b3 + h_b4 + h_b5 + 5 * gap
@@ -1096,7 +1334,7 @@ def _build_plain_language_page(
     lay = _compute_layout(1.0)
     if lay["total_h"] > avail_h:
         # Плавно поджимаем масштаб, чтобы всё 100% поместилось с запасом
-        for cand_scale in (0.95, 0.91, 0.87, 0.83, 0.79):
+        for cand_scale in (0.95, 0.91, 0.87, 0.83, 0.79, 0.75, 0.71, 0.67):
             lay = _compute_layout(cand_scale)
             if lay["total_h"] <= avail_h:
                 break
@@ -1206,7 +1444,7 @@ def _build_plain_language_page(
 
     # 4) Карточка 3: Как читать графики на 1-й странице
     _draw_bullets_card(
-        "3. Как читать цветные графики на 1-й странице за 30 секунд",
+        graph_title,
         lay["b3_wrapped"],
         lay["h_b3"],
         face="#f8fafc",
@@ -1227,7 +1465,7 @@ def _build_plain_language_page(
     _draw_card(y_cur, lay["h_b5"], "#eff6ff", "#93c5fd", lw=1.1)
     ax.text(
         left_x + pad_x, y_cur - lay["pad_t"],
-        "Важно помнить на пасеке (крылья, зимовка и честный отбор)",
+        wisdom_title,
         fontsize=lay["fs_head"], fontweight="bold", color="#1e40af", va="top", zorder=2,
     )
     ax.text(

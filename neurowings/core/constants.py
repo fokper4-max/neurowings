@@ -5,6 +5,8 @@ NeuroWings - Константы и настройки
 Обновлено для models_trained_2025_01_19
 """
 
+from typing import Dict
+
 from PyQt5.QtGui import QColor
 
 # =============================================================================
@@ -12,7 +14,7 @@ from PyQt5.QtGui import QColor
 # =============================================================================
 
 APP_NAME = "НейроКрылья"
-APP_VERSION = "2.7.5"
+APP_VERSION = "2.8.0"
 APP_AUTHOR = "Команда NeuroWings"
 APP_MAX_URL = "https://max.ru/u/f9LHodD0cOIbZcReW1B_n2lDumCww_8mo2-Kjv_3dok65ZPHlJWUNkq-MVo"
 APP_TELEGRAM_LABEL = "@NeuroWings_bee"
@@ -23,6 +25,19 @@ APP_GITHUB_RELEASES_LIST_API_URL = "https://api.github.com/repos/fokper4-max/neu
 APP_GITHUB_RELEASES_HTML_URL = "https://github.com/fokper4-max/neurowings/releases"
 APP_UPDATE_FEED_URL = "https://193-124-117-175.nip.io/downloads/neurowings/update-feed.json"
 NUM_POINTS = 8
+
+COMB_AGE_OPTIONS = (
+    ("", "Не указан"),
+    ("light", "Светлый сот (1-3 поколения)"),
+    ("medium", "Коричневый сот (4-11 поколений)"),
+    ("dark", "Старый тёмный сот (12+ поколений)"),
+)
+
+
+def format_comb_age_ru(code: str) -> str:
+    """Вернуть подпись для указанного возраста сота."""
+    return dict(COMB_AGE_OPTIONS).get(code, "") if code else ""
+
 
 # =============================================================================
 # ЦВЕТА
@@ -59,6 +74,40 @@ BREEDS = {
     'Carnica':    {'CI': (2.16, 5.67), 'DsA': (0.00, 12.39),  'HI': (0.923, 1.420)},
     'Carpatica':  {'CI': (2.30, 3.00), 'DsA': (0.00, 10.00),  'HI': (0.850, 1.150)},
     'Macedonica': {'CI': (2.00, 2.80), 'DsA': (-2.00, 5.00),  'HI': (0.850, 1.100)},
+}
+
+# Диапазоны температуры заданы для справки в карточке породы.
+BREED_BIOLOGY_NOTES: Dict[str, Dict[str, str]] = {
+    "Mellifera": {
+        "winter_temp": "+5..+9 °C",
+        "forage_pollination": "Хорошо собирает нектар с липы и гречихи при сильном медосборе.",
+        "management_tip": "Подготовьте место для мёда до начала основного медосбора.",
+    },
+    "Caucasica": {
+        "winter_temp": "+4..+6 °C",
+        "forage_pollination": "Хорошо опыляет красный клевер и использует луговое разнотравье.",
+        "management_tip": "При слабом взятке держите летки узкими, чтобы снизить риск пчелиного воровства.",
+    },
+    "Ligustica": {
+        "winter_temp": "+4..+6 °C",
+        "forage_pollination": "Использует длительный летний медосбор, в том числе с полевых культур.",
+        "management_tip": "При перерыве в медосборе проверяйте корм: семья продолжает растить расплод.",
+    },
+    "Carnica": {
+        "winter_temp": "+4..+7 °C",
+        "forage_pollination": "Использует ранние медоносы, в том числе иву и плодовые деревья.",
+        "management_tip": "Весной расширяйте гнездо по мере роста семьи, чтобы снизить риск роения.",
+    },
+    "Carpatica": {
+        "winter_temp": "+4..+7 °C",
+        "forage_pollination": "Использует ранний взяток и собирает нектар с лугового разнотравья.",
+        "management_tip": "Весной расширяйте гнездо, когда пчёлы освоят крайние рамки.",
+    },
+    "Macedonica": {
+        "winter_temp": "+4..+6 °C",
+        "forage_pollination": "В балканском ареале собирает нектар с луговых и полевых медоносов.",
+        "management_tip": "В роевой сезон проверяйте, появились ли маточники.",
+    },
 }
 
 CLASSIC_BREEDS = ('Mellifera', 'Caucasica', 'Ligustica', 'Carnica')

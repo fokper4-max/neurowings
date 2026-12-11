@@ -6,11 +6,82 @@ import os
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
+from typing import Dict, List, Union
 
 from .data_models import BBox, Wing, WingPoint
 
 
-FAMILY_FIELDS = ("queen_number", "tergite_color", "apiary", "notes")
+FAMILY_FIELDS = ("queen_number", "tergite_color", "apiary", "notes", "comb_age")
+_MERGED_CACHE_LIMIT = 512
+_MERGED_CACHE_LOCK = Lock()
+_MERGED_CACHE_READS: Dict[Path, Dict[str, None]] = {}
+
+
+def make_merged_paths_key(paths: List[Union[str, Path]]) -> str:
+    """Получить ключ объединённой семьи независимо от порядка файлов."""
+    normalized = sorted(os.path.normcase(str(Path(path).expanduser().resolve())) for path in paths)
+    return hashlib.sha256(json.dumps(normalized).encode("utf-8")).hexdigest()
+
+
+def _read_calc_prefs(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Неверный формат файла настроек")
+    return data
+
+
+def _family_meta(meta: Dict[str, str]) -> Dict[str, str]:
+    return {name: str(meta.get(name) or "") for name in FAMILY_FIELDS}
+
+
+def load_merged_meta_cache(paths_key: str) -> Dict[str, str]:
+    """Прочитать поля объединённой семьи из настроек."""
+    with _MERGED_CACHE_LOCK:
+        try:
+            path = Path.home() / ".neurowings_calc_prefs.json"
+            cache = _read_calc_prefs(path).get("merged_family_meta")
+        except (OSError, ValueError):
+            return _family_meta({})
+        meta = cache.get(paths_key) if isinstance(cache, dict) else None
+        if not isinstance(meta, dict):
+            return _family_meta({})
+
+        # Учитываем чтение при следующем сохранении, чтобы открытие не меняло файл.
+        recent = _MERGED_CACHE_READS.setdefault(path, {})
+        recent.pop(paths_key, None)
+        recent[paths_key] = None
+        if len(recent) > _MERGED_CACHE_LIMIT:
+            del recent[next(iter(recent))]
+        return _family_meta(meta)
+
+
+def save_merged_meta_cache(paths_key: str, meta: Dict[str, str]) -> bool:
+    """Сохранить поля объединённой семьи вместе с текущими настройками."""
+    with _MERGED_CACHE_LOCK:
+        try:
+            path = Path.home() / ".neurowings_calc_prefs.json"
+            prefs = _read_calc_prefs(path)
+            cache = prefs.get("merged_family_meta")
+            cache = cache if isinstance(cache, dict) else {}
+            for key in _MERGED_CACHE_READS.get(path, {}):
+                if key in cache:
+                    value = cache.pop(key)
+                    cache[key] = value
+            cache.pop(paths_key, None)
+            cache[paths_key] = _family_meta(meta)
+            for key in list(cache)[:-_MERGED_CACHE_LIMIT]:
+                del cache[key]
+            prefs["merged_family_meta"] = cache
+            data = json.dumps(prefs, ensure_ascii=False, indent=2).encode("utf-8")
+            _write_atomic(path, data)
+        except (OSError, ValueError):
+            return False
+        _MERGED_CACHE_READS.pop(path, None)
+        return True
 
 
 def tps_fingerprint(tps):
@@ -72,6 +143,11 @@ def save_project(image, tps, *, external=False):
         payload["wings"] = [asdict(wing) for wing in image.wings]
 
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, default=float).encode("utf-8")
+    _write_atomic(path, data)
+    return True
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -82,7 +158,6 @@ def save_project(image, tps, *, external=False):
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
-    return True
 
 
 def load_project(image, tps, *, fingerprint=None):

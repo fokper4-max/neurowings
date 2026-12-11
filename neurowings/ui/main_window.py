@@ -42,6 +42,7 @@ from ..core.update_manager import (
     save_update_prefs,
 )
 from ..core.image_io import (
+    read_image_dpi,
     read_pixmap,
     read_pixmap_for_display,
     read_display_tiles,
@@ -57,7 +58,16 @@ from ..core.image_split import (
     detect_family_regions,
     generate_grid_regions,
 )
-from ..core.project_io import project_owns_tps, save_project, load_project, tps_fingerprint
+from ..core.project_io import (
+    FAMILY_FIELDS,
+    load_merged_meta_cache,
+    load_project,
+    make_merged_paths_key,
+    project_owns_tps,
+    save_merged_meta_cache,
+    save_project,
+    tps_fingerprint,
+)
 from ..core.tps_io import load_tps_into_image, save_tps_from_image
 from ..core.image_orientation import (
     TRANSFORMS, backup_once, install_orientation, stage_orientation, unused_copy_path,
@@ -68,7 +78,7 @@ from ..core.aek_io import (
     save_aek_from_image,
     save_aek_from_wings,
 )
-from ..core.pdf_passport import generate_pdf_passport
+from ..core.pdf_passport import export_apiary_pdf_folder, generate_apiary_pdf_book
 from ..core.breed_standards import load_custom_breed_standards
 from ..core.calculations import (
     P4_STYLE_BALANCED,
@@ -476,6 +486,8 @@ class MainWindow(QMainWindow):
         self.mating_mode: str = "purebred"
         self._merged_queen_number: str = ""
         self._merged_tergite_color: str = ""
+        self._merged_comb_age: str = ""
+        self._merged_paths_key: Optional[str] = None
         load_custom_breed_standards()
         self._merged_apiary = ""
         self._merged_notes = ""
@@ -852,6 +864,10 @@ class MainWindow(QMainWindow):
             self.analysis_widget.queen_number_changed.connect(self._on_queen_number_changed)
         if hasattr(self.analysis_widget, "tergite_color_changed"):
             self.analysis_widget.tergite_color_changed.connect(self._on_tergite_color_changed)
+        self.analysis_widget.comb_age_changed.connect(self._on_comb_age_changed)
+        self.analysis_widget.disable_kausche_outliers_requested.connect(
+            self._on_disable_kausche_outliers_requested
+        )
         if hasattr(self.analysis_widget, "family_details_changed"):
             self.analysis_widget.family_details_changed.connect(self._on_family_details_changed)
         if hasattr(self.analysis_widget, "p4_style_changed"):
@@ -873,6 +889,7 @@ class MainWindow(QMainWindow):
         self.batch_widget.mating_mode = self.mating_mode
         self.batch_widget.set_breed_score_mode(self.breed_score_mode)
         self.batch_widget.set_refresh_callback(self._refresh_batch_table)
+        self.batch_widget.set_pdf_export_callback(self._export_apiary_pdfs)
         self.tab_widget.addTab(self.batch_widget, "📋 Сводная таблица")
 
         # Вкладка интерпретации
@@ -1609,6 +1626,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _get_dialog_dir(self) -> Path:
+        return self._get_start_folder()
+
+    def _remember_dialog_dir(self, folder: Path) -> None:
+        self._set_current_folder(folder)
+
     def _load_breed_score_mode(self) -> str:
         return normalize_breed_score_mode(self._load_calc_prefs_dict().get("breed_score_mode"))
 
@@ -1634,9 +1657,7 @@ class MainWindow(QMainWindow):
 
     def _on_family_details_changed(self, apiary: str, notes: str):
         if self.single_wing_mode:
-            self._merged_apiary, self._merged_notes = apiary, notes
-            if isinstance(self.interpretation_widget.aggregate_meta, dict):
-                self.interpretation_widget.aggregate_meta.update(apiary=apiary, notes=notes)
+            self._set_merged_family_meta(apiary=apiary, notes=notes)
         elif self.current_image:
             self.current_image.apiary, self.current_image.notes = apiary, notes
             self._save_family_project(self.current_image)
@@ -1644,11 +1665,8 @@ class MainWindow(QMainWindow):
     def _on_queen_number_changed(self, queen_num: str):
         cleaned = (queen_num or "").strip()
         if self.single_wing_mode:
-            self._merged_queen_number = cleaned
-            if hasattr(self, "interpretation_widget") and isinstance(
-                getattr(self.interpretation_widget, "aggregate_meta", None), dict
-            ):
-                self.interpretation_widget.aggregate_meta["queen_number"] = cleaned
+            self._set_merged_family_meta(queen_number=cleaned)
+            self._update_batch_widget()
         elif self.current_image is not None:
             self.current_image.queen_number = cleaned
             self._save_family_project(self.current_image)
@@ -1656,15 +1674,38 @@ class MainWindow(QMainWindow):
     def _on_tergite_color_changed(self, tergite_val: str):
         cleaned = (tergite_val or "").strip()
         if self.single_wing_mode:
-            self._merged_tergite_color = cleaned
-            if hasattr(self, "interpretation_widget") and isinstance(
-                getattr(self.interpretation_widget, "aggregate_meta", None), dict
-            ):
-                self.interpretation_widget.aggregate_meta["tergite_color"] = cleaned
+            self._set_merged_family_meta(tergite_color=cleaned)
+            self._update_batch_widget()
         elif self.current_image is not None:
             self.current_image.tergite_color = cleaned
             self._save_family_project(self.current_image)
         self._update_interpretation_widgets()
+
+    def _on_comb_age_changed(self, value: str):
+        age = (value or "").strip()
+        if self.single_wing_mode:
+            self._set_merged_family_meta(comb_age=age)
+        elif self.current_image is not None:
+            self.current_image.comb_age = age
+            self._save_family_project(self.current_image)
+        self._update_analysis_widget()
+        self._update_interpretation_widgets()
+        self._update_batch_widget()
+
+    def _get_merged_family_meta(self) -> dict:
+        return {field: getattr(self, f"_merged_{field}") for field in FAMILY_FIELDS}
+
+    def _set_merged_family_meta(self, **fields):
+        if self._merged_paths_key is None:
+            self._collect_merged_colony()
+        for field, value in fields.items():
+            setattr(self, f"_merged_{field}", value)
+        for widget in (self.analysis_widget, self.interpretation_widget):
+            if isinstance(widget.aggregate_meta, dict):
+                widget.aggregate_meta.update(fields)
+        if self._merged_paths_key is not None:
+            if not save_merged_meta_cache(self._merged_paths_key, self._get_merged_family_meta()):
+                self.statusBar().showMessage("Не удалось сохранить данные объединённой семьи на диск.")
 
     def _on_p4_style_changed(self, style: str):
         norm = normalize_p4_style(style)
@@ -2154,13 +2195,14 @@ class MainWindow(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Выберите скан или фото крыльев",
-            str(self._get_start_folder()),
-            f"Изображения крыльев ({exts});;Все файлы (*.*)"
+            str(self._get_dialog_dir()),
+            f"Изображения крыльев ({exts});;Все файлы (*.*)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if files:
             paths = [Path(f) for f in files if Path(f).exists()]
             if paths:
-                self._set_current_folder(paths[0].parent)
+                self._remember_dialog_dir(paths[0].parent)
                 self._load_file_paths(paths)
 
     def _open_folder(self):
@@ -2168,10 +2210,11 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(
             self,
             "Выбрать папку со сканами крыльев",
-            str(self._get_start_folder()),
+            str(self._get_dialog_dir()),
+            options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog,
         )
         if folder:
-            self._set_current_folder(Path(folder))
+            self._remember_dialog_dir(Path(folder))
             self._load_folder()
 
     def _load_folder(self):
@@ -2239,7 +2282,7 @@ class MainWindow(QMainWindow):
                     continue
                 accepted.append(img_path)
                 idx = len(accepted)
-                img_data = ImageData(path=img_path, width=width, height=height)
+                img_data = ImageData(path=img_path, width=width, height=height, dpi=read_image_dpi(img_path))
                 self.images[str(img_path)] = img_data
 
                 self._load_tps_for_image(img_data, self._find_tps_for_image(img_path))
@@ -2432,6 +2475,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Для файла .aek без изображения скана распознавание недоступно")
             return
         img = self.current_image
+        self._discard_edit_history({str(img.path)}, selection_only=True)
         img.ignore_external_tps = True
         img.wings = []
         img.analysis_results = {}
@@ -2453,6 +2497,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Рядом со сканом файл .tps не найден")
             return
         self._load_tps_for_image(self.current_image, tps_path)
+        self._discard_edit_history({str(self.current_image.path)}, selection_only=True)
         self._refresh_file_list_labels()
         self._update_tps_source_banner()
         self._update_display()
@@ -2691,8 +2736,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        self._undo_stack = [entry for entry in self._undo_stack if entry[0] not in target_set]
-        self._redo_stack = [entry for entry in self._redo_stack if entry[0] not in target_set]
+        self._discard_edit_history(target_set)
 
         self._refresh_file_list_labels()
 
@@ -2803,7 +2847,7 @@ class MainWindow(QMainWindow):
                     result_paths.append(path_str)
                     continue
 
-                img_data = ImageData(path=img_path)
+                img_data = ImageData(path=img_path, dpi=read_image_dpi(img_path))
                 self.images[path_str] = img_data
 
                 self._load_tps_for_image(img_data, self._find_tps_for_image(img_path))
@@ -2901,6 +2945,7 @@ class MainWindow(QMainWindow):
             return
         self.current_image.width = orig_w
         self.current_image.height = orig_h
+        self.current_image.dpi = read_image_dpi(self.current_image.path)
         self._current_display_is_proxy = (sx > 1.001 or sy > 1.001)
 
         for x_orig, y_orig, pm in tiles:
@@ -3026,8 +3071,7 @@ class MainWindow(QMainWindow):
             self._select_file_list_path(str(destination))
         else:
             self.images[str(destination)] = updated
-            self._undo_stack = [entry for entry in self._undo_stack if entry[0] != str(source)]
-            self._redo_stack = [entry for entry in self._redo_stack if entry[0] != str(source)]
+            self._discard_edit_history({str(source)})
             evict_image_cache(source)
         self._load_current_image()
         self._refresh_file_list_labels()
@@ -3316,6 +3360,7 @@ class MainWindow(QMainWindow):
                     wings=valid_wings,
                     width=w_img,
                     height=h_img,
+                    dpi=read_image_dpi(out_path),
                 )
                 tmp_img.analyze_all_wings()
                 try:
@@ -3838,28 +3883,68 @@ class MainWindow(QMainWindow):
             new_enabled = (item.checkState() == Qt.Checked)
             wing = self.current_image.wings[row]
             if getattr(wing, "is_enabled", True) != new_enabled:
-                wing.is_enabled = new_enabled
-                self._updating_wings_table = True
-                try:
-                    status_item = self.wings_table.item(row, 3)
-                    if status_item is not None:
-                        if not new_enabled:
-                            status_item.setText("⏸")
-                        elif wing.analysis and wing.analysis.is_identified:
-                            status_item.setText("✅")
-                        else:
-                            status_item.setText("❌")
-                finally:
-                    self._updating_wings_table = False
-                tps = self._find_tps_for_image(self.current_image.path)
-                if self._is_foreign_tps(self.current_image, tps):
-                    self._save_family_project(self.current_image)
-                else:
-                    self._auto_save_tps(self.current_image)
-                self._update_display(rebuild_table=False)
-                self._update_analysis_widget()
-                self._update_interpretation_widgets()
-                self._update_batch_widget()
+                self._change_wing_selection(
+                    {str(self.current_image.path): {row: new_enabled}}, rebuild_table=False
+                )
+                status_item = self.wings_table.item(row, 3)
+                if status_item is not None:
+                    if not new_enabled:
+                        status = "⏸"
+                    else:
+                        status = "✅" if wing.analysis and wing.analysis.is_identified else "❌"
+                    status_item.setText(status)
+
+    def _on_disable_kausche_outliers_requested(self, wing_numbers: List[int]):
+        """Отключить отмеченные промеры одной отменяемой правкой."""
+        if self.single_wing_mode:
+            wings, meta = self._collect_merged_colony()
+            sources = meta["wing_sources"]
+        elif self.current_image is not None:
+            image = self.current_image
+            wings = image.wings
+            sources = [(str(image.path), image.path.name, index) for index in range(len(wings))]
+        else:
+            return
+
+        changes: Dict[str, Dict[int, bool]] = {}
+        for number in wing_numbers:
+            index = number - 1
+            if 0 <= index < len(wings) and wings[index].is_enabled and not wings[index].template_points_pending:
+                path, _, local_index = sources[index]
+                changes.setdefault(path, {})[local_index] = False
+        self._change_wing_selection(changes)
+
+    def _change_wing_selection(self, changes: Dict[str, Dict[int, bool]], *, rebuild_table: bool = True):
+        previous = self._apply_wing_selection(changes, rebuild_table=rebuild_table)
+        if previous:
+            self._undo_stack.append((None, previous))
+            self._undo_stack = self._undo_stack[-50:]
+            self._redo_stack.clear()
+
+    def _apply_wing_selection(self, changes: Dict[str, Dict[int, bool]], *, rebuild_table: bool = True) -> dict:
+        previous = {}
+        current_path = str(self.current_image.path) if self.current_image is not None else None
+        for path, updates in changes.items():
+            image = self.current_image if path == current_path else self.images.get(path)
+            if image is None:
+                continue
+            for index, enabled in updates.items():
+                if 0 <= index < len(image.wings) and image.wings[index].is_enabled != enabled:
+                    wing = image.wings[index]
+                    previous.setdefault(path, {})[index] = wing.is_enabled
+                    wing.is_enabled = enabled
+            if path in previous:
+                tps = self._find_tps_for_image(image.path)
+                if self._is_foreign_tps(image, tps) or not self._auto_save_tps(image):
+                    self._save_family_project(image)
+
+        if current_path in previous:
+            self._update_display(rebuild_table=rebuild_table)
+        if previous:
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            self._update_batch_widget()
+        return previous
 
     def _on_wing_selected(self, item):
         """Выбор крыла в таблице справа"""
@@ -4007,6 +4092,17 @@ class MainWindow(QMainWindow):
             self._undo_stack = self._undo_stack[-50:]
             self._redo_stack.clear()
 
+    def _discard_edit_history(self, paths, *, selection_only: bool = False):
+        """Убрать правки, которые ссылаются на заменённые или закрытые крылья."""
+        def keep(entry):
+            path, state = entry
+            if path is None:
+                return paths.isdisjoint(state)
+            return selection_only or path not in paths
+
+        self._undo_stack = [entry for entry in self._undo_stack if keep(entry)]
+        self._redo_stack = [entry for entry in self._redo_stack if keep(entry)]
+
     def _undo_edit(self):
         self._restore_edit(self._undo_stack, self._redo_stack)
 
@@ -4017,6 +4113,11 @@ class MainWindow(QMainWindow):
         if not source:
             return
         path, wings = source.pop()
+        if path is None:
+            previous = self._apply_wing_selection(wings)
+            if previous:
+                destination.append((None, previous))
+            return
         image = self.images.get(path)
         if image is None:
             return
@@ -4407,6 +4508,7 @@ class MainWindow(QMainWindow):
             wing.analyze(
                 image_height=self.current_image.height if self.current_image.height > 0 else None,
                 image_width=self.current_image.width if self.current_image.width > 0 else None,
+                image_dpi=self.current_image.dpi,
             )
             self.current_image.wings.append(wing)
             self.current_image.is_modified = True
@@ -4515,6 +4617,7 @@ class MainWindow(QMainWindow):
         for path_str, wings in results.items():
             if path_str in self.images:
                 img_data = self.images[path_str]
+                self._discard_edit_history({path_str}, selection_only=True)
                 img_data.wings = sorted(wings, key=lambda w: (round(w.get_center()[1] / 400), w.get_center()[0]))
                 if hasattr(img_data, "apply_p4_style_all_wings"):
                     for w in img_data.wings:
@@ -4612,6 +4715,8 @@ class MainWindow(QMainWindow):
 
     def _toggle_single_wing_mode(self, checked):
         """Включение/выключение режима объединения нескольких файлов в 1 семью."""
+        if self.single_wing_mode != bool(checked):
+            self._merged_paths_key = None
         self.single_wing_mode = bool(checked)
         if hasattr(self, "chk_single_wing") and self.chk_single_wing.isChecked() != self.single_wing_mode:
             self.chk_single_wing.blockSignals(True)
@@ -5166,15 +5271,19 @@ class MainWindow(QMainWindow):
         if sources_key != self._merged_colony_sources_key:
             self._merged_colony_sources_key = sources_key
             self._merged_colony_custom_name = ""
+        if self.single_wing_mode:
+            paths_key = make_merged_paths_key(selected_paths) if selected_paths else None
+            if paths_key != self._merged_paths_key:
+                self._merged_paths_key = paths_key
+                saved_meta = load_merged_meta_cache(paths_key) if paths_key is not None else {}
+                for field in FAMILY_FIELDS:
+                    setattr(self, f"_merged_{field}", saved_meta.get(field, ""))
         sample_name = self._merged_colony_custom_name or auto_sample_name
 
         meta = {
             "sample_name": sample_name,
             "auto_sample_name": auto_sample_name,
-            "queen_number": getattr(self, "_merged_queen_number", ""),
-            "tergite_color": self._merged_tergite_color,
-            "apiary": self._merged_apiary,
-            "notes": self._merged_notes,
+            **self._get_merged_family_meta(),
             "source_paths": source_paths,
             "source_files": [p.name for p in source_paths],
             "wing_sources": wing_sources,
@@ -5243,6 +5352,7 @@ class MainWindow(QMainWindow):
                     "wings": wings,
                     "files_count": len(meta["source_paths"]),
                     "target_breed": self.target_breed,
+                    **self._get_merged_family_meta(),
                 }
         try:
             self.batch_widget.update_batch_results(
@@ -5468,8 +5578,9 @@ class MainWindow(QMainWindow):
                 if save_copy:
                     chosen, _ = QFileDialog.getSaveFileName(
                         self, "Сохранить копию разметки",
-                        str(self._get_start_folder() / f"{img_data.path.stem}_nw.tps"),
+                        str(self._get_dialog_dir() / f"{img_data.path.stem}_nw.tps"),
                         "Файлы TPS (*.tps)",
+                        options=QFileDialog.DontUseNativeDialog,
                     )
                     if not chosen:
                         return False
@@ -5491,10 +5602,12 @@ class MainWindow(QMainWindow):
                 backup_once(target)
             save_tps_from_image(updated, target, integer_pixels=not updated.tps_preserve_precision)
             if save_copy:
-                self._set_current_folder(target.parent)
+                self._remember_dialog_dir(target.parent)
             else:
                 updated.analyze_all_wings()
                 save_project(updated, target)
+                if incomplete_indices:
+                    self._discard_edit_history({str(img_data.path)}, selection_only=True)
                 img_data.wings = updated.wings
                 img_data.is_external_tps = False
                 img_data.ignore_external_tps = False
@@ -5514,7 +5627,7 @@ class MainWindow(QMainWindow):
             return False
 
     def _export_pdf(self):
-        """Экспорт одностраничного PDF-Паспорта семьи с верхней панели или меню"""
+        """Сохранить PDF-паспорт семьи с верхней панели или из меню."""
         mating_mode = (
             self.interpretation_widget.get_mating_mode()
             if hasattr(self.interpretation_widget, "get_mating_mode")
@@ -5543,6 +5656,78 @@ class MainWindow(QMainWindow):
             self.analysis_widget._export_to_pdf(mating_mode=mating_mode)
         except TypeError:
             self.analysis_widget._export_to_pdf()
+
+    def _export_apiary_pdfs(self):
+        entries = []
+        for image in self.images.values():
+            if not any(
+                wing.is_enabled and not wing.template_points_pending
+                and wing.analysis is not None and wing.analysis.is_valid
+                for wing in image.wings
+            ):
+                continue
+            entries.append({
+                "name": image.path.stem,
+                "data": image,
+                **{field: getattr(image, field) for field in FAMILY_FIELDS},
+                "subtitle": f"Файл: {image.path.name}",
+            })
+        title = "PDF-паспорта пасеки"
+        if not entries:
+            QMessageBox.information(self, title, "Нет семей с измеренными крыльями.")
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText("Как сохранить паспорта семей?")
+        book_button = box.addButton("Единый PDF-сборник", QMessageBox.AcceptRole)
+        folder_button = box.addButton("Отдельные PDF в папку", QMessageBox.ActionRole)
+        cancel_button = box.addButton("Отмена", QMessageBox.RejectRole)
+        box.setEscapeButton(cancel_button)
+        box.exec_()
+        choice = box.clickedButton()
+        options = {
+            "target_breed": self.target_breed,
+            "breed_score_mode": self.breed_score_mode,
+            "mating_mode": self.mating_mode,
+            "p4_style": self.p4_style,
+        }
+        try:
+            if choice is book_button:
+                selected, _ = QFileDialog.getSaveFileName(
+                    self, title, str(self._get_dialog_dir() / "Паспорта пасеки.pdf"), "PDF (*.pdf)",
+                    options=QFileDialog.DontUseNativeDialog,
+                )
+                if not selected:
+                    return
+                target = Path(selected)
+                if target.suffix.lower() != ".pdf":
+                    target = target.with_name(f"{target.name}.pdf")
+                    if target.exists() and QMessageBox.question(
+                        self, title, f"Заменить файл «{target.name}»?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                    ) != QMessageBox.Yes:
+                        return
+                self._remember_dialog_dir(target.parent)
+                saved = generate_apiary_pdf_book(entries, target, **options)
+                message = f"Сборник сохранён.\n{saved}"
+            elif choice is folder_button:
+                selected = QFileDialog.getExistingDirectory(
+                    self, title, str(self._get_dialog_dir()),
+                    options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog,
+                )
+                if not selected:
+                    return
+                folder = Path(selected)
+                self._remember_dialog_dir(folder)
+                saved = export_apiary_pdf_folder(entries, folder, **options)
+                message = f"Сохранено паспортов: {len(saved)}.\nПапка: {folder}"
+            else:
+                return
+        except Exception as exc:
+            QMessageBox.critical(self, title, f"Не удалось сохранить паспорта.\n{exc}")
+            return
+        QMessageBox.information(self, title, message)
 
     def _export_excel(self):
         """Экспорт в Excel"""
@@ -5695,6 +5880,7 @@ class MainWindow(QMainWindow):
                 return False
 
             img_data._aek_imported = True
+            self._discard_edit_history({str(img_data.path)}, selection_only=True)
             img_data.is_processed = True
             img_data.is_modified = False
             self.current_image = img_data
@@ -5749,6 +5935,7 @@ class MainWindow(QMainWindow):
                 return False
 
             img_data._aek_imported = True
+            self._discard_edit_history({str(img_data.path)}, selection_only=True)
             img_data.is_processed = True
             img_data.is_modified = False
 
@@ -5783,6 +5970,7 @@ class MainWindow(QMainWindow):
         existing_key = self._find_existing_image_key(aek_path)
         if existing_key is not None:
             path_str = existing_key
+            self._discard_edit_history({path_str}, selection_only=True)
         self.images[path_str] = img_data
 
         found_row = -1
@@ -5824,17 +6012,18 @@ class MainWindow(QMainWindow):
 
     def _import_aek_action(self):
         """Открыть диалог импорта разметки .aek (программа «Порода пчел 1.0.2»)."""
-        start_dir = str(self._get_start_folder())
+        start_dir = str(self._get_dialog_dir())
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Импорт разметки .aek (Порода пчел)",
             start_dir,
             "Файлы разметки Порода пчел (*.aek *.AEK);;Все файлы (*.*)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if not file_path:
             return
         aek_path = Path(file_path)
-        self._set_current_folder(aek_path.parent)
+        self._remember_dialog_dir(aek_path.parent)
         ok = self.import_aek_file(aek_path, interactive=True)
         if ok and self.current_image is not None:
             wings_cnt = len(self.current_image.wings)
@@ -5867,7 +6056,7 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-            default_dir = self._get_start_folder()
+            default_dir = self._get_dialog_dir()
             sample_name = self._merged_colony_custom_name or meta.get("sample_name") or "Семья"
             safe_name = self._sanitize_aek_filename(sample_name, fallback="Семья")
             default_path = Path(default_dir) / f"{safe_name}.aek"
@@ -5877,6 +6066,7 @@ class MainWindow(QMainWindow):
                 "Экспорт объединённой семьи в .aek (Порода пчел)",
                 str(default_path),
                 "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
+                options=QFileDialog.DontUseNativeDialog,
             )
             if not out_str:
                 return
@@ -5902,7 +6092,7 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-            self._set_current_folder(out_path.parent)
+            self._remember_dialog_dir(out_path.parent)
             self.statusBar().showMessage(f"💾 Экспортировано в .aek: {out_path.name}")
             QMessageBox.information(
                 self,
@@ -5932,12 +6122,13 @@ class MainWindow(QMainWindow):
             )
             return
 
-        default_path = self._get_start_folder() / self.current_image.path.with_suffix(".aek").name
+        default_path = self._get_dialog_dir() / self.current_image.path.with_suffix(".aek").name
         out_str, _ = QFileDialog.getSaveFileName(
             self,
             "Экспорт разметки в .aek (Порода пчел)",
             str(default_path),
             "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if not out_str:
             return
@@ -5955,7 +6146,7 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self._set_current_folder(out_path.parent)
+        self._remember_dialog_dir(out_path.parent)
         self.statusBar().showMessage(f"💾 Экспортировано в .aek: {out_path.name}")
         QMessageBox.information(
             self,

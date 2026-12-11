@@ -13,6 +13,7 @@ from enum import Enum
 from .calculations import (
     calculate_indices, identify_breed, get_problem_points,
     calculate_dsa_excel, dist, check_wing_orientation,
+    measure_kausche_angle, is_kausche_outlier, Point,
     P4_STYLE_BALANCED, normalize_p4_style, apply_p4_style_to_points,
 )
 
@@ -31,6 +32,38 @@ class WingAnalysis:
     is_identified: bool = False
     projection: Tuple[float, float] = (0, 0)
     orientation_warning: str = ""
+    kausche_angle: float = 0.0
+    kausche_warning: str = ""
+    wing_span_px: float = 0.0
+    wing_span_mm: Optional[float] = None
+    # None для готовых промеров без сведений о проверке отрезков.
+    kausche_angle_measured: Optional[bool] = None
+
+
+def wing_span_to_mm(wing_span_px: float, image_dpi: Optional[float]) -> Optional[float]:
+    """Перевести расстояние между точками 1 и 2 в миллиметры."""
+    if image_dpi is None:
+        return None
+    try:
+        dpi = float(image_dpi)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (150.0 <= dpi <= 20000.0 and wing_span_px > 0):
+        return None
+    span_mm = float(wing_span_px) * 25.4 / dpi
+    return span_mm if 1.5 <= span_mm <= 12.0 else None
+
+
+def _measure_wing(analysis: WingAnalysis, points: List[Point], image_dpi: Optional[float]) -> None:
+    angle = measure_kausche_angle(points)
+    analysis.kausche_angle_measured = angle is not None
+    analysis.kausche_angle = angle if angle is not None else 0.0
+    analysis.kausche_warning = (
+        f"Угол Кауше {angle:.1f}° (норма 145-157°): проверьте точки 5-7 или дефект крыла"
+        if angle is not None and is_kausche_outlier(angle, allow_zero=True) else ""
+    )
+    analysis.wing_span_px = dist(points[0], points[1])
+    analysis.wing_span_mm = wing_span_to_mm(analysis.wing_span_px, image_dpi)
 
 
 @dataclass
@@ -152,7 +185,8 @@ class Wing:
     
     def analyze(self, image_height: Optional[int] = None, image_width: Optional[int] = None,
                 round_coords: bool = True, invert_y: Optional[bool] = None,
-                rounding_offsets: Optional[Tuple[int, int]] = None):
+                rounding_offsets: Optional[Tuple[int, int]] = None,
+                image_dpi: Optional[float] = None):
         """
         Выполнить анализ крыла
         
@@ -163,6 +197,7 @@ class Wing:
             image_width: Ширина изображения для проверки границ.
             round_coords: Округлять ли координаты до целых пикселей (True для сканов/TPS, False для .aek).
             invert_y: Принудительно инвертировать Y -> -Y при image_height=None (для .aek без картинки).
+            image_dpi: Число точек на дюйм для расчёта размера крыла в миллиметрах.
         """
         points = self.get_active_points()
         reason = ""
@@ -216,6 +251,7 @@ class Wing:
             projection=projection,
             orientation_warning=str(orient.get("warning", ""))
         )
+        _measure_wing(self.analysis, points, image_dpi)
 
 
 @dataclass
@@ -244,6 +280,8 @@ class ImageData:
     tps_preserve_precision: bool = False
     is_mirrored: bool = False
     rounding_offsets: Optional[Tuple[int, int]] = None
+    comb_age: str = ""
+    dpi: Optional[float] = None
 
     def apply_p4_style_all_wings(self, style: str) -> int:
         """Применить стиль точки 4 ко всем автоматическим крыльям изображения и пересчитать индексы."""
@@ -256,21 +294,26 @@ class ImageData:
             self.analyze_all_wings(force=True)
         return changed
 
-    def analyze_all_wings(self, force: bool = False):
+    def analyze_all_wings(self, force: bool = False, image_dpi: Optional[float] = None):
         """Анализировать все крылья"""
         self.analysis_results = {}
+        effective_dpi = self.dpi if image_dpi is None else image_dpi
         is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
         for wing in self.wings:
             wing.is_mirrored = self.is_mirrored
             if is_aek:
                 if not force and not self.is_modified and wing.analysis is not None:
+                    # Размер и угол сохраняются при сдвиге и отражении координат AEK.
+                    if wing.analysis.is_valid and len(wing.points) == 8:
+                        _measure_wing(wing.analysis, wing.get_active_points(), effective_dpi)
                     continue
-                wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
+                wing.analyze(round_coords=False, invert_y=True, image_dpi=effective_dpi)
             else:
                 wing.analyze(
                     image_height=self.height if self.height > 0 else None,
                     image_width=self.width if self.width > 0 else None,
                     rounding_offsets=self.rounding_offsets,
+                    image_dpi=effective_dpi,
                 )
 
     def reidentify_all_wings(self):
@@ -287,12 +330,13 @@ class ImageData:
             else:
                 is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
                 if is_aek:
-                    wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
+                    wing.analyze(round_coords=False, invert_y=True, image_dpi=self.dpi)
                 else:
                     wing.analyze(
                         image_height=self.height if self.height > 0 else None,
                         image_width=self.width if self.width > 0 else None,
                         rounding_offsets=self.rounding_offsets,
+                        image_dpi=self.dpi,
                     )
 
 

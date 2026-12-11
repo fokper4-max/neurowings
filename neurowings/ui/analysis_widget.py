@@ -9,19 +9,19 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from typing import List, Optional
 import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLabel, QPushButton, QHeaderView, QScrollArea, QFileDialog, QMessageBox,
-    QApplication, QFrame, QLineEdit, QComboBox
+    QApplication, QFrame, QLineEdit, QComboBox, QSizePolicy
 )
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
 from ..core.constants import (
-    BREEDS, BREED_NAMES_RU, TERGITE_COLOR_OPTIONS, format_breed_ru,
+    BREEDS, BREED_NAMES_RU, COMB_AGE_OPTIONS, TERGITE_COLOR_OPTIONS,
+    format_breed_ru, format_comb_age_ru,
 )
 from ..core.breed_standards import explain_wing_out_of_standard
 from ..core.calculations import (
@@ -37,9 +37,9 @@ from ..core.colony_analysis import (
     BREED_SCORE_MODE_THRESHOLD_90,
     normalize_breed_score_mode,
     ColonyAnalysisService,
-    analyze_colony,
 )
 from ..core.pdf_passport import generate_pdf_passport
+from .dialogs import install_russian_dialog_buttons
 
 
 # Мягкая светофорная палитра для ячеек analysis_table: ключ -> (цвет фона, цвет текста)
@@ -247,8 +247,9 @@ def _call_generate_pdf_passport(
     p4_style: Optional[str] = None,
     apiary: str = "",
     notes: str = "",
+    comb_age: str = "",
 ):
-    """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
+    """Передать данные семьи в PDF-паспорт."""
     kwargs = {
         "sample_name": sample_name,
         "target_breed": target_breed,
@@ -272,6 +273,8 @@ def _call_generate_pdf_passport(
         kwargs["apiary"] = apiary
     if notes and (has_var_kw or "notes" in params):
         kwargs["notes"] = notes
+    if comb_age and (has_var_kw or "comb_age" in params):
+        kwargs["comb_age"] = comb_age
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -286,10 +289,13 @@ class AnalysisWidget(QWidget):
     open_breed_standards_requested = pyqtSignal()
     queen_number_changed = pyqtSignal(str)
     tergite_color_changed = pyqtSignal(str)
+    comb_age_changed = pyqtSignal(str)
     family_details_changed = pyqtSignal(str, str)
+    disable_kausche_outliers_requested = pyqtSignal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        install_russian_dialog_buttons()
         self.current_data = None
         self.aggregate_mode = False
         self.aggregate_meta = None
@@ -301,6 +307,7 @@ class AnalysisWidget(QWidget):
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self.p4_style = P4_STYLE_BALANCED
         self.last_result = None
+        self._current_kausche_outliers = []
         self._setup_ui()
 
     def _setup_ui(self):
@@ -321,7 +328,7 @@ class AnalysisWidget(QWidget):
         header.addStretch()
 
         self.btn_pdf = QPushButton("📄 PDF-Паспорт")
-        self.btn_pdf.setToolTip("Сохранить одностраничный сертификат (паспорт) пчелосемьи в PDF")
+        self.btn_pdf.setToolTip("Сохранить PDF-паспорт пчелосемьи")
         self.btn_pdf.clicked.connect(lambda _checked=False: self._export_to_pdf())
         header.addWidget(self.btn_pdf)
 
@@ -436,6 +443,15 @@ class AnalysisWidget(QWidget):
         main_layout.addLayout(passport_meta_row)
 
         family_details_row = QHBoxLayout()
+        family_details_row.addWidget(QLabel("Сот:"))
+        self.comb_age_combo = QComboBox()
+        self.comb_age_combo.setMinimumWidth(160)
+        self.comb_age_combo.setMaximumWidth(250)
+        self.comb_age_combo.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        for code, label in COMB_AGE_OPTIONS:
+            self.comb_age_combo.addItem(label, code)
+        self.comb_age_combo.currentIndexChanged.connect(self._on_comb_age_combo_changed)
+        family_details_row.addWidget(self.comb_age_combo)
         self.apiary_edit = QLineEdit()
         self.notes_edit = QLineEdit()
         for label, edit, limit, stretch in (
@@ -523,6 +539,29 @@ class AnalysisWidget(QWidget):
 
         self.verdict_banner.setVisible(False)
         main_layout.addWidget(self.verdict_banner)
+
+        self.quality_alerts_frame = QFrame()
+        self.quality_alerts_frame.setObjectName("qualityAlertsFrame")
+        self.quality_alerts_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.quality_alerts_frame.setStyleSheet(
+            "#qualityAlertsFrame { background-color: #fff9db; border: 1px solid #ffd43b; "
+            "border-radius: 6px; }"
+            "#qualityAlertsFrame QLabel { color: #664d03; }"
+        )
+        quality_layout = QVBoxLayout(self.quality_alerts_frame)
+        quality_layout.setContentsMargins(10, 6, 10, 6)
+        self.lbl_quality_alerts = QLabel()
+        self.lbl_quality_alerts.setWordWrap(True)
+        self.lbl_quality_alerts.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        quality_layout.addWidget(self.lbl_quality_alerts)
+        self.btn_disable_kausche = QPushButton("Отключить аномальные по Кауше")
+        self.btn_disable_kausche.clicked.connect(
+            lambda: self.disable_kausche_outliers_requested.emit(list(self._current_kausche_outliers))
+        )
+        self.btn_disable_kausche.setVisible(False)
+        quality_layout.addWidget(self.btn_disable_kausche, alignment=Qt.AlignLeft)
+        self.quality_alerts_frame.setVisible(False)
+        main_layout.addWidget(self.quality_alerts_frame)
 
         self.analysis_table = QTableWidget()
         self.analysis_table.setColumnCount(5)
@@ -1090,6 +1129,64 @@ class AnalysisWidget(QWidget):
             self.tergite_color_combo.setCurrentIndex(idx)
             self.tergite_color_combo.blockSignals(False)
 
+    def _on_comb_age_combo_changed(self, _index: int):
+        age = self.get_comb_age()
+        if isinstance(self.aggregate_meta, dict):
+            self.aggregate_meta["comb_age"] = age
+        elif isinstance(self.current_data, ImageData):
+            self.current_data.comb_age = age
+        self.comb_age_changed.emit(age)
+
+    def get_comb_age(self) -> str:
+        return str(self.comb_age_combo.currentData() or "")
+
+    def _sync_comb_age_combo(self):
+        if isinstance(self.aggregate_meta, dict):
+            age = self.aggregate_meta.get("comb_age", "")
+        else:
+            age = getattr(self.current_data, "comb_age", "")
+        index = max(0, self.comb_age_combo.findData(age or ""))
+        blocked = self.comb_age_combo.blockSignals(True)
+        try:
+            self.comb_age_combo.setCurrentIndex(index)
+        finally:
+            self.comb_age_combo.blockSignals(blocked)
+
+    def _analyze_current_sample(self, mating_mode: str, *, reanalyze_wings: bool = False):
+        kwargs = {
+            "target_breed": self.target_breed,
+            "mating_mode": mating_mode,
+            "breed_score_mode": self.breed_score_mode,
+            "comb_age": self.get_comb_age(),
+            "image_dpi": getattr(self.current_data, "dpi", None),
+        }
+        if self.aggregate_mode:
+            return ColonyAnalysisService.analyze_wings(self.current_data, **kwargs)
+        return ColonyAnalysisService.analyze_image(
+            self.current_data, reanalyze_wings=reanalyze_wings, **kwargs
+        )
+
+    def _update_quality_alerts(self, res):
+        self._current_kausche_outliers = list(res.kausche_outliers) if res is not None else []
+        messages = []
+        if self._current_kausche_outliers:
+            numbers = ", ".join(map(str, self._current_kausche_outliers))
+            messages.append(
+                f"Угол Кауше вне 145-157° у крыльев № {numbers}. "
+                "Проверьте, не повреждено ли крыло, не сложено ли оно и точно ли стоят точки 5-7."
+            )
+        if res is not None:
+            summary = (res.bimodality or {}).get("summary_ru")
+            if summary:
+                messages.append(summary)
+            if res.wing_span_mm_mean is not None:
+                messages.append(f"Средний размер крыла: {res.wing_span_mm_mean:.2f} мм.")
+            if res.wing_size_warning:
+                messages.append(res.wing_size_warning)
+        self.lbl_quality_alerts.setText("\n".join(messages))
+        self.btn_disable_kausche.setVisible(bool(self._current_kausche_outliers))
+        self.quality_alerts_frame.setVisible(bool(messages))
+
     def _on_p4_style_combo_changed(self, _index: int):
         style = normalize_p4_style(self.p4_style_combo.currentData())
         if style == self.p4_style:
@@ -1166,23 +1263,19 @@ class AnalysisWidget(QWidget):
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
         self._sync_queen_number_edit()
         self._sync_tergite_color_combo()
+        self._sync_comb_age_combo()
         self._sync_family_details()
-        if self.aggregate_mode:
-            image_data_obj = SimpleNamespace(
-                wings=image_data, analysis_results={}, analyze_all_wings=lambda: None
-            )
-        else:
-            image_data_obj = image_data
 
         self.analysis_table.setRowCount(0)
         self.results_table.setRowCount(0)
 
-        wings_raw = getattr(image_data_obj, "wings", None) if image_data_obj else None
-        self._update_aggregate_banner(len(wings_raw) if wings_raw else 0)
+        wings = image_data if self.aggregate_mode else getattr(image_data, "wings", None)
+        self._update_aggregate_banner(len(wings) if wings else 0)
 
-        if not image_data_obj or not wings_raw or len(wings_raw) == 0:
+        if not wings:
             self.last_result = None
             self._update_verdict_banner(None)
+            self._update_quality_alerts(None)
             self._update_results_stats_footer(None)
             self.results_table.setColumnCount(7)
             self.results_table.setHorizontalHeaderLabels([
@@ -1194,19 +1287,9 @@ class AnalysisWidget(QWidget):
                 self.graphs_widget.clear_graphs("Нет данных")
             return
 
-        if not self.aggregate_mode and hasattr(image_data_obj, "analyze_all_wings"):
-            image_data_obj.analyze_all_wings()
-
-        res = analyze_colony(
-            image_data_obj.wings,
-            target_breed=self.target_breed,
-            reanalyze_wings=False,
-            mating_mode=effective_mating_mode,
-            breed_score_mode=effective_score_mode,
-        )
+        res = self._analyze_current_sample(effective_mating_mode, reanalyze_wings=True)
         self.last_result = res
-        if hasattr(image_data_obj, "analysis_results") and isinstance(image_data_obj.analysis_results, dict):
-            image_data_obj.analysis_results.update(res.to_summary_dict())
+        self._update_quality_alerts(res)
 
         # Обновляем крупную цветную плашку вердикта над analysis_table
         self._update_verdict_banner(res)
@@ -1566,7 +1649,6 @@ class AnalysisWidget(QWidget):
             )
 
         # Таблица результатов по крыльям (все крылья и в обычном, и в объединённом режиме)
-        wings = image_data_obj.wings
         wing_sources = None
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
             raw_sources = self.aggregate_meta.get("wing_sources")
@@ -1660,6 +1742,8 @@ class AnalysisWidget(QWidget):
                 status_item.setToolTip(out_info["detail_tooltip"])
             elif getattr(a, "orientation_warning", ""):
                 status_item.setToolTip(a.orientation_warning)
+            if getattr(a, "kausche_warning", ""):
+                status_item.setToolTip("\n".join(filter(None, (status_item.toolTip(), a.kausche_warning))))
 
             self.results_table.setItem(i, 6, status_item)
             if src_item is not None:
@@ -1693,7 +1777,7 @@ class AnalysisWidget(QWidget):
         self.results_stats_table.update()
 
     def _export_to_pdf(self, mating_mode: Optional[str] = None):
-        """Экспорт одностраничного PDF-Паспорта семьи."""
+        """Сохранить PDF-паспорт семьи."""
         if not isinstance(mating_mode, str):
             mating_mode = None
         wings = self.current_data if self.aggregate_mode else getattr(self.current_data, "wings", None)
@@ -1721,31 +1805,14 @@ class AnalysisWidget(QWidget):
 
         default_path = self._with_working_folder(default_path)
         path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить PDF-Паспорт пчелосемьи", default_path, "PDF Документ (*.pdf)"
+            self, "Сохранить PDF-Паспорт пчелосемьи", default_path, "PDF Документ (*.pdf)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if not path:
             return
 
-        analysis_res = self.last_result
-        if mating_mode:
-            if hasattr(ColonyAnalysisService, "analyze_colony"):
-                analysis_res = ColonyAnalysisService.analyze_colony(
-                    self.current_data,
-                    target_breed=self.target_breed,
-                    reanalyze_wings=False,
-                    mating_mode=mating_mode,
-                    breed_score_mode=self.breed_score_mode,
-                )
-            else:
-                analysis_res = analyze_colony(
-                    self.current_data,
-                    target_breed=self.target_breed,
-                    reanalyze_wings=False,
-                    mating_mode=mating_mode,
-                    breed_score_mode=self.breed_score_mode,
-                )
-
         try:
+            analysis_res = self._analyze_current_sample(mating_mode) if mating_mode else self.last_result
             _call_generate_pdf_passport(
                 self.current_data,
                 path,
@@ -1758,6 +1825,7 @@ class AnalysisWidget(QWidget):
                 p4_style=self.p4_style,
                 apiary=self.apiary_edit.text().strip(),
                 notes=self.notes_edit.text().strip(),
+                comb_age=self.get_comb_age(),
             )
             self._remember_export_folder(path)
             QMessageBox.information(self, "PDF-Паспорт готов", f"PDF-Паспорт пчелосемьи успешно сохранён:\n{path}")
@@ -1831,7 +1899,8 @@ class AnalysisWidget(QWidget):
             default = str(self.current_data.path.with_suffix('.xlsx'))
 
         path, _ = QFileDialog.getSaveFileName(
-            self, "Экспорт анализа", self._with_working_folder(default), "Excel (*.xlsx)"
+            self, "Экспорт анализа", self._with_working_folder(default), "Excel (*.xlsx)",
+            options=QFileDialog.DontUseNativeDialog,
         )
         if not path:
             return
@@ -1843,11 +1912,11 @@ class AnalysisWidget(QWidget):
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))
 
     def _with_working_folder(self, pathname: str) -> str:
-        get_folder = getattr(self.window(), "_get_start_folder", None)
+        get_folder = getattr(self.window(), "_get_dialog_dir", None)
         return str(get_folder() / Path(pathname).name) if get_folder is not None else pathname
 
     def _remember_export_folder(self, pathname: str) -> None:
-        set_folder = getattr(self.window(), "_set_current_folder", None)
+        set_folder = getattr(self.window(), "_remember_dialog_dir", None)
         if set_folder is not None:
             set_folder(Path(pathname).parent)
 
@@ -1918,6 +1987,16 @@ class AnalysisWidget(QWidget):
         if tergite_val:
             ws.cell(extra_row, 1, "Окрас брюшка (тергиты):").font = Font(bold=True)
             write_cell(ws, extra_row, 2, tergite_val)
+            extra_row += 1
+        comb_age_label = format_comb_age_ru(self.get_comb_age())
+        if comb_age_label:
+            ws.cell(extra_row, 1, "Возраст сота:").font = Font(bold=True)
+            write_cell(ws, extra_row, 2, comb_age_label)
+            extra_row += 1
+        if self.last_result is not None and self.last_result.wing_span_mm_mean is not None:
+            ws.cell(extra_row, 1, "Средний размер крыла, мм:").font = Font(bold=True)
+            size = ws.cell(extra_row, 2, self.last_result.wing_span_mm_mean)
+            size.number_format = "0.00"
             extra_row += 1
 
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):

@@ -36,6 +36,11 @@ from ..core.calculations import (
     KARTASHOV_HI_BOUNDS,
 )
 
+try:
+    from ..core.calculations import analyze_ruttner_ci_distribution
+except ImportError:
+    analyze_ruttner_ci_distribution = None
+
 # Проверка matplotlib
 try:
     import matplotlib
@@ -499,18 +504,19 @@ class GraphsWidget(QWidget):
         # --- График 1 (0, 0): 1. Фактическое и прогнозное распределение пчел по породам ---
         ax_g1.set_facecolor('#ffffff')
         active_primary = get_active_primary_breeds()
-        actual_counts = {b: 0 for b in active_primary}
+        actual_counts: Dict[str, float] = {b: 0.0 for b in active_primary}
+        other_count = 0
         for i in range(n_pts):
             found, _ = identify_breed(float(ci_arr[i]), float(dsa_arr[i]), float(hi_arr[i]))
-            for b in active_primary:
-                if b in found:
-                    actual_counts[b] += 1
+            classic_hits = [b for b in active_primary if b in found]
+            if classic_hits:
+                weight = 1.0 / len(classic_hits)
+                for b in classic_hits:
+                    actual_counts[b] += weight
+            else:
+                other_count += 1
 
-        sum_actual = sum(actual_counts.values())
-        if sum_actual > 0:
-            actual_shares = {b: 100.0 * actual_counts[b] / sum_actual for b in active_primary}
-        else:
-            actual_shares = {b: 0.0 for b in active_primary}
+        actual_shares = {b: 100.0 * actual_counts[b] / float(n_pts) for b in active_primary}
 
         probs_raw = {
             b: calculate_breed_probability(list(ci_arr), list(dsa_arr), list(hi_arr), b)
@@ -552,6 +558,13 @@ class GraphsWidget(QWidget):
                 )
             bottom_act += val_act
             bottom_pred += val_pred
+
+        if other_count:
+            ax_g1.bar(
+                0, 100.0 * other_count / float(n_pts), bottom=bottom_act, width=0.42,
+                color=PIE_BREED_COLORS['Other'], edgecolor='#000000', linewidth=0.9,
+                label='Вне стандарта / помесь', zorder=3,
+            )
 
         ax_g1.set_title("1. Фактическое и прогнозное распределение пчел по породам", fontsize=10.5, fontweight='bold')
         ax_g1.set_xticks(x_bars)
@@ -950,6 +963,30 @@ class GraphsWidget(QWidget):
             y_top += int(step)
         return max(6, y_top)
 
+    @staticmethod
+    def _draw_ci_diagnostics(ax, ci_values: List[float], active_breed: str):
+        """Показать границу Руттнера и предупреждение о двух пиках CI."""
+        if active_breed in ('Carnica', 'Mellifera'):
+            ax.axvline(15.5, color='#495057', linestyle='--', linewidth=1.4, zorder=6)
+            ax.annotate(
+                '2,00', xy=(15.5, 0.98), xycoords=ax.get_xaxis_transform(),
+                xytext=(4, -2), textcoords='offset points',
+                ha='left', va='top', fontsize=8.0, color='#343a40',
+                bbox=dict(facecolor='white', edgecolor='none', alpha=0.85, pad=1.5),
+                zorder=7,
+            )
+        if analyze_ruttner_ci_distribution is None:
+            return
+        result = analyze_ruttner_ci_distribution(ci_values, eval_breed=active_breed)
+        is_bimodal = result.get('is_bimodal', False) if isinstance(result, dict) else getattr(result, 'is_bimodal', False)
+        if is_bimodal:
+            # Отдельная строка под легендой оставляет кривую полностью видимой.
+            ax.text(
+                0.99, -0.34, '2 пика CI: проверьте облетник', transform=ax.transAxes,
+                ha='right', va='top', fontsize=9.0, color='#7c4700', clip_on=False,
+                bbox=dict(boxstyle='round,pad=0.3', facecolor='#fff3bf', edgecolor='#e0b34a'),
+            )
+
     def _render_excel_kartashov_chart(
         self,
         values: List[float],
@@ -1035,6 +1072,9 @@ class GraphsWidget(QWidget):
                         zorder=6
                     )
 
+        if index_key == 'CI':
+            self._draw_ci_diagnostics(ax, values, active_breed)
+
         # Верхняя ось X: верхние численные границы каждого класса (вертикально 90°, с запятой)
         ax_top = ax.twiny()
         ax_top.set_xlim(ax.get_xlim())
@@ -1113,6 +1153,8 @@ class GraphsWidget(QWidget):
 
         # Выбираем осмысленный диапазон классов вокруг данных, границ породы и 1-го ранга
         interesting_indices: List[int] = [i for i, c in enumerate(counts) if c > 0]
+        if index_key == 'CI' and active_breed in ('Carnica', 'Mellifera'):
+            interesting_indices.extend(i for i, c in enumerate(class_nums) if c in (15, 16))
         for pos in ([x_min_green, x_max_green] + red_positions):
             if pos is None:
                 continue
@@ -1198,6 +1240,9 @@ class GraphsWidget(QWidget):
                     color='#1864ab', zorder=6
                 )
 
+        if index_key == 'CI':
+            self._draw_ci_diagnostics(ax, values, active_breed)
+
         # Верхняя ось X: числовые границы классов
         ax_top = ax.twiny()
         ax_top.set_xlim(ax.get_xlim())
@@ -1264,18 +1309,19 @@ class GraphsWidget(QWidget):
 
         # 1. Фактический состав образца по основным породам + «Вне стандарта / помесь»
         active_primary = get_active_primary_breeds()
-        actual_counts: Dict[str, int] = {b: 0 for b in active_primary}
+        actual_counts: Dict[str, float] = {b: 0.0 for b in active_primary}
         other_count = 0
         for i in range(n_pts):
             found, _ = identify_breed(ci_list[i], dsa_list[i], hi_list[i])
             classic_hits = [b for b in active_primary if b in found]
             if classic_hits:
+                weight = 1.0 / len(classic_hits)
                 for b in classic_hits:
-                    actual_counts[b] += 1
+                    actual_counts[b] += weight
             else:
                 other_count += 1
 
-        total_actual = sum(actual_counts.values()) + other_count
+        total_actual = float(n_pts)
         left_entries: List[Tuple[str, str, float, str]] = []
         if total_actual > 0:
             for b in active_primary:

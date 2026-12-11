@@ -16,10 +16,13 @@ import importlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import socket
 import ssl
+import tempfile
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -40,10 +43,12 @@ DEFAULT_AI_PRIMARY_MODEL = "neurowings-morpho"
 DEFAULT_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"
 
 _AI_USER_AGENT = "NeuroWings-AI/2.7.5"
-_AI_CACHE_MAX_SIZE = 64
+_AI_CACHE_MAX_SIZE = 128
 
 _AI_RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _AI_CACHE_LOCK = threading.Lock()
+_AI_CACHE_PATH: Optional[Path] = None
+_AI_CACHE_CLEARED = False
 
 # Локальные справочники пород (дублируются без импорта PyQt5 из constants.py)
 _BREED_NAMES_RU: Dict[str, str] = {
@@ -639,6 +644,18 @@ def _collect_problem_wings_sample(
     return sample
 
 
+def _sample_diagnostics(res: Any, comb_age: str = "") -> dict:
+    return {
+        "kausche_outliers": getattr(res, "kausche_outliers", None),
+        "kausche_mean_deg": getattr(res, "kausche_mean_deg", None),
+        "bimodality": getattr(res, "bimodality", None) or {},
+        "comb_age": str(comb_age or getattr(res, "comb_age", "") or ""),
+        "wing_span_mm_mean": getattr(res, "wing_span_mm_mean", None),
+        "wing_size_warning": getattr(res, "wing_size_warning", "") or "",
+        "breed_biology": getattr(res, "breed_biology", None) or {},
+    }
+
+
 def build_colony_ai_payload(
     res: Any,
     wings: Optional[List[Any]] = None,
@@ -646,6 +663,7 @@ def build_colony_ai_payload(
     mating_mode: str = "purebred",
     aggregate_meta: Optional[dict] = None,
     tergite_color: str = "",
+    comb_age: str = "",
 ) -> dict:
     """Сформировать полный и точный JSON-payload морфометрии одной семьи для ИИ."""
     wings_total = _safe_int(getattr(res, "total", 0))
@@ -722,6 +740,11 @@ def build_colony_ai_payload(
         }
 
     return {
+        **_sample_diagnostics(
+            res,
+            comb_age or getattr(wings, "comb_age", "")
+            or (aggregate_meta.get("comb_age", "") if isinstance(aggregate_meta, dict) else ""),
+        ),
         "sample_name": str(sample_name or "").strip(),
         "tergite_color": eff_tergite,
         "wings_total": wings_total,
@@ -763,7 +786,7 @@ def build_colony_ai_payload(
         },
         "breed_counts": breed_counts,
         "breed_probs": breed_probs,
-        "problem_wings_sample": _collect_problem_wings_sample(res, wings, limit=10),
+        "problem_wings_sample": _collect_problem_wings_sample(res, getattr(wings, "wings", wings), limit=10),
         "note_90_rule": note_90_rule,
         "is_merged": is_merged,
         "merged_files_count": merged_files_count,
@@ -912,10 +935,86 @@ def build_apiary_ai_payload(
 # 4. КЭШ И FAILOVER-ЗАПРОС К ИИ
 # =============================================================================
 
-def clear_ai_cache() -> None:
-    """Очистить оперативный LRU-кэш ИИ-ответов (в том числе для тестов)."""
+def _disk_cache_path() -> Optional[Path]:
+    try:
+        return Path.home() / ".neurowings_ai_cache.json"
+    except (OSError, RuntimeError):
+        return None
+
+
+def _load_cache_locked() -> None:
+    global _AI_CACHE_PATH, _AI_CACHE_CLEARED
+    path = _disk_cache_path()
+    if path != _AI_CACHE_PATH:
+        _AI_RESPONSE_CACHE.clear()
+        _AI_CACHE_PATH = path
+        _AI_CACHE_CLEARED = False
+    if path is None or _AI_RESPONSE_CACHE or _AI_CACHE_CLEARED:
+        return
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return
+    if not isinstance(document, dict) or document.get("schema") != 1:
+        return
+    pairs = document.get("items")
+    if not isinstance(pairs, list):
+        return
+    for pair in pairs[-_AI_CACHE_MAX_SIZE:]:
+        if not isinstance(pair, list) or len(pair) != 2:
+            continue
+        key, value = pair
+        if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key) or not isinstance(value, dict):
+            continue
+        text, model = value.get("text"), value.get("model_used")
+        if isinstance(text, str) and text and isinstance(model, str):
+            _AI_RESPONSE_CACHE[key] = {
+                "text": _scrub_secret(text),
+                "model_used": _scrub_secret(model),
+                "timestamp": _safe_float(value.get("timestamp")),
+            }
+
+
+def _save_cache_locked() -> None:
+    global _AI_CACHE_CLEARED
+    path = _AI_CACHE_PATH
+    if path is None:
+        return
+    items = [[key, {k: value[k] for k in ("text", "model_used", "timestamp")}]
+             for key, value in _AI_RESPONSE_CACHE.items()]
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".neurowings_ai_", delete=False) as stream:
+            temp_path = Path(stream.name)
+            json.dump({"schema": 1, "items": items}, stream, ensure_ascii=False)
+        os.replace(temp_path, path)
+        _AI_CACHE_CLEARED = False
+    except OSError:
+        pass
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def clear_ai_cache(clear_disk: bool = True) -> None:
+    """Удалить ответы из памяти и, если разрешено, с диска."""
+    global _AI_CACHE_PATH, _AI_CACHE_CLEARED
     with _AI_CACHE_LOCK:
         _AI_RESPONSE_CACHE.clear()
+        if not clear_disk or os.environ.get("NEUROWINGS_PRESERVE_USER_AI_CACHE") == "1":
+            return
+        _AI_CACHE_PATH = _disk_cache_path()
+        if _AI_CACHE_PATH is not None:
+            try:
+                _AI_CACHE_PATH.unlink(missing_ok=True)
+            except OSError:
+                # Даже при запрете записи старые ответы не должны вернуться в память.
+                _AI_CACHE_CLEARED = True
+                _save_cache_locked()
 
 
 def _make_cache_key(
@@ -930,25 +1029,33 @@ def _make_cache_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _cache_get(cache_key: str) -> Optional[Dict[str, Any]]:
+def _cache_get(cache_key: str, base_url: str = "", fallback_model: str = "") -> Optional[Dict[str, Any]]:
     with _AI_CACHE_LOCK:
+        _load_cache_locked()
         item = _AI_RESPONSE_CACHE.get(cache_key)
         if item is None:
             return None
-        _AI_RESPONSE_CACHE.move_to_end(cache_key)
-        copy_item = dict(item)
-        copy_item["from_cache"] = True
-        return copy_item
+        if next(reversed(_AI_RESPONSE_CACHE)) != cache_key:
+            _AI_RESPONSE_CACHE.move_to_end(cache_key)
+            _save_cache_locked()
+        return {
+            "ok": True, "offline": False, "from_cache": True, "error_ru": "",
+            "text": item["text"], "model_used": item["model_used"],
+            "provider_used": item.get("provider_used", urlparse(base_url).hostname or ""),
+            "used_fallback": item.get("used_fallback", item["model_used"] == fallback_model),
+        }
 
 
 def _cache_put(cache_key: str, result: Dict[str, Any]) -> None:
     stored = dict(result)
-    stored["from_cache"] = False
+    stored["timestamp"] = time.time()
     with _AI_CACHE_LOCK:
+        _load_cache_locked()
         _AI_RESPONSE_CACHE[cache_key] = stored
         _AI_RESPONSE_CACHE.move_to_end(cache_key)
         while len(_AI_RESPONSE_CACHE) > _AI_CACHE_MAX_SIZE:
             _AI_RESPONSE_CACHE.popitem(last=False)
+        _save_cache_locked()
 
 
 def _extract_message_text(choice: Any) -> str:
@@ -982,6 +1089,10 @@ def _compact_payload_for_prompt(payload: dict, kind: str) -> dict:
         out["breed_probs"] = {k: v for k, v in out["breed_probs"].items() if v and float(v) >= 0.5}
     if isinstance(out.get("problem_wings_sample"), list):
         out["problem_wings_sample"] = out["problem_wings_sample"][:5]
+    for field in ("kausche_mean_deg", "kausche_outliers", "bimodality", "comb_age",
+                  "wing_span_mm_mean", "wing_size_warning", "breed_biology"):
+        if out.get(field) in (None, "", {}):
+            out.pop(field, None)
     return out
 
 
@@ -996,7 +1107,12 @@ def _build_user_prompt(payload: dict, kind: str) -> str:
         )
     return (
         "Разбери результаты морфометрии крыльев этой пчелосемьи простым понятным "
-        "русским языком строго по структуре из 5 разделов:\n"
+        "русским языком строго по структуре из 5 разделов. Если в данных есть угол Кауше, "
+        "размер крыла, возраст сота или предупреждение о качестве, объясни, что стоит перепроверить. "
+        "Если на графике два пика, предложи проверить состав пробы и облёт матки. Участие посторонних "
+        "трутней на облетнике по одним крыльям подтвердить нельзя. Для Карники учитывай ориентир "
+        "16-17 классов только при наличии данных о числе классов. Зимовку и медоносы опиши "
+        "по справке о породе из данных.\n"
         + data_json
     )
 
@@ -1179,7 +1295,7 @@ def request_ai_interpretation(
 
     cache_key = _make_cache_key(norm_kind, eff_base_url, eff_primary, eff_fallback, payload or {})
     if not force_refresh:
-        cached = _cache_get(cache_key)
+        cached = _cache_get(cache_key, eff_base_url, eff_fallback if eff_fallback != eff_primary else "")
         if cached is not None:
             return cached
 
@@ -1211,9 +1327,9 @@ def request_ai_interpretation(
         )
         result = {
             "ok": True,
-            "text": text,
-            "model_used": model_used,
-            "provider_used": provider_used,
+            "text": _scrub_secret(text, eff_key),
+            "model_used": _scrub_secret(model_used, eff_key),
+            "provider_used": _scrub_secret(provider_used, eff_key),
             "used_fallback": False,
             "from_cache": False,
             "offline": False,
@@ -1239,9 +1355,9 @@ def request_ai_interpretation(
             )
             result = {
                 "ok": True,
-                "text": text,
-                "model_used": model_used,
-                "provider_used": provider_used,
+                "text": _scrub_secret(text, eff_key),
+                "model_used": _scrub_secret(model_used, eff_key),
+                "provider_used": _scrub_secret(provider_used, eff_key),
                 "used_fallback": True,
                 "from_cache": False,
                 "offline": False,
@@ -1299,6 +1415,58 @@ def _describe_hi_plain(hi_mean: float) -> str:
     if hi_mean < 0.923:
         return "чуть ниже контрольного порога 0.923 - пограничная зона, возможен след северных/кавказских кровей"
     return "выше порога 0.923 - контрольный замок подтверждает южную группу (Карника / Итальянка)"
+
+
+def _sample_notes_html(res: Any, comb_age: str) -> str:
+    diagnostics = _sample_diagnostics(res, comb_age)
+    notes = []
+    angle = _safe_float(diagnostics["kausche_mean_deg"], math.nan)
+    if math.isfinite(angle) and angle > 0:
+        notes.append(f"Средний угол Кауше между жилками крыла {angle:.1f}°.")
+    outliers = diagnostics["kausche_outliers"]
+    count = len(outliers) if isinstance(outliers, (list, tuple)) else _safe_int(outliers)
+    if count:
+        numbers = ""
+        if isinstance(outliers, (list, tuple)):
+            numbers = " (№ " + ", ".join(map(str, outliers)) + ")"
+        notes.append(f"Угол Кауше выходит за обычные границы у {count} кр.{numbers}. "
+                     "Проверьте на скане, верно ли отмечены жилки этих крыльев.")
+    peaks = diagnostics["bimodality"]
+    if isinstance(peaks, dict):
+        summary = peaks.get("summary_ru")
+        if summary:
+            notes.append(str(summary))
+        if peaks.get("is_bimodal") or peaks.get("two_peaks"):
+            notes.append("На графике два пика. Проверьте, все ли крылья взяты из одной семьи. "
+                         "Уточните, могли ли чужие трутни попасть на облетник.")
+        if peaks and getattr(res, "eval_breed", None) == "Carnica":
+            notes.append("Для Карники ориентир по разбросу промеров составляет 16-17 классов.")
+    if diagnostics["comb_age"] == "dark":
+        notes.append("В старом тёмном соте ячейки мельче. Если крылья оказались мелкими, "
+                     "сравните их с пробой пчёл, выведенных на светлом соте.")
+    span = _safe_float(diagnostics["wing_span_mm_mean"])
+    if span > 0:
+        notes.append(f"Средний размер крыла {span:.2f} мм.")
+    warning = diagnostics["wing_size_warning"]
+    if warning:
+        notes.append(str(warning) if isinstance(warning, str) else "Проверьте размер крыла и масштаб скана.")
+    sections = []
+    if notes:
+        sections.append("<h4>Качество пробы</h4><ul>" + "".join(
+            f"<li>{html.escape(sanitize_ai_text(note))}</li>" for note in notes
+        ) + "</ul>")
+    biology = diagnostics["breed_biology"]
+    if isinstance(biology, dict):
+        rows = [
+            f"<li>{label}: {html.escape(sanitize_ai_text(str(biology[key])))}</li>"
+            for key, label in (("winter_temp", "Температура в зимовнике"),
+                               ("forage_pollination", "Медоносы и опыление"),
+                               ("management_tip", "Совет для пасеки"))
+            if biology.get(key)
+        ]
+        if rows:
+            sections.append("<h4>Ориентиры для этой породы</h4><ul>" + "".join(rows) + "</ul>")
+    return "".join(sections)
 
 
 def build_offline_human_explanation(
@@ -1683,6 +1851,7 @@ def build_offline_human_explanation(
         f"<ul style='margin:4px 0 8px 18px; padding:0;'>{reasons_html}</ul>"
         "<h4 style='margin:10px 0 4px 0; color:#1b4965;'>Расшифровка трёх промеров крыла на пальцах</h4>"
         f"{indices_html}"
+        f"{_sample_notes_html(res, getattr(wings, 'comb_age', ''))}"
         "<h4 style='margin:10px 0 4px 0; color:#1b4965;'>Что делать на пасеке дальше</h4>"
         f"<ul style='margin:4px 0 2px 18px; padding:0;'>{actions_html}</ul>"
         f"{practice_note_html}"

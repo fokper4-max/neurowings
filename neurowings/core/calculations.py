@@ -15,6 +15,8 @@ NeuroWings - Расчёт морфометрических индексов (п�
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from itertools import combinations
 from typing import List, Tuple, Dict, Optional
 import numpy as np
 import math
@@ -25,6 +27,46 @@ from .constants import BREEDS, INDEX_POINTS
 logger = logging.getLogger("NeuroWings")
 
 Point = Tuple[float, float]
+
+KAUSCHE_IDEAL_DEG = 151.0
+KAUSCHE_MIN_DEG = 145.0
+KAUSCHE_MAX_DEG = 157.0
+
+
+def measure_kausche_angle(points: List[Point]) -> Optional[float]:
+    """Измерить угол P5-P6-P7 или вернуть None, если отрезки непригодны."""
+    if len(points) != 8:
+        return None
+    try:
+        if not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+            return None
+        (x5, y5), (x6, y6), (x7, y7) = [(float(x), float(y)) for x, y in points[4:7]]
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    ax, ay = x5 - x6, y5 - y6
+    bx, by = x7 - x6, y7 - y6
+    length_a, length_b = math.hypot(ax, ay), math.hypot(bx, by)
+    if not (1e-9 < length_a < math.inf and 1e-9 < length_b < math.inf):
+        return None
+
+    ax, ay = ax / length_a, ay / length_a
+    bx, by = bx / length_b, by / length_b
+    return math.degrees(math.atan2(abs(ax * by - ay * bx), ax * bx + ay * by))
+
+
+def calculate_kausche_angle(points: List[Point]) -> float:
+    """Вычислить угол в градусах с прежним значением 0.0 при ошибке."""
+    return measure_kausche_angle(points) or 0.0
+
+
+def is_kausche_outlier(angle_deg: float, allow_zero: bool = False) -> bool:
+    """Проверить, выходит ли измеренный угол Кауше за пределы нормы."""
+    return (
+        math.isfinite(angle_deg)
+        and (angle_deg > 0.0 or (allow_zero and angle_deg == 0.0))
+        and not (KAUSCHE_MIN_DEG <= angle_deg <= KAUSCHE_MAX_DEG)
+    )
 
 
 def dist(p1: Point, p2: Point) -> float:
@@ -322,7 +364,7 @@ def calculate_breed_probability_parts(
 ) -> Dict[str, float]:
     """
     Рассчитать доли перекрытия 95%-го коридора семьи с эталоном породы по CI, DsA и HI
-    и их произведение (1:1 как в Excel А. Б. «Порода по крыльям» v.2.5 в. 2.5, лист «Результаты», K23:K26).
+    и их произведение (как в Excel «Порода по крыльям» v.2.5, лист «Результаты», K23:K26).
 
     Возвращает словарь {"ci": p_ci, "dsa": p_dsa, "hi": p_hi, "total": p_ci * p_dsa * p_hi} (в долях 0..1).
     """
@@ -419,7 +461,7 @@ P4_STYLE_SHORT_LABELS: Dict[str, str] = {
 
 _P4_STYLE_DELTAS: Dict[str, float] = {
     P4_STYLE_BALANCED: 0.0,
-    P4_STYLE_KARTASHOV: -0.0087,  # Строго к пересечению осей тёмных жилок (проверено на эталоне 4800 DPI А. Б. «Порода по крыльям» v.2.5)
+    P4_STYLE_KARTASHOV: -0.0087,  # К пересечению осей тёмных жилок по «Порода по крыльям» v.2.5, эталон 4800 DPI
     P4_STYLE_CBEEWING: +0.0060,   # Глубже во внутренний угол просвета ячейки (школа CooRecorder / CBeeWing)
 }
 
@@ -483,8 +525,8 @@ def apply_p4_style_to_points(
     return out
 
 
-# Стандартные границы классов гистограмм листа «Графики» программы А.Б. «Порода по крыльям» v.2.5
-# «Порода по крыльям» в. 2.5_16.11.22.xls (Руттнер для КИ, Крубер для ДС и ГИ)
+# Границы классов с листа «Графики» книги «Порода по крыльям» v.2.5 (А. Б. Карташёв)
+# (Руттнер для КИ, Крубер для ДС и ГИ).
 KARTASHOV_CI_BOUNDS: Tuple[float, ...] = (
     0.71, 0.76, 0.81, 0.87, 0.93, 1.00, 1.07, 1.14, 1.22, 1.31,
     1.40, 1.50, 1.61, 1.73, 1.86, 2.00, 2.16, 2.33, 2.53, 2.75,
@@ -502,8 +544,106 @@ KARTASHOV_HI_BOUNDS: Tuple[float, ...] = (
     1.344, 1.381, 1.420,
 )
 
+
+def _find_ruttner_ci_peaks(counts: List[int]) -> Tuple[List[Dict[str, object]], float]:
+    padded = [0, *counts, 0]
+    neighborhoods = list(zip(padded, padded[1:], padded[2:]))
+    local_counts = [left + center + right for left, center, right in neighborhoods]
+    smoothed = [0.25 * left + 0.5 * center + 0.25 * right for left, center, right in neighborhoods]
+    min_peak_height = 0.20 * max(smoothed)
+    candidates = [
+        index for index, height in enumerate(smoothed)
+        if local_counts[index] >= 2
+        and height >= min_peak_height
+        and (index == 0 or height >= smoothed[index - 1])
+        and (index == len(smoothed) - 1 or height >= smoothed[index + 1])
+    ]
+
+    best_pair = None
+    best_score = (0.0, 0.0)
+    for left, right in combinations(candidates, 2):
+        if right - left < 3:
+            continue
+        smaller_peak = min(smoothed[left], smoothed[right])
+        valley = min(smoothed[left + 1:right])
+        if valley > 0.55 * smaller_peak:
+            continue
+        score = (smoothed[left] + smoothed[right], 1.0 - valley / smaller_peak)
+        if score > best_score:
+            best_pair = (left, right)
+            best_score = score
+
+    if best_pair is None:
+        return [], 0.0
+    peaks = [
+        {
+            "class_num": index,
+            "ci_bound": float(KARTASHOV_CI_BOUNDS[index]),
+            "count": local_counts[index],
+        }
+        for index in best_pair
+    ]
+    return peaks, round(100.0 * best_score[1], 1)
+
+
+def analyze_ruttner_ci_distribution(
+    ci_values: List[float], eval_breed: Optional[str] = None
+) -> Dict[str, object]:
+    """Разложить кубитальный индекс по классам Руттнера и найти два пика."""
+    clean = []
+    for value in ci_values:
+        try:
+            if math.isfinite(value) and value > 0:
+                clean.append(float(value))
+        except (TypeError, OverflowError, ValueError):
+            continue
+
+    n = len(clean)
+    counts = [0] * len(KARTASHOV_CI_BOUNDS)
+    for value in clean:
+        index = bisect_left(KARTASHOV_CI_BOUNDS, value)
+        counts[min(index, len(counts) - 1)] += 1
+
+    border_16_17_pct = 100.0 * (counts[16] + counts[17]) / n if n else 0.0
+    le_200_pct = 100.0 * sum(value <= 2.00 for value in clean) / n if n else 0.0
+    carnica_border_warning = bool(
+        eval_breed == "Carnica" and n >= 10 and (border_16_17_pct + le_200_pct) > 15.0
+    )
+    peaks, valley_depth_pct = _find_ruttner_ci_peaks(counts) if n >= 15 else ([], 0.0)
+
+    messages = []
+    if peaks:
+        messages.append(
+            f"У кубитального индекса (CI) два пика в классах {peaks[0]['class_num']} "
+            f"и {peaks[1]['class_num']}. Возможные причины - спаривание матки с трутнями "
+            "разных линий или залёт чужих трутней на облётник."
+        )
+    if carnica_border_warning:
+        border_message = (
+            f"{border_16_17_pct:.1f}% пчёл попали в пограничные классы Руттнера 16-17 "
+            "(CI 2.00-2.33)."
+        )
+        if le_200_pct > 0:
+            border_message += f" Ещё у {le_200_pct:.1f}% пчёл CI <= 2.00."
+        messages.append(
+            border_message + " Общая доля выше 15% может указывать на примесь другой породы у Карники."
+        )
+
+    return {
+        "n": n,
+        "counts": counts,
+        "border_16_17_pct": border_16_17_pct,
+        "le_200_pct": le_200_pct,
+        "carnica_border_warning": carnica_border_warning,
+        "is_bimodal": bool(peaks),
+        "peaks": peaks,
+        "valley_depth_pct": valley_depth_pct,
+        "summary_ru": "\n".join(messages),
+    }
+
+
 # Индексы 0-based строк листа «Графики» для критических областей 1-го и 2-го ранга
-# (строго 1:1 по формулам листа «Анализ» R26..R58 программы «Порода по крыльям» v.2.5 в. 2.5)
+# (строго 1:1 по формулам листа «Анализ» R26..R58 программы «Порода по крыльям» v.2.5)
 _KARTASHOV_HYB_SLICES = {
     "CI": {
         "Mellifera": (set(range(16, 19)), set(range(19, 31))),
@@ -533,8 +673,8 @@ def calculate_hybridization_score(
     mating_mode: str = "purebred",
 ) -> int:
     """
-    Рассчитать баллы за гибридизацию строго 1:1 по алгоритму А.Б. «Порода по крыльям» v.2.5
-    («Порода по крыльям» в. 2.5_16.11.22.xls, листы «Графики» и «Анализ»).
+    Рассчитать баллы за гибридизацию по «Порода по крыльям» v.2.5
+    (А. Б. Карташёв, листы «Графики» и «Анализ»).
 
     Использует фиксированные шкалы классов Руттнера (CI) и Крубера (DsA, HI)
     и точные диапазоны критических областей 1-го ранга (допускается <= 15%)
