@@ -39,6 +39,7 @@ from ..core.update_manager import (
     is_direct_download_url,
     launch_windows_update_script,
     load_update_prefs,
+    resolve_updated_exe_path,
     save_update_prefs,
 )
 from ..core.image_io import (
@@ -6972,19 +6973,21 @@ class MainWindow(QMainWindow):
                 self.btn_install_selected_version.setEnabled(has_sel_url)
 
         downloaded_path = Path(path_str)
-        ver = str(info.get("version") or "").lstrip("vV")
+        target_version = str(info.get("version") or "")
+        ver = target_version.strip().lstrip("vV").strip()
 
         reply = QMessageBox.question(
             self,
             "Версия скачана",
             f"Версия v{ver} успешно скачана.\n\n"
-            "Сейчас программа закроется, заменит текущий EXE (с резервной копией .previous) и автоматически запустится заново.\n\n"
+            "Программа закроется, установит обновление и запустится снова.\n"
+            "Если имя файла изменится, программа попробует удалить старый файл после запуска новой версии.\n\n"
             "Применить установку сейчас?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
         if reply == QMessageBox.Yes:
-            self._install_download(downloaded_path)
+            self._install_download(downloaded_path, target_version)
 
     def _on_update_download_error(self, message: str):
         if self._closing:
@@ -7026,27 +7029,36 @@ class MainWindow(QMainWindow):
             for worker in (self._update_check_worker, self._update_download_worker)
         )
 
-    def _install_download(self, downloaded_path: Path):
+    def _install_download(self, downloaded_path: Path, target_version: str = ""):
         if self._closing:
             return
         if not self._confirm_close():
             return
 
         try:
-            target_exe = Path(sys.executable)
+            current_exe = Path(sys.executable)
+            target_exe = resolve_updated_exe_path(current_exe, target_version)
+            current_path = os.path.normcase(os.path.normpath(current_exe))
+            target_path = os.path.normcase(os.path.normpath(target_exe))
+            old_exe = current_exe if target_path != current_path else None
             try:
                 script_path = create_windows_update_script(
                     downloaded_path,
                     target_exe,
                     os.getpid(),
                     parent_pid_to_wait=os.getppid(),
+                    old_exe_to_remove=old_exe,
                 )
             except TypeError:
-                script_path = create_windows_update_script(
-                    downloaded_path,
-                    target_exe,
-                    os.getpid(),
-                )
+                try:
+                    script_path = create_windows_update_script(
+                        downloaded_path,
+                        target_exe,
+                        os.getpid(),
+                        parent_pid_to_wait=os.getppid(),
+                    )
+                except TypeError:
+                    script_path = create_windows_update_script(downloaded_path, target_exe, os.getpid())
             launch_windows_update_script(script_path, target_exe)
         except Exception as exc:
             QMessageBox.critical(

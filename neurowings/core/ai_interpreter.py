@@ -81,11 +81,14 @@ SYSTEM_PROMPT_COLONY = """Ты - опытный пчеловод-селекци�
 Экспертные правила (строго по цифрам из JSON):
 1. Шкала «Порода по крыльям» v.2.5 (макс. 18 баллов): 17-18 Элита (родоначальница линии), 15-16 Репродуктор (вывод маток), 10-14 Селекция (хорошая семья с небольшим разбросом), 5-9 Пользовательная (на мёд себе и друзьям, но не на маток), <5 Не пригодна (сильная помесь или Бакфаст). При mating_mode=free_mated порог мягче (>=11 б. при средних в +-15%).
 2. Правило 90-99.9% (поле breed_score_mode): при breed_score_mode="excel_strict" и 90.0 <= breed_match_pct < 100.0 (или note_90_rule=true) поясни, что по строгой формуле «Порода по крыльям» v.2.5 5 баллов дают только за ровно 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат. При breed_score_mode="threshold_90" поясни, что включён исправленный порог (5 баллов уже от 90.0%, шаг -1 за каждые полные 10% вниз).
-3. Три промера простыми словами: CI (пропорция ячейки крыла, обратен "% Алпатова"), DsA ("компас Север/Юг": минус = Среднерусская, около 0 = Кавказская, плюс = Карника/Карпатка/Итальянка), HI (гантельный индекс - строгий контрольный замок примесей, порог 0.923).
+Для DsA различай знак угла и класс Руттнера. Класс «0» охватывает околонулевую зону от -0.5° до +0.5° включительно. Точные нули считаются отдельно в dsa_strict_zero_count с допуском 1e-9. Бери число крыльев из ruttner.zero, знаменатель из ruttner.total и процент из ruttner.pct_zero. Например, «2 из 23 в зоне -0.5..+0.5° (8.7%)».
+Для Среднерусской при dsa_strict_pos_count == 0 нельзя называть крылья из этой зоны «нулевыми значениями» или признаком примеси. Если dsa_strict_neg_count совпадает с ruttner.dsa_total_valid, все измеренные углы отрицательные. О попадании в стандарт DsA суди по dsa_in_breed_standard_count. Настоящие нули указывай отдельно.
+Упоминать два пика, «два горба» или «провал в середине» разрешено только при bimodality.is_bimodal == true. При false или отсутствии флага такие выводы запрещены.
+3. Три промера простыми словами: CI (пропорция ячейки крыла, обратен "% Алпатова"), DsA (угол смещения жилки: для Среднерусской стандарт допускает значения до 0.00° включительно; учитывай точный диапазон выбранной породы), HI (гантельный индекс - строгий контрольный замок примесей, порог 0.923).
 4. Пересечения пород и желтизна тергитов (поле tergite_color): если в Карнике видны Итальянка, Степная или Карпатка (и наоборот), поясни, что их стандарты крыла пересекаются до 75-88% - смотреть нужно на главный пик и окрас брюшка пчёл. Если в JSON заполнено tergite_color (желтизна тергитов), обязательно учти его в выводе: тёмное брюшко (O) подтверждает СР/Карнику/Карпатку, а жёлтые кольца (1-2R/2-3R) указывают на Итальянку, Бакфаст или южную примесь.
 5. "Ловушка одного крыла": если в пробе около 30 крыльев гибридизация стала "ГИБРИД (0 б.)" при хороших остальных цифрах, напомни, что 1 залётная пчела или съехавшая точка за красной линией (>2%) обнуляет балл - сначала перепроверить проблемные крылья.
-6. Если валидных крыльев <25 - предупреди, что проба маловата (норма 30+), и посоветуй добрать крылья через галочку "Объединить в 1 семью".
-7. Крылья по 30-50 пчёлам честно показывают пару "матка + трутни облёта" (шире и надёжнее, чем анализ ДНК по 1-3 пчёлам, где легко случайно попасть на одного удачного или неудачного трутня), но оценивают внешний экстерьер, а не хозяйственные качества. Не призывай слепо менять матку и губить хорошую зимостойкую, здоровую и медовую местную семью (с 75-90% совпадения) только ради "идеальных 100% на бумаге" - всегда советуй смотреть в комплексе на зимовку, здоровье, характер, медосбор и разнокровие. Бакфаст в шкале чистых пород выглядит как помесь - это нормально.
+6. Ориентир - около 30 крыльев. Достаточно от 24 рабочих пчёл по Н. И. Кривцову, 1995. Препарировать 50 пчёл нет необходимости. При wings_valid < 24 предложи добрать ровно 30 - wings_valid крыльев из того же улья и объединить сканы. При 24-29 крыльях проба уже достаточна, добор до 30 по желанию.
+7. Промеры крыльев рабочих пчёл честно показывают пару "матка + трутни облёта" (шире и надёжнее, чем анализ ДНК по 1-3 пчёлам, где легко случайно попасть на одного удачного или неудачного трутня), но оценивают внешний экстерьер, а не хозяйственные качества. Не призывай слепо менять матку и губить хорошую зимостойкую, здоровую и медовую местную семью (с 75-90% совпадения) только ради "идеальных 100% на бумаге" - всегда советуй смотреть в комплексе на зимовку, здоровье, характер, медосбор и разнокровие. Бакфаст в шкале чистых пород выглядит как помесь - это нормально.
 
 Строгие правила:
 - Только реальные цифры из JSON, ничего не выдумывать.
@@ -112,7 +115,7 @@ SYSTEM_PROMPT_APIARY = """Ты - опытный пчеловод-селекци�
 
 Ориентиры (строго по цифрам из JSON):
 - Шкала «Порода по крыльям» v.2.5 до 18 баллов: 17-18 Элита (родоначальница), 15-16 Репродуктор (вывод маток), 10-14 Селекция, 5-9 Пользовательная (на мёд), <5 Не пригодна (помесь или Бакфаст).
-- Крылья по 30-50 пчёлам честно показывают пару "матка + трутни облёта" (шире, чем ДНК по 1-3 пчёлам): двугорбые графики и расщепления часто указывают на пёстрый трутневый фон. Учитывай пересечение Карники/Итальянки/Карпатки/Степной (до 75-88%) и малые пробы (<25 крыльев). Не советуй слепо выбраковывать крепкие зимостойкие и здоровые местные семьи с 75-90% ради "идеальных 100% на бумаге" - всегда учитывай хозяйственные качества (зимовку, здоровье, медосбор, характер) и сохранение разнокровия на пасеке.
+- По 24-30 пчёлам (оптимум около 30 крыльев по методике А. Б. Карташёва и Н. И. Кривцова) оценивают семью в целом. Упоминай два пика или расслоение только если в issues этой семьи указано такое наблюдение или is_bimodal=true. Никогда не придумывай «два горба» сам. Учитывай пересечение Карники/Итальянки/Карпатки/Степной (до 75-88%) и малые пробы (менее 24 крыльев). Не советуй слепо выбраковывать крепкие зимостойкие и здоровые местные семьи с 75-90% ради "идеальных 100% на бумаге" - всегда учитывай хозяйственные качества (зимовку, здоровье, медосбор, характер) и сохранение разнокровия на пасеке.
 
 Строгие правила:
 - Только реальные названия семей и цифры из JSON, ничего не выдумывать.
@@ -130,7 +133,7 @@ SYSTEM_PROMPT_APIARY = """Ты - опытный пчеловод-селекци�
 (слабые семьи из данных и что с ними делать)
 
 ### Трутневый фон и неоднородные семьи
-(двугорбые/расщеплённые семьи, риск переопыления, малые пробы)
+(отмеченные в данных особенности семей и размер проб)
 
 ### План действий на сезон
 (3-5 конкретных шагов списком "- ")
@@ -143,6 +146,10 @@ SYSTEM_PROMPT_APIARY = """Ты - опытный пчеловод-селекци�
 
 class _LowQualityResponseError(RuntimeError):
     """Внутреннее исключение для переключения на резервную модель при браке ответа."""
+
+
+class _ColonyFactsResponseError(_LowQualityResponseError):
+    """В ответе указаны признаки, которых нет в промерах семьи."""
 
 
 def _format_breed_ru(breed_key: Any, short: bool = False) -> str:
@@ -644,6 +651,23 @@ def _collect_problem_wings_sample(
     return sample
 
 
+def _valid_dsa_values(res: Any) -> List[float]:
+    values = getattr(getattr(res, "dsa", None), "values", ())
+    return [v for v in values if v is not None and math.isfinite(v)] if values is not None else []
+
+
+def _dsa_counts(values: List[float], eval_breed: Optional[str]) -> dict:
+    from .constants import BREEDS
+
+    bounds = BREEDS.get(eval_breed, {}).get("DsA")
+    return {
+        "dsa_strict_neg_count": sum(1 for v in values if v < -1e-9),
+        "dsa_strict_zero_count": sum(1 for v in values if abs(v) <= 1e-9),
+        "dsa_strict_pos_count": sum(1 for v in values if v > 1e-9),
+        "dsa_in_breed_standard_count": sum(1 for v in values if bounds[0] <= v <= bounds[1]) if bounds else 0,
+    }
+
+
 def _sample_diagnostics(res: Any, comb_age: str = "") -> dict:
     return {
         "kausche_outliers": getattr(res, "kausche_outliers", None),
@@ -682,12 +706,20 @@ def build_colony_ai_payload(
     penalty_not_id = _safe_int(getattr(res, "penalty_not_id", 0))
 
     raw_ruttner = getattr(res, "ruttner", None) or {}
+    minus = _safe_int(raw_ruttner.get("minus", 0))
+    zero = _safe_int(raw_ruttner.get("zero", 0))
+    plus = _safe_int(raw_ruttner.get("plus", 0))
+    ruttner_total = minus + zero + plus
+    dsa_values_valid = _valid_dsa_values(res)
     ruttner = {
-        "minus": _safe_int(raw_ruttner.get("minus", 0)),
-        "zero": _safe_int(raw_ruttner.get("zero", 0)),
-        "plus": _safe_int(raw_ruttner.get("plus", 0)),
+        "minus": minus,
+        "zero_band": "околонулевая зона Руттнера (-0.5°..+0.5°), не точный 0°",
+        "zero": zero,
+        "plus": plus,
+        "total": ruttner_total,
+        "dsa_total_valid": len(dsa_values_valid),
         "pct_minus": round(_safe_float(raw_ruttner.get("pct_minus", 0.0)), 1),
-        "pct_zero": round(_safe_float(raw_ruttner.get("pct_zero", 0.0)), 1),
+        "pct_zero": round(100.0 * zero / ruttner_total, 1) if ruttner_total else 0.0,
         "pct_plus": round(_safe_float(raw_ruttner.get("pct_plus", 0.0)), 1),
     }
 
@@ -740,6 +772,7 @@ def build_colony_ai_payload(
         }
 
     return {
+        "kind": "colony",
         **_sample_diagnostics(
             res,
             comb_age or getattr(wings, "comb_age", "")
@@ -769,6 +802,7 @@ def build_colony_ai_payload(
         "alpatov_pct": round(_safe_float(getattr(res, "alpatov_pct", 0.0)), 1),
         "dsa": dsa_dict,
         "ruttner": ruttner,
+        **_dsa_counts(dsa_values_valid, eval_breed),
         "hi": hi_dict,
         "ci_integrity": str(getattr(res, "ci_integrity", "") or ""),
         "hi_integrity": str(getattr(res, "hi_integrity", "") or ""),
@@ -841,6 +875,7 @@ def build_apiary_ai_payload(
             "verdict": sanitize_ai_text(str(raw.get("verdict", raw.get("verdict_title", "")) or "")),
             "verdict_level": str(raw.get("verdict_level", "")),
             "issues": issues,
+            "is_bimodal": raw.get("is_bimodal") is True,
         }
         clean_items.append(item)
 
@@ -899,7 +934,7 @@ def build_apiary_ai_payload(
     small_samples = [
         {"name": it["name"], "wings": it["wings"]}
         for it in clean_items
-        if 0 < it["wings"] < 25
+        if 0 < it["wings"] < 24
     ]
 
     return {
@@ -1082,6 +1117,7 @@ def _compact_payload_for_prompt(payload: dict, kind: str) -> dict:
     """Убрать нулевой шум перед отправкой в ИИ, чтобы флагман отвечал быстрее без потери фактов."""
     if not isinstance(payload, dict) or kind == "apiary":
         return payload or {}
+    # Копируем в том числе нулевые счётчики DsA и пояснение ruttner.zero_band.
     out = dict(payload)
     if isinstance(out.get("breed_counts"), dict):
         out["breed_counts"] = {k: v for k, v in out["breed_counts"].items() if v}
@@ -1109,7 +1145,7 @@ def _build_user_prompt(payload: dict, kind: str) -> str:
         "Разбери результаты морфометрии крыльев этой пчелосемьи простым понятным "
         "русским языком строго по структуре из 5 разделов. Если в данных есть угол Кауше, "
         "размер крыла, возраст сота или предупреждение о качестве, объясни, что стоит перепроверить. "
-        "Если на графике два пика, предложи проверить состав пробы и облёт матки. Участие посторонних "
+        "Только при bimodality.is_bimodal=true предложи проверить состав пробы и облёт матки. Участие посторонних "
         "трутней на облетнике по одним крыльям подтвердить нельзя. Для Карники учитывай ориентир "
         "16-17 классов только при наличии данных о числе классов. Зимовку и медоносы опиши "
         "по справке о породе из данных.\n"
@@ -1203,6 +1239,9 @@ def _friendly_error_ru(exc: Exception) -> str:
             return "Сервис ИИ не успел ответить вовремя (таймаут). Попробуйте повторить запрос."
         return "Не удалось связаться с сервером ИИ. Проверьте интернет-соединение."
 
+    if isinstance(exc, _ColonyFactsResponseError):
+        return "Ответ ИИ расходится с промерами крыльев. Показан встроенный разбор по вашим данным."
+
     if isinstance(exc, _LowQualityResponseError):
         return "Не удалось получить полноценный ответ от ИИ-моделей. Попробуйте обновить чуть позже."
 
@@ -1210,6 +1249,46 @@ def _friendly_error_ru(exc: Exception) -> str:
     if "timed out" in msg_low or "timeout" in msg_low:
         return "Сервис ИИ не успел ответить вовремя (таймаут). Попробуйте повторить запрос."
     return "Не удалось получить ИИ-расшифровку. Встроенный офлайн-разбор уже готов ниже."
+
+
+def _validate_colony_ai_response(text: str, payload: dict) -> None:
+    if not isinstance(payload, dict) or payload.get("kind") != "colony":
+        return
+    data = payload.get("data", payload)
+    if not isinstance(data, dict):
+        return
+
+    zero_count = None
+    if data.get("target_breed", data.get("eval_breed")) == "Mellifera" and data.get("dsa_strict_pos_count") == 0:
+        zero_count = data.get("dsa_strict_zero_count", 0)
+    bimodality = data.get("bimodality")
+    no_peaks = isinstance(bimodality, dict) and bimodality.get("is_bimodal") is False
+    if zero_count is None and not no_peaks:
+        return
+
+    peak_phrases = r"два\s+горба|провал\s+в\s+середине"
+    phrases = rf"\b(?:нулевых\s+значений|{peak_phrases})\b"
+    absence = (
+        r"нет\b|отсутству\w*|не\s+(?:видн\w*|было|выявлен\w*|найден\w*|"
+        r"наблюда\w*|обнаружен\w*|подтвержд[ае]\w*|зафиксирован\w*)"
+    )
+    plain_text = re.sub(r'[*_`«»"„“”]', "", text.casefold())
+    for clause in re.split(r"[;\n]|(?<=[.!?])\s+", plain_text):
+        for match in re.finditer(phrases, clause):
+            before, after = clause[:match.start()], clause[match.end():]
+            if re.search(
+                rf"\b(?:{absence}|без|ни одного|отсутствие|около|вблизи|в зоне)"
+                r"\s+(?:(?:строго|точно|точных)\s+)?$",
+                before,
+            ) or re.match(rf"\s*(?:[:=-]\s*|и (?:{peak_phrases})\s+)?(?:{absence})\b", after):
+                continue
+            if match.group().startswith("нулевых"):
+                count = re.search(r"\b(\d+)\s*$", before) or re.match(r"\s*[:=-]\s*(\d+)\b", after)
+                contradiction = int(count[1]) != zero_count if count else zero_count == 0
+                if zero_count is not None and contradiction:
+                    raise _ColonyFactsResponseError("Число нулевых значений DsA расходится с промерами")
+            elif no_peaks:
+                raise _ColonyFactsResponseError("В ответе указаны два пика без подтверждения в промерах")
 
 
 def request_ai_interpretation(
@@ -1257,6 +1336,7 @@ def request_ai_interpretation(
                 msg_obj = getattr(response.choices[0], "message", None)
                 content = getattr(msg_obj, "content", "") or ""
             clean_text = sanitize_ai_text(str(content))
+            _validate_colony_ai_response(clean_text, payload)
             return {
                 "ok": True,
                 "text": clean_text,
@@ -1276,7 +1356,10 @@ def request_ai_interpretation(
                 "used_fallback": False,
                 "from_cache": False,
                 "offline": False,
-                "error_ru": f"Ошибка запроса: {_scrub_secret(str(exc), api_key)}",
+                "error_ru": (
+                    _friendly_error_ru(exc) if isinstance(exc, _ColonyFactsResponseError)
+                    else f"Ошибка запроса: {_scrub_secret(str(exc), api_key)}"
+                ),
             }
 
     eff_key = (api_key or "").strip()
@@ -1297,7 +1380,12 @@ def request_ai_interpretation(
     if not force_refresh:
         cached = _cache_get(cache_key, eff_base_url, eff_fallback if eff_fallback != eff_primary else "")
         if cached is not None:
-            return cached
+            try:
+                _validate_colony_ai_response(cached["text"], payload)
+            except _ColonyFactsResponseError:
+                pass
+            else:
+                return cached
 
     if not has_internet_connection(eff_base_url, timeout=2.0):
         return {
@@ -1325,6 +1413,7 @@ def request_ai_interpretation(
             timeout=timeout_primary,
             force_refresh=force_refresh,
         )
+        _validate_colony_ai_response(text, payload)
         result = {
             "ok": True,
             "text": _scrub_secret(text, eff_key),
@@ -1353,6 +1442,7 @@ def request_ai_interpretation(
                 timeout=timeout_fallback,
                 force_refresh=force_refresh,
             )
+            _validate_colony_ai_response(text, payload)
             result = {
                 "ok": True,
                 "text": _scrub_secret(text, eff_key),
@@ -1401,7 +1491,7 @@ def _describe_dsa_plain(dsa_mean: float) -> str:
     if dsa_mean < -1.0:
         return "устойчивый минус - компас чётко смотрит на север (Среднерусская порода)"
     if dsa_mean <= 0.8:
-        return "около нуля - пограничная зона (типично для Кавказской или помесных пчёл)"
+        return "средний угол близок к нулю. Для оценки породы учитывают также CI и HI"
     if dsa_mean <= 3.0:
         return "умеренный плюс - южное направление (Карника, Итальянка, Карпатка или Степная)"
     return "уверенный плюс - ярко выраженная южная группа (Карника, Карпатка, Итальянка)"
@@ -1436,7 +1526,7 @@ def _sample_notes_html(res: Any, comb_age: str) -> str:
         summary = peaks.get("summary_ru")
         if summary:
             notes.append(str(summary))
-        if peaks.get("is_bimodal") or peaks.get("two_peaks"):
+        if peaks.get("is_bimodal") is True:
             notes.append("На графике два пика. Проверьте, все ли крылья взяты из одной семьи. "
                          "Уточните, могли ли чужие трутни попасть на облетник.")
         if peaks and getattr(res, "eval_breed", None) == "Carnica":
@@ -1480,7 +1570,8 @@ def build_offline_human_explanation(
         return (
             "<div style='background:#f8f9fa; border:1px solid #dee2e6; border-radius:6px; padding:10px;'>"
             "<p style='margin:0;'><b>Пока недостаточно данных для расшифровки.</b> "
-            "Откройте скан крыльев и убедитесь, что в таблице включены размеченные крылья.</p>"
+            "Откройте скан и включите размеченные крылья в таблице. Если начинаете новую пробу, "
+            "соберите 30 крыльев из одного улья (минимум 24 по Н. И. Кривцову, 1995).</p>"
             "</div>"
         )
 
@@ -1514,9 +1605,32 @@ def build_offline_human_explanation(
 
     dsa_mean = _safe_float(getattr(dsa_stats, "mean", 0.0))
     ruttner = getattr(res, "ruttner", None) or {}
-    pct_minus = _safe_float(ruttner.get("pct_minus", 0.0))
-    pct_zero = _safe_float(ruttner.get("pct_zero", 0.0))
-    pct_plus = _safe_float(ruttner.get("pct_plus", 0.0))
+    zero_band_count = _safe_int(ruttner.get("zero", 0))
+    below = _safe_int(ruttner.get("minus", 0))
+    above = _safe_int(ruttner.get("plus", 0))
+    ruttner_total = below + zero_band_count + above
+    dsa_values_valid = _valid_dsa_values(res)
+    dsa_total_valid = len(dsa_values_valid)
+    dsa_counts = _dsa_counts(dsa_values_valid, eval_breed)
+    dsa_description = _describe_dsa_plain(dsa_mean)
+    if dsa_total_valid and eval_breed == "Mellifera" and dsa_counts["dsa_strict_pos_count"] == 0:
+        negative = dsa_counts["dsa_strict_neg_count"]
+        zeros = dsa_counts["dsa_strict_zero_count"]
+        in_standard = dsa_counts["dsa_in_breed_standard_count"]
+        if negative == total and in_standard == total:
+            dsa_description = "Все крылья отрицательные (&lt;= 0°, в пределах стандарта Среднерусской)"
+        elif negative or zeros:
+            dsa_description = f"В пределах стандарта Среднерусской по DsA {in_standard} из {dsa_total_valid} ({100 * in_standard / dsa_total_valid:.1f}%)"
+            if zeros:
+                dsa_description += f". Равны нулю с допуском 1e-9: {zeros} из {dsa_total_valid} ({100 * zeros / dsa_total_valid:.1f}%)"
+
+    ruttner_description = "Для распределения по Руттнеру нет корректных промеров DsA."
+    if ruttner_total:
+        ruttner_description = (
+            f"По Руттнеру ниже -0.5°: {below} из {ruttner_total} ({100 * below / ruttner_total:.1f}%); "
+            f"в околонулевой зоне (-0.5..+0.5°): {zero_band_count} из {ruttner_total} ({100 * zero_band_count / ruttner_total:.1f}%); "
+            f"выше +0.5°: {above} из {ruttner_total} ({100 * above / ruttner_total:.1f}%)."
+        )
 
     hi_mean = _safe_float(getattr(hi_stats, "mean", 0.0))
     hi_cv = _safe_float(getattr(hi_stats, "cv", 0.0))
@@ -1589,13 +1703,19 @@ def build_offline_human_explanation(
     )
 
     small_sample_html = ""
-    if valid < 25:
+    if valid < 24:
         small_sample_html = (
             "<p style='margin:6px 0; padding:6px 8px; background:#fff9db; border-left:3px solid #f08c00;'>"
-            f"<b>Важно про размер пробы:</b> сейчас в расчёте только {_plural_ru(valid, 'крыло', 'крыла', 'крыльев')} "
-            "(норма для уверенного вывода - от 30 крыльев). Результат пока предварительный: можно добрать крылья "
-            "из этого улья и объединить сканы галочкой <b>«Объединить в 1 семью»</b>."
+            f"<b>Важно про размер пробы:</b> в расчёте {_plural_ru(valid, 'крыло', 'крыла', 'крыльев')} "
+            f"({valid / 30:.0%} от 30 крыльев, рекомендуемых методикой). "
+            "Проба меньше минимума в 24 крыла по Н. И. Кривцову (1995). Результат предварительный."
             "</p>"
+        )
+    elif valid < 30:
+        small_sample_html = (
+            f"<p>В расчёте {_plural_ru(valid, 'крыло', 'крыла', 'крыльев')}. Проба уже статистически достаточна "
+            "(минимум 24 по Н. И. Кривцову, 1995). При желании можно добрать до 30 крыльев "
+            "по методике А. Б. Карташёва.</p>"
         )
 
     # -------------------------------------------------------------------------
@@ -1760,9 +1880,7 @@ def build_offline_human_explanation(
         "это пропорция жилок в ячейке крыла (обратна классическому «% Алпатова»: чем выше CI, тем меньше %). "
         f"У этой семьи - {_describe_ci_plain(ci_mean)}.</li>"
         f"<li style='margin:3px 0;'><b>DsA (дискоидальное смещение) = {dsa_mean:+.2f}°</b> "
-        f"(по Руттнеру: минус {pct_minus:.0f}%, ноль {pct_zero:.0f}%, плюс {pct_plus:.0f}%): "
-        "главный «компас Север/Юг» крыла (минус = Среднерусская, около 0° = Кавказская, плюс = Карника/Карпатка/Итальянка). "
-        f"Здесь - {_describe_dsa_plain(dsa_mean)}.</li>"
+        f"{ruttner_description} {dsa_description}.</li>"
         f"<li style='margin:3px 0;'><b>HI (гантельный индекс) = {hi_mean:.3f}</b> "
         f"(разброс Kvar {hi_cv:.1f}%): "
         "строгий «контрольный замок» скрытых примесей с главным порогом <b>0.923</b>. "
@@ -1775,10 +1893,11 @@ def build_offline_human_explanation(
     # Блок 4: Что делать на пасеке дальше
     # -------------------------------------------------------------------------
     actions: List[str] = []
-    if valid < 25:
+    if valid < 24:
+        additional = _plural_ru(30 - valid, "крыло", "крыла", "крыльев")
         actions.append(
-            f"Добрать ещё {max(5, 30 - valid)}-20 крыльев из этого улья и объединить сканы галочкой "
-            "<b>«Объединить в 1 семью»</b>, чтобы оценка стала статистически надёжной."
+            f"Добрать ещё {additional} из этого улья и объединить сканы галочкой "
+            "<b>«Объединить в 1 семью»</b>, чтобы в пробе стало 30 крыльев."
         )
     if wings_out and len(wings_out) <= 8:
         nums_str = ", ".join(f"№{n}" for n in wings_out[:6])
@@ -1831,7 +1950,7 @@ def build_offline_human_explanation(
     practice_note_html = (
         "<p style='margin:10px 0 2px 0; padding:7px 9px; background:#f0f7ff; "
         "border-left:3px solid #228be6; line-height:1.42; color:#1e3a5f;'>"
-        "<b>Важно помнить на пасеке:</b> крылья по 30-50 пчёлам честно показывают облик всей семьи - "
+        "<b>Важно помнить на пасеке:</b> по 24-30 пчёлам (оптимум около 30 крыльев по методике А. Б. Карташёва и Н. И. Кривцова, 1995) оценивают семью в целом - "
         "пару «матка + все трутни облёта» (в отличие от анализа ДНК по 1-3 пчёлам, который может случайно "
         "попасть на одного удачного или неудачного трутня). При этом крылья оценивают внешний облик (экстерьер), "
         "а не хозяйственные качества. Не спешите менять матку в хорошей зимостойкой, здоровой и медовой местной семье "

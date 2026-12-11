@@ -1141,7 +1141,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         rutt = res.ruttner
         rutt_html = (
             f"в минус (как у Среднерусской, <b>-</b>): <b>{rutt.get('minus', 0)}</b> ({rutt.get('pct_minus', 0.0):.0f}%) / "
-            f"в ноль (<b>0</b>): <b>{rutt.get('zero', 0)}</b> ({rutt.get('pct_zero', 0.0):.0f}%) / "
+            f"около 0° (-0.5..+0.5°): <b>{rutt.get('zero', 0)}</b> ({rutt.get('pct_zero', 0.0):.0f}%) / "
             f"в плюс (как у Карники/Карпатки, <b>+</b>): <b>{rutt.get('plus', 0)}</b> ({rutt.get('pct_plus', 0.0):.0f}%)"
         )
 
@@ -1380,6 +1380,7 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self.mating_mode = "purebred"
         self.target_breed = "auto"
+        self._single_family = False
         self._init_ai_state(kind="apiary", button_default_text="🔄 Разбор пасеки с ИИ")
         self._setup_ui()
 
@@ -1400,11 +1401,13 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         header_row1.addStretch()
 
         self._build_ai_toolbar_controls()
+        self.btn_ai_refresh = self._gpt_button
         header_row1.addWidget(self.btn_copy)
         header.addLayout(header_row1)
 
         header_row2 = QHBoxLayout()
         header_row2.setSpacing(8)
+        self.lbl_ai_status.setWordWrap(True)
         header_row2.addWidget(self.lbl_ai_status)
         header_row2.addStretch()
         header_row2.addWidget(self._gpt_button)
@@ -1428,7 +1431,23 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         )
         layout.addWidget(self.text_edit)
 
+    def _sync_ai_controls(self):
+        _AutoAIMixin._sync_ai_controls(self)
+        if self._single_family:
+            self.btn_ai_refresh.setEnabled(False)
+            self.btn_ai_refresh.setToolTip("Доступно при открытии 2 и более семей")
+            self._set_ai_status("off")
+            self.lbl_ai_status.setText(
+                "ИИ пасеки: открыта 1 семья (используйте вкладку «🐝 Интерпретация»)"
+            )
+            self.lbl_ai_status.setToolTip("Доступно при открытии 2 и более семей")
+        else:
+            self.btn_ai_refresh.setToolTip(
+                "Запустить или обновить подробную расшифровку от ИИ-эксперта"
+            )
+
     def set_message(self, msg: str):
+        self._single_family = False
         self._cancel_active_request()
         self._last_payload = None
         self._base_html = ""
@@ -1495,7 +1514,10 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 continue
             issues = []
             if res.total >= MIN_FAMILY_WINGS:
-                issues += [f"CI: {p}" for p in self._detect_shape(res.ci.values)]
+                if bool((res.bimodality or {}).get("is_bimodal")):
+                    issues.append(
+                        f"CI: {(res.bimodality or {}).get('summary_ru') or 'два пика распределения CI'}"
+                    )
                 issues += [f"DsA: {p}" for p in self._detect_shape(res.dsa.values, min_gap=2.0)]
                 issues += [f"HI: {p}" for p in self._detect_shape(res.hi.values, min_gap=0.06)]
             summaries.append(
@@ -1523,6 +1545,7 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             self.set_message("Нет данных для интерпретации.")
             return
 
+        self._single_family = len(summaries) == 1
         self._cancel_active_request()
         self._llm_html = ""
         self._last_llm_text = ""
@@ -1536,8 +1559,20 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         incomplete = [s for s in summaries if s["wings"] < MIN_FAMILY_WINGS]
         best = [s for s in evaluated if s["score"] >= 12 and s["verdict_level"] != "bad"][:3]
         weak = [s for s in evaluated if s["score"] < 10]
+        incomplete_hint = (
+            "Соберите 24-30 крыльев (минимум 24 по Н. И. Кривцову)"
+        )
         for sample in incomplete:
-            sample["verdict"] = f"Мало крыльев для оценки семьи ({sample['wings']} шт.). Соберите 20-30 крыльев."
+            if not self._single_family:
+                sample["verdict"] = (
+                    f"Мало крыльев для оценки семьи ({sample['wings']} шт.). {incomplete_hint}."
+                )
+        for sample in evaluated:
+            if sample["wings"] < 24:
+                sample["verdict"] += (
+                    ". Проба предварительная: меньше 24 крыльев. "
+                    "Желательно добрать до 24-30 крыльев (минимум 24 по Н. И. Кривцову)."
+                )
 
         total_wings = sum(int(s.get("wings", 0)) for s in summaries)
         elite_cnt = sum(1 for s in evaluated if s["score"] >= 15)
@@ -1552,6 +1587,24 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 f"крыльев: {s.get('wings', 0)}, CI {s['ci']:.3f}, DsA {s['dsa']:+.2f}°, HI {s['hi']:.3f}, "
                 f"в стандарте {s['id_pct']:.1f}%, график: {html.escape(probs)}"
             )
+
+        if self._single_family:
+            self._last_payload = None
+            self._base_html = (
+                '<table width="100%" cellspacing="0" cellpadding="0" '
+                'style="background-color:#e7f5ff; border:1px solid #74c0fc;">'
+                '<tr><td style="padding:10px 12px; color:#1864ab;">'
+                '<b>Сейчас открыта 1 семья - вкладка «Общая интерпретация» '
+                'сравнивает несколько семей (от 2 и более).</b> '
+                'Подробный разбор этой семьи смотрите во вкладке «🐝 Интерпретация»; '
+                'общий ИИ пасеки отключён.</td></tr></table>'
+                f'<p>{fmt_item(summaries[0])}</p>'
+            )
+            if incomplete:
+                self._base_html += f"<p>{incomplete_hint}.</p>"
+            self._apply_html(preserve_scroll=False)
+            self._sync_ai_controls()
+            return
 
         mode_caption = (
             " | <b>Шкала п.6:</b> 5 б. от 90%"

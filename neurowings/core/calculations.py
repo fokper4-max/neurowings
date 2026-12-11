@@ -545,7 +545,9 @@ KARTASHOV_HI_BOUNDS: Tuple[float, ...] = (
 )
 
 
-def _find_ruttner_ci_peaks(counts: List[int]) -> Tuple[List[Dict[str, object]], float]:
+def _find_ruttner_ci_peaks(
+    counts: List[int], eval_breed: Optional[str] = None
+) -> Tuple[List[Dict[str, object]], float]:
     padded = [0, *counts, 0]
     neighborhoods = list(zip(padded, padded[1:], padded[2:]))
     local_counts = [left + center + right for left, center, right in neighborhoods]
@@ -559,16 +561,31 @@ def _find_ruttner_ci_peaks(counts: List[int]) -> Tuple[List[Dict[str, object]], 
         and (index == len(smoothed) - 1 or height >= smoothed[index + 1])
     ]
 
+    breed_peak_classes = set()
+    if eval_breed in BREEDS:
+        ci_lo, ci_hi = BREEDS[eval_breed]["CI"]
+        breed_peak_classes = {
+            index for index in candidates
+            if KARTASHOV_CI_BOUNDS[index] <= ci_hi
+            and (eval_breed == "Mellifera" or ci_lo <= KARTASHOV_CI_BOUNDS[index])
+        }
+
+    neighbors = set(zip(candidates, candidates[1:]))
     best_pair = None
-    best_score = (0.0, 0.0)
+    best_score = (False, 0.0, 0.0)
     for left, right in combinations(candidates, 2):
         if right - left < 3:
+            continue
+        if left in breed_peak_classes and right in breed_peak_classes:
             continue
         smaller_peak = min(smoothed[left], smoothed[right])
         valley = min(smoothed[left + 1:right])
         if valley > 0.55 * smaller_peak:
             continue
-        score = (smoothed[left] + smoothed[right], 1.0 - valley / smaller_peak)
+        # При сравнении с породой сначала ищем границу между соседними пиками.
+        # Два крайних пика с третьим между ними описывают уже несколько спадов.
+        adjacent = bool(breed_peak_classes) and (left, right) in neighbors
+        score = (adjacent, smoothed[left] + smoothed[right], 1.0 - valley / smaller_peak)
         if score > best_score:
             best_pair = (left, right)
             best_score = score
@@ -583,13 +600,23 @@ def _find_ruttner_ci_peaks(counts: List[int]) -> Tuple[List[Dict[str, object]], 
         }
         for index in best_pair
     ]
-    return peaks, round(100.0 * best_score[1], 1)
+    return peaks, round(100.0 * best_score[2], 1)
 
 
 def analyze_ruttner_ci_distribution(
     ci_values: List[float], eval_breed: Optional[str] = None
 ) -> Dict[str, object]:
-    """Разложить кубитальный индекс по классам Руттнера и найти два пика."""
+    """Разложить CI по классам Руттнера и отметить пики с учётом выбранной породы.
+
+    >>> ci = [1.40] * 7 + [1.73] * 16
+    >>> analyze_ruttner_ci_distribution(ci, "Mellifera")["is_bimodal"]
+    False
+    >>> analyze_ruttner_ci_distribution(ci)["is_bimodal"]
+    True
+    >>> ci = [1.40] * 11 + [1.73] * 10 + [2.75] * 6
+    >>> [p["ci_bound"] for p in analyze_ruttner_ci_distribution(ci, "Mellifera")["peaks"]]
+    [1.73, 2.75]
+    """
     clean = []
     for value in ci_values:
         try:
@@ -609,7 +636,7 @@ def analyze_ruttner_ci_distribution(
     carnica_border_warning = bool(
         eval_breed == "Carnica" and n >= 10 and (border_16_17_pct + le_200_pct) > 15.0
     )
-    peaks, valley_depth_pct = _find_ruttner_ci_peaks(counts) if n >= 15 else ([], 0.0)
+    peaks, valley_depth_pct = _find_ruttner_ci_peaks(counts, eval_breed=eval_breed) if n >= 15 else ([], 0.0)
 
     messages = []
     if peaks:

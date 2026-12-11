@@ -5,7 +5,7 @@
 ; Настройки
 
 !define PRODUCT_NAME "НейроКрылья"
-!define PRODUCT_VERSION "2.8.0"
+!define PRODUCT_VERSION "2.8.1"
 !define PRODUCT_PUBLISHER "Команда НейроКрылья"
 !define PRODUCT_WEB_SITE "https://github.com/fokper4-max/neurowings"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"

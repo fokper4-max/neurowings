@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 """Utilities for checking, downloading, rolling back, and applying desktop updates."""
 
+from base64 import b64encode
 from functools import cmp_to_key
 import hashlib
 import json
+import ntpath
 import os
 import re
 import ssl
@@ -885,11 +887,28 @@ def _is_directory_writable(target_dir: Path) -> bool:
     return True
 
 
+def resolve_updated_exe_path(current_exe: Path, new_version: str) -> Path:
+    """Choose a new filename only for a versioned NeuroWings EXE."""
+    current_exe = Path(current_exe)
+    clean_ver = re.sub(r"\s+", "", str(new_version or "")).lstrip("vV")
+    if clean_ver and re.fullmatch(
+        r"NeuroWings[-_ ]v?\d+(?:\.\d+){1,3}\.exe", current_exe.name, re.IGNORECASE,
+    ):
+        return current_exe.with_name(f"NeuroWings-{clean_ver}.exe")
+    return current_exe
+
+
+def _powershell_path(path: str) -> str:
+    encoded = b64encode(path.encode("utf-8")).decode("ascii")
+    return f"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}'))"
+
+
 def create_windows_update_script(
     source_exe: Path,
     target_exe: Path,
     pid_to_wait: int,
     parent_pid_to_wait: int = 0,
+    old_exe_to_remove: Optional[Path] = None,
 ) -> Path:
     """Create a PowerShell script that waits for Python and PyInstaller OneFile parent bootloader to exit, replaces the EXE, and restarts the app cleanly."""
     script_dir = Path(tempfile.gettempdir()) / "neurowings-updater"
@@ -898,14 +917,19 @@ def create_windows_update_script(
 
     pid_val = int(pid_to_wait or 0)
     parent_pid_val = int(parent_pid_to_wait or 0)
-    source = str(source_exe).replace("'", "''")
-    target = str(target_exe).replace("'", "''")
+    old_exe = str(old_exe_to_remove or "")
+    remove_old_exe = bool(old_exe) and (
+        ntpath.normcase(ntpath.normpath(old_exe))
+        != ntpath.normcase(ntpath.normpath(str(target_exe)))
+    )
 
     script = f"""$ErrorActionPreference = 'Stop'
 $pidToWait = {pid_val}
 $parentPidToWait = {parent_pid_val}
-$source = '{source}'
-$target = '{target}'
+$source = {_powershell_path(str(source_exe))}
+$target = {_powershell_path(str(target_exe))}
+$oldExe = {_powershell_path(old_exe)}
+$removeOldExe = ${str(remove_old_exe).lower()}
 $targetDir = Split-Path -Parent $target
 if (-not $targetDir) {{ $targetDir = (Get-Location).Path }}
 $logFile = Join-Path $PSScriptRoot 'updater.log'
@@ -917,6 +941,7 @@ function Write-UpdaterLog($msg) {{
 
 Write-UpdaterLog "=== Updater started ==="
 Write-UpdaterLog "source=$source | target=$target | pidToWait=$pidToWait | parentPidToWait=$parentPidToWait"
+if ($removeOldExe) {{ Write-UpdaterLog "oldExe=$oldExe" }}
 
 if ($pidToWait -gt 0) {{
     Write-UpdaterLog "Waiting for PID $pidToWait to exit (up to 60s)"
@@ -945,11 +970,12 @@ if ($parentPidToWait -gt 0 -and $parentPidToWait -ne $pidToWait) {{
         }} catch {{}}
     }}
 
-    $normTarget = $target.Trim().TrimEnd('\\').ToLowerInvariant()
-    $normParent = if ($parentExe) {{ $parentExe.Trim().TrimEnd('\\').ToLowerInvariant() }} else {{ '' }}
+    $expectedParentExe = if ($oldExe) {{ $oldExe }} else {{ $target }}
+    $normExpectedParent = [System.IO.Path]::GetFullPath($expectedParentExe)
+    $normParent = if ($parentExe) {{ [System.IO.Path]::GetFullPath($parentExe) }} else {{ '' }}
     Write-UpdaterLog "Parent PID $parentPidToWait ExecutablePath='$parentExe'"
 
-    if ($normParent -and ($normParent -eq $normTarget)) {{
+    if ($normParent -and ($normParent -eq $normExpectedParent)) {{
         Write-UpdaterLog "Waiting for PyInstaller OneFile parent bootloader PID $parentPidToWait to exit (up to 60s)"
         for ($j = 0; $j -lt 120; $j++) {{
             if (-not (Get-Process -Id $parentPidToWait -ErrorAction SilentlyContinue)) {{
@@ -963,7 +989,7 @@ if ($parentPidToWait -gt 0 -and $parentPidToWait -ne $pidToWait) {{
             Write-UpdaterLog "Parent bootloader PID $parentPidToWait exited"
         }}
     }} else {{
-        Write-UpdaterLog "Parent PID $parentPidToWait does not match target EXE, skipping parent wait"
+        Write-UpdaterLog "Parent PID $parentPidToWait does not match expected EXE, skipping parent wait"
     }}
 }}
 
@@ -971,17 +997,55 @@ if ($parentPidToWait -gt 0 -and $parentPidToWait -ne $pidToWait) {{
 Start-Sleep -Milliseconds 1200
 
 $backup = "$target.previous"
+if ((Test-Path -LiteralPath $target -PathType Container) -or
+    (Test-Path -LiteralPath $backup -PathType Container)) {{
+    Write-UpdaterLog "ERROR: The target or backup path points to a directory."
+    exit 1
+}}
+$targetExisted = Test-Path -LiteralPath $target
+$backupOrigin = if ($targetExisted) {{ $target }} elseif ($removeOldExe) {{ $oldExe }}
 $backedUp = $false
+$copyAttempted = $false
 $replaced = $false
 $lastErr = $null
 
+function Restore-PreviousExe {{
+    if (-not $copyAttempted) {{ return }}
+    if ($backedUp) {{
+        try {{
+            if (-not (Test-Path -LiteralPath $backup -PathType Leaf)) {{
+                throw "Backup file not found: $backup"
+            }}
+            if ($targetExisted) {{
+                Copy-Item -LiteralPath $backup -Destination $target -Force
+            }} else {{
+                Copy-Item -LiteralPath $backup -Destination $oldExe -Force
+            }}
+            Write-UpdaterLog "Restored $backupOrigin from $backup"
+        }} catch {{
+            Write-UpdaterLog "ERROR: Could not restore $backupOrigin from backup: $($_.Exception.Message)"
+        }}
+    }}
+    if (-not $targetExisted) {{
+        try {{
+            if (Test-Path -LiteralPath $target) {{
+                Remove-Item -LiteralPath $target -Force
+                Write-UpdaterLog "Removed unsuccessful update $target"
+            }}
+        }} catch {{
+            Write-UpdaterLog "ERROR: Could not remove $target after failure: $($_.Exception.Message)"
+        }}
+    }}
+}}
+
 for ($attempt = 1; $attempt -le 40; $attempt++) {{
     try {{
-        if (-not $backedUp -and (Test-Path -LiteralPath $target)) {{
-            Copy-Item -LiteralPath $target -Destination $backup -Force
+        if (-not $backedUp -and $backupOrigin -and (Test-Path -LiteralPath $backupOrigin -PathType Leaf)) {{
+            Copy-Item -LiteralPath $backupOrigin -Destination $backup -Force
             $backedUp = $true
             Write-UpdaterLog "Backup saved to $backup on attempt $attempt"
         }}
+        $copyAttempted = $true
         Copy-Item -LiteralPath $source -Destination $target -Force
         $replaced = $true
         Write-UpdaterLog "Successfully replaced $target on attempt $attempt"
@@ -995,9 +1059,7 @@ for ($attempt = 1; $attempt -le 40; $attempt++) {{
 
 if (-not $replaced) {{
     Write-UpdaterLog "FATAL: Could not replace $target after 40 attempts: $lastErr"
-    if ($backedUp -and (Test-Path -LiteralPath $backup)) {{
-        Copy-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
-    }}
+    Restore-PreviousExe
     try {{
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [System.Windows.Forms.MessageBox]::Show(
@@ -1078,16 +1140,36 @@ for ($startAttempt = 1; $startAttempt -le 5; $startAttempt++) {{
 }}
 
 if ($started) {{
-    Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
-    Write-UpdaterLog "Removed source file $source. Update completed successfully."
+    if ($removeOldExe) {{
+        foreach ($obsoleteExe in @($source, $oldExe)) {{
+            if ([System.IO.Path]::GetFullPath($obsoleteExe) -eq [System.IO.Path]::GetFullPath($target)) {{ continue }}
+            for ($removeAttempt = 1; $removeAttempt -le 5; $removeAttempt++) {{
+                Remove-Item -LiteralPath $obsoleteExe -Force -ErrorAction SilentlyContinue
+                $stillExists = Test-Path -LiteralPath $obsoleteExe -ErrorAction SilentlyContinue -ErrorVariable pathCheckError
+                if (-not $stillExists -and -not $pathCheckError) {{
+                    Write-UpdaterLog "Removed $obsoleteExe on attempt $removeAttempt"
+                    break
+                }}
+                if ($removeAttempt -lt 5) {{ Start-Sleep -Milliseconds 400 }}
+            }}
+            if ($removeAttempt -gt 5) {{
+                Write-UpdaterLog "WARNING: Could not remove $obsoleteExe after 5 attempts"
+            }}
+        }}
+        Write-UpdaterLog "Update completed successfully."
+    }} elseif ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($target)) {{
+        Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
+        Write-UpdaterLog "Removed source file $source. Update completed successfully."
+    }}
     exit 0
 }}
 
 Write-UpdaterLog "FATAL: Could not launch $target after 5 attempts: $startErr"
+Restore-PreviousExe
 try {{
     Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
     [System.Windows.Forms.MessageBox]::Show(
-        "Обновление установлено, но не удалось автоматически запустить программу.`n`nЗапустите файл вручную:`n$target",
+        "Не удалось запустить новую версию. Скачанный файл сохранён:`n$source`n`nПроверьте прежний файл программы. Подробности в журнале:`n$logFile",
         "Обновление НейроКрылья",
         [System.Windows.Forms.MessageBoxButtons]::OK,
         [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -1131,9 +1213,17 @@ def launch_windows_update_script(script_path: Path, target_exe: Optional[Path] =
         except OSError:
             pass
 
-    escaped_script = str(script_path).replace("'", "''").replace('"', '\\"')
-    arg_list = f'-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "{escaped_script}"'
-    command = f"Start-Process -Verb RunAs -FilePath 'powershell.exe' -ArgumentList '{arg_list}'"
+    script_name = str(script_path)
+    if re.fullmatch(r"[A-Za-z0-9 _./:\\-]+", script_name):
+        file_arg = f"""'-File "{script_name}"'"""
+    else:
+        script_command = f"& ({_powershell_path(script_name)}); exit $LASTEXITCODE"
+        encoded_command = b64encode(script_command.encode("utf-16-le")).decode("ascii")
+        file_arg = f"'-EncodedCommand {encoded_command}'"
+    command = (
+        "Start-Process -Verb RunAs -FilePath 'powershell.exe' -ArgumentList "
+        f"('-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass ' + {file_arg})"
+    )
     subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
         env=clean_env,

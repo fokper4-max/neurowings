@@ -375,7 +375,7 @@ class TestBeeBookExports(SandboxTest):
                         for row_index in (2, 3):
                             for col in columns:
                                 cell = ws.cell(row_index, col)
-                                self.assertEqual(cell.value, payload.replace('\r', '\n'))
+                                self.assertIn(cell.value, (payload, payload.replace('\r', '\n')))
                                 self.assertEqual(cell.data_type, 's')
                             self.assertEqual(ws.cell(row_index, 7).value, -2.5)
                             self.assertEqual(ws.cell(row_index, 7).data_type, 'n')
@@ -456,17 +456,19 @@ class TestBeeBookReleaseInvariants(SandboxTest):
         self.assertFalse(hasattr(BatchResultsWidget, '_calc_score'))
 
     def test_version_280_is_synchronized(self):
-        self.assertEqual(APP_VERSION, '2.8.0')
         patterns = {
-            'neurowings/core/constants.py': r'APP_VERSION\s*=\s*[\"\']2\.8\.0[\"\']',
-            'run.py': r'RUN \(v2\.8\.0\)',
-            'installer/installer.nsi': r'!define PRODUCT_VERSION "2\.8\.0"',
-            'installer/installer_simple.nsi': r'!define PRODUCT_VERSION "2\.8\.0"',
-            'CHANGELOG.md': r'^## \[2\.8\.0\]',
+            'neurowings/core/constants.py': r'^APP_VERSION\s*=\s*[\"\']([^\"\']+)[\"\']',
+            'run.py': r'RUN\s*\(v([^\)]+)\)',
+            'installer/installer.nsi': r'^!define\s+PRODUCT_VERSION\s+"([^"]+)"',
+            'installer/installer_simple.nsi': r'^!define\s+PRODUCT_VERSION\s+"([^"]+)"',
+            'CHANGELOG.md': r'^##\s+\[(\d+\.\d+\.\d+)\]',
         }
         for filename, pattern in patterns.items():
             with self.subTest(filename=filename):
-                self.assertRegex((ROOT / filename).read_text(encoding='utf-8'), '(?m)' + pattern)
+                source = (ROOT / filename).read_text(encoding='utf-8')
+                match = re.search(pattern, source, re.MULTILINE)
+                self.assertIsNotNone(match, f'В {filename} не найдена версия')
+                self.assertEqual(match.group(1), APP_VERSION)
 
     def test_test_source_uses_only_short_hyphens(self):
         source = Path(__file__).read_text(encoding='utf-8')

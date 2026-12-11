@@ -560,7 +560,7 @@ class BatchResultsWidget(QWidget):
         for col, text in enumerate(values):
             item = QTableWidgetItem(text)
             if col == 8 and data.get("suitability") == _INCOMPLETE_SAMPLE:
-                item.setToolTip(f"Мало крыльев для оценки семьи ({data['total']} шт.). Соберите 20-30 крыльев.")
+                item.setToolTip(f"Мало крыльев для оценки семьи ({data['total']} шт.). Соберите 24-30 крыльев.")
             elif col == 8 and data.get("verdict"):
                 item.setToolTip(data["verdict"])
             item.setBackground(bg_color)
