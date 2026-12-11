@@ -1214,7 +1214,7 @@ def launch_windows_update_script(script_path: Path, target_exe: Optional[Path] =
             pass
 
     script_name = str(script_path)
-    if re.fullmatch(r"[A-Za-z0-9 _./:\\-]+", script_name):
+    if re.fullmatch(r"[A-Za-z0-9 _.~/:\\-]+", script_name):
         file_arg = f"""'-File "{script_name}"'"""
     else:
         script_command = f"& ({_powershell_path(script_name)}); exit $LASTEXITCODE"

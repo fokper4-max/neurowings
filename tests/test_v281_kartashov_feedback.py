@@ -117,6 +117,26 @@ class TestVersionedExeUpdate(IsolatedFeedbackTest):
                 for name, path in paths.items():
                     self.assert_script_path(script, name, path)
 
+    def test_launch_update_script_uses_file_for_tilde_and_encoded_for_smart_apostrophe(self):
+        from unittest.mock import patch
+
+        paths = (
+            (r'C:\Users\RUNNER~1\dir with spaces\apply update.ps1', '-File "', True),
+            (r'C:\Users\O’Connor\apply update.ps1', '-EncodedCommand ', False),
+        )
+        for raw_path, expected, is_file in paths:
+            with self.subTest(path=raw_path):
+                with patch.object(update_manager, '_is_directory_writable', return_value=False), \
+                     patch.object(update_manager.subprocess, 'run') as mock_run:
+                    update_manager.launch_windows_update_script(Path(raw_path), Path('C:/target/app.exe'))
+                command = ' '.join(str(part) for part in mock_run.call_args.args[0])
+                self.assertIn(expected, command)
+                if is_file:
+                    self.assertIn(raw_path, command)
+                    self.assertNotIn('-EncodedCommand', command)
+                else:
+                    self.assertNotIn('-File "', command)
+
     def test_failed_launch_restores_target_from_backup(self):
         with patch.object(update_manager.tempfile, 'gettempdir', return_value=str(self.home)):
             script_path = update_manager.create_windows_update_script(
