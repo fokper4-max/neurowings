@@ -836,18 +836,27 @@ class Regression(unittest.TestCase):
    tps_text_after_disable = tps_p.read_text(encoding="cp1251")
    self.assertIn("LM=8", tps_text_after_disable)
 
-   # 3. Проверка авто-лечения старых битых .tps с дробными координатами и ID=1 (кейс Б.rar Руслана / Макрос3 Excel в. 2.5)
+   # 3. Проверка Zero Silent Overwrite для старых .tps с дробными координатами и ID=1 (файл на диске НЕ меняется при открытии!)
+   import hashlib as _hl
    legacy_tps = Path(t) / "legacy_broken.tps"
    legacy_img = Path(t) / "legacy_broken.jpg"
    Image.new("RGB", (5462, 15403), color=(240, 240, 240)).save(legacy_img)
    legacy_lines = ["LM=8"] + [f"{2251.37247 + k:.5f} {14787.50652 - k:.5f}".replace(".", ",") for k in range(8)] + [
     f"IMAGE={legacy_img.name}", "ID=1"
    ]
-   legacy_tps.write_bytes(("\r\n".join(legacy_lines) + "\r\n").encode("cp1251"))
+   legacy_raw = ("\r\n".join(legacy_lines) + "\r\n").encode("cp1251")
+   legacy_tps.write_bytes(legacy_raw)
+   legacy_sha = _hl.sha256(legacy_raw).hexdigest()
    self.assertTrue(win._tps_file_needs_excel_repair(legacy_tps))
 
    legacy_data = ImageData(legacy_img)
    win._load_tps_for_image(legacy_data, legacy_tps)
+   # При открытии файл на диске остался неизменным байт-в-байт!
+   self.assertEqual(_hl.sha256(legacy_tps.read_bytes()).hexdigest(), legacy_sha)
+   self.assertTrue(legacy_data.is_external_tps)
+   # Явное сохранение с create_backup=True создаёт .bak с оригиналом и записывает исправленные целые координаты + ID=0
+   save_tps_from_image(legacy_data, legacy_tps, create_backup=True)
+   self.assertEqual(_hl.sha256(legacy_tps.with_name(legacy_tps.name + ".bak").read_bytes()).hexdigest(), legacy_sha)
    self.assertFalse(win._tps_file_needs_excel_repair(legacy_tps))
    repaired_text = legacy_tps.read_text(encoding="cp1251")
    self.assertIn("2251,00000 14788,00000", repaired_text)
@@ -3790,6 +3799,135 @@ class Regression(unittest.TestCase):
      self.assertTrue(any("журнал" in t.lower() for t in help_actions))
     finally:
      win.close()
+
+ def test_v274_zero_silent_overwrite_tpsdig2_folder_memory_and_fresh_reprocess(self):
+  """Проверка v2.7.4: Zero Silent Overwrite для TPSDig2 (SHA-256), память папки после перезапуска во всех диалогах и кнопка 'Распознать с нуля'."""
+  import hashlib
+  from unittest.mock import patch
+  from PIL import Image
+  from PyQt5.QtCore import Qt
+  from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
+  from neurowings.core.calculations import P4_STYLE_KARTASHOV
+  from neurowings.core.data_models import ImageData, Wing, WingPoint
+  from neurowings.core.tps_io import save_tps_from_image, load_tps_into_image
+  from neurowings.ui.main_window import MainWindow
+
+  app = QApplication.instance() or QApplication([])
+  fixture_tps = Path(__file__).resolve().parent / "fixtures" / "tpsdig2_manual_sample.tps"
+  self.assertTrue(fixture_tps.exists())
+  orig_bytes = fixture_tps.read_bytes()
+  orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+  with tempfile.TemporaryDirectory() as tmp:
+   tmp_dir = Path(tmp)
+   home_dir = tmp_dir / "fake_home"
+   home_dir.mkdir()
+   work_dir1 = tmp_dir / "apiary_folder_1"
+   work_dir2 = tmp_dir / "apiary_folder_2"
+   work_dir1.mkdir()
+   work_dir2.mkdir()
+
+   img_p = work_dir1 / "sample_tpsdig2.jpg"
+   tps_p = work_dir1 / "sample_tpsdig2.tps"
+   img2_p = work_dir1 / "second_scan.jpg"
+   Image.new("RGB", (3000, 4000), color=(245, 245, 245)).save(img_p)
+   Image.new("RGB", (1200, 800), color=(240, 240, 240)).save(img2_p)
+   tps_p.write_bytes(orig_bytes)
+
+   with patch("pathlib.Path.home", return_value=home_dir), \
+        patch.object(MainWindow, "_load_models", lambda _self: None), \
+        patch.object(MainWindow, "_check_for_updates", lambda _self, *a, **kw: None):
+
+    # 1. Открываем папку с эталонным файлом TPSDig2 -> Zero Silent Overwrite (SHA-256 1:1!)
+    win1 = MainWindow()
+    try:
+     with patch.object(QFileDialog, "getExistingDirectory", return_value=str(work_dir1)) as mock_dir:
+      win1._open_folder()
+      app.processEvents()
+      self.assertEqual(mock_dir.call_count, 1)
+
+     # Файл TPSDig2 на диске НЕ изменился ни на 1 байт и .nw.json не создался!
+     self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
+     self.assertFalse(tps_p.with_suffix(".nw.json").exists())
+     self.assertTrue(win1.current_image.is_external_tps)
+     self.assertEqual(len(win1.current_image.wings), 2)
+     self.assertEqual(win1.current_image.tps_decimal_sep, ".")
+     # Баннер защиты внешнего .tps видим
+     self.assertTrue(hasattr(win1, "tps_source_banner"))
+     self.assertTrue(win1.tps_source_banner.isVisibleTo(win1))
+
+     # Переключение P4 и снятие галочки НЕ портят чужой TPSDig2 на диске!
+     win1._on_p4_style_changed(P4_STYLE_KARTASHOV)
+     win1.wings_table.item(0, 0).setCheckState(Qt.Unchecked)
+     app.processEvents()
+     self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
+
+     # 2. Кнопка 'Распознать с нуля' забывает ручной .tps и НЕ портит исходный .tps на диске!
+     called_reprocess = []
+     def _fake_process(paths, **kw):
+      called_reprocess.append((list(paths), kw))
+     with patch.object(win1, "_process_images", side_effect=_fake_process):
+      win1._reprocess_from_scratch()
+      app.processEvents()
+     self.assertEqual(len(called_reprocess), 1)
+     self.assertTrue(win1.current_image.ignore_external_tps)
+     self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
+
+     # Возврат к ручному .tps в 1 клик восстанавливает 2 крыла и снова не меняет SHA-256
+     win1._reload_from_tps()
+     app.processEvents()
+     self.assertFalse(win1.current_image.ignore_external_tps)
+     self.assertEqual(len(win1.current_image.wings), 2)
+     self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
+
+     # Явное сохранение поверх внешнего TPSDig2 создаёт .bak с точным SHA-256 и сохраняет формат с точками и SCALE=
+     save_tps_from_image(win1.current_image, tps_p, create_backup=True)
+     bak_p = tps_p.with_name(tps_p.name + ".bak")
+     self.assertTrue(bak_p.exists())
+     self.assertEqual(hashlib.sha256(bak_p.read_bytes()).hexdigest(), orig_sha)
+     saved_txt = tps_p.read_text(encoding="cp1251")
+     self.assertIn(".00000", saved_txt)
+     self.assertNotIn(",00000", saved_txt)
+     self.assertIn("SCALE=0.00529", saved_txt)
+     self.assertIn("COMMENT=TPSDig2 manual reference", saved_txt)
+    finally:
+     win1.close()
+
+    # 3. Холодный перезапуск -> память последней папки работает в Открыть, Папка и Импорт .aek!
+    win2 = MainWindow()
+    try:
+     self.assertEqual(win2.current_folder, work_dir1)
+
+     with patch.object(QFileDialog, "getOpenFileNames", return_value=([], "")) as mock_open:
+      win2._open_files()
+      self.assertEqual(Path(mock_open.call_args[0][2]), work_dir1)
+
+     with patch.object(QFileDialog, "getExistingDirectory", return_value="") as mock_dir2:
+      win2._open_folder()
+      self.assertEqual(Path(mock_dir2.call_args[0][2]), work_dir1)
+
+     with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as mock_aek:
+      win2._import_aek_action()
+      self.assertEqual(Path(mock_aek.call_args[0][2]), work_dir1)
+
+     # Меняем папку через _open_files на work_dir2 -> закрываем -> проверяем на win3
+     img_w2 = work_dir2 / "other.jpg"
+     Image.new("RGB", (400, 300), color=(230, 230, 230)).save(img_w2)
+     with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(img_w2)], "")):
+      win2._open_files()
+      app.processEvents()
+     self.assertEqual(win2.current_folder, work_dir2)
+    finally:
+     win2.close()
+
+    win3 = MainWindow()
+    try:
+     self.assertEqual(win3.current_folder, work_dir2)
+     with patch.object(QFileDialog, "getOpenFileNames", return_value=([], "")) as mock_open3:
+      win3._open_files()
+      self.assertEqual(Path(mock_open3.call_args[0][2]), work_dir2)
+    finally:
+     win3.close()
 
 if __name__=='__main__':
  unittest.main()

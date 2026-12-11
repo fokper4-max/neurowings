@@ -217,6 +217,10 @@ class ImageData:
     source_format: str = ""
     queen_number: str = ""
     tergite_color: str = ""
+    is_external_tps: bool = False
+    ignore_external_tps: bool = False
+    tps_decimal_sep: str = ","
+    tps_extra_footer: List[str] = field(default_factory=list)
     analysis_results: Dict = field(default_factory=dict)
 
     def apply_p4_style_all_wings(self, style: str) -> int:

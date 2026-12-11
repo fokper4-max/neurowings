@@ -39,7 +39,7 @@ DEFAULT_AI_BASE_URL = "https://freshapplestudio.ru/uf-api/v1"
 DEFAULT_AI_PRIMARY_MODEL = "neurowings-morpho"
 DEFAULT_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"
 
-_AI_USER_AGENT = "NeuroWings-AI/2.7.3"
+_AI_USER_AGENT = "NeuroWings-AI/2.7.4"
 _AI_CACHE_MAX_SIZE = 64
 
 _AI_RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()

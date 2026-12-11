@@ -57,7 +57,7 @@ from ..core.image_split import (
     generate_grid_regions,
 )
 from ..core.project_io import save_project, load_project
-from ..core.tps_io import load_tps_into_image, save_tps_from_image
+from ..core.tps_io import inspect_tps_format, load_tps_into_image, save_tps_from_image
 from ..core.aek_io import (
     parse_aek_file,
     load_aek_into_image,
@@ -466,13 +466,13 @@ class MainWindow(QMainWindow):
         self.images: Dict[str, ImageData] = {}
         self._undo_stack = []
         self.current_image: Optional[ImageData] = None
-        self.current_folder: Optional[Path] = None
         self.target_breed: str = "auto"
         self.mating_mode: str = "purebred"
         self._merged_queen_number: str = ""
         self._merged_tergite_color: str = ""
         load_custom_breed_standards()
         self._calc_prefs_path = Path.home() / ".neurowings_calc_prefs.json"
+        self.current_folder: Optional[Path] = self._load_last_folder()
         self.breed_score_mode: str = self._load_breed_score_mode()
         self.p4_style: str = self._load_p4_style()
 
@@ -749,6 +749,35 @@ class MainWindow(QMainWindow):
 
         self.split_bar.setVisible(False)
         image_layout.addWidget(self.split_bar)
+
+        # Компактный баннер защиты внешнего .tps (TPSDig2 / ручная разметка) с кнопкой «Распознать с нуля»
+        self.tps_source_banner = QWidget()
+        self.tps_source_banner.setObjectName("tpsSourceBanner")
+        self.tps_source_banner.setStyleSheet(
+            "#tpsSourceBanner { background-color: #fff9db; border-bottom: 1px solid #ffd43b; }"
+            "#tpsSourceBanner QPushButton { padding: 3px 9px; font-weight: 600; }"
+        )
+        tps_ban_lay = QHBoxLayout(self.tps_source_banner)
+        tps_ban_lay.setContentsMargins(10, 4, 10, 4)
+        tps_ban_lay.setSpacing(8)
+        self.lbl_tps_source_banner = QLabel("")
+        self.lbl_tps_source_banner.setStyleSheet("color: #664d03; background: transparent;")
+        self.lbl_tps_source_banner.setWordWrap(True)
+        tps_ban_lay.addWidget(self.lbl_tps_source_banner, 1)
+        self.btn_reprocess_fresh = QPushButton("🔄 Распознать с нуля (нейросеть)")
+        self.btn_reprocess_fresh.setToolTip(
+            "Забыть точки из .tps в памяти и выполнить чистое распознавание нейросетью "
+            "(исходный .tps файл на диске останется нетронутым)"
+        )
+        self.btn_reprocess_fresh.clicked.connect(self._reprocess_from_scratch)
+        tps_ban_lay.addWidget(self.btn_reprocess_fresh)
+        self.btn_reload_tps = QPushButton("📂 Вернуть точки из .tps")
+        self.btn_reload_tps.setToolTip("Снова загрузить сохранённые точки из файла .tps рядом со сканом")
+        self.btn_reload_tps.clicked.connect(self._reload_from_tps)
+        self.btn_reload_tps.setVisible(False)
+        tps_ban_lay.addWidget(self.btn_reload_tps)
+        self.tps_source_banner.setVisible(False)
+        image_layout.addWidget(self.tps_source_banner)
 
         self.scene = QGraphicsScene()
         self.view = ZoomableGraphicsView(self.scene, self)
@@ -1061,6 +1090,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction("💾 Сохранить TPS", self._save_current, "Ctrl+S")
         file_menu.addAction("💾 Сохранить все TPS", self._save_all)
+        file_menu.addAction("🔄 Забыть .tps и распознать с нуля", self._reprocess_from_scratch)
         file_menu.addSeparator()
         self.act_import_aek = file_menu.addAction(
             "📂 Импорт разметки .aek (Порода пчел)...",
@@ -1133,7 +1163,11 @@ class MainWindow(QMainWindow):
         act_next.setToolTip("Следующий файл (PageDown)")
         toolbar_top.addSeparator()
 
-        toolbar_top.addAction("⚡ Обработать", self._process_smart)
+        act_proc = toolbar_top.addAction("⚡ Обработать", self._process_smart)
+        act_proc.setToolTip(
+            "Запустить распознавание крыльев нейросетью для текущего файла "
+            "(или сразу для всех файлов, отмеченных галочками ✓ в списке слева; кнопка ✓ отметит всю папку)"
+        )
         toolbar_top.addAction("💾 Сохранить", self._save_current)
         toolbar_top.addAction("📄 PDF-Паспорт", self._export_pdf)
         act_help = toolbar_top.addAction("❓ Помощь", self._show_beekeeper_guide)
@@ -1420,7 +1454,7 @@ class MainWindow(QMainWindow):
             return
         folders = [p for p in paths if p.is_dir()]
         if folders:
-            self.current_folder = folders[0]
+            self._set_current_folder(folders[0])
             self._load_folder()
             event.acceptProposedAction()
             return
@@ -1443,6 +1477,7 @@ class MainWindow(QMainWindow):
                         img_files.append(cand_up)
                         break
         if img_files:
+            self._set_current_folder(img_files[0].parent)
             self._load_file_paths(img_files)
         for aek_p in aek_files:
             self.import_aek_file(aek_p, interactive=True)
@@ -1488,10 +1523,55 @@ class MainWindow(QMainWindow):
             payload = self._load_calc_prefs_dict()
             payload["breed_score_mode"] = self.breed_score_mode
             payload["p4_style"] = getattr(self, "p4_style", P4_STYLE_BALANCED)
+            cur_folder = getattr(self, "current_folder", None)
+            if cur_folder is not None and Path(cur_folder).is_dir():
+                payload["last_folder"] = str(Path(cur_folder))
             self._calc_prefs_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+        except Exception:
+            pass
+
+    def _load_last_folder(self) -> Optional[Path]:
+        """Восстановить последнюю открытую папку между запусками программы."""
+        raw = str(self._load_calc_prefs_dict().get("last_folder") or "").strip()
+        if raw:
+            try:
+                p = Path(raw)
+                if p.is_dir():
+                    return p
+            except Exception:
+                pass
+        return None
+
+    def _get_start_folder(self) -> Path:
+        """Вернуть актуальную стартовую папку для всех диалогов открытия/выбора."""
+        cur = getattr(self, "current_folder", None)
+        if cur is not None:
+            try:
+                p = Path(cur)
+                if p.is_dir():
+                    return p
+            except Exception:
+                pass
+        restored = self._load_last_folder()
+        if restored is not None:
+            self.current_folder = restored
+            return restored
+        return Path.home()
+
+    def _set_current_folder(self, folder: Optional[Path]) -> None:
+        """Запомнить рабочую папку в текущем сеансе и сохранить её на диск между запусками."""
+        if folder is None:
+            return
+        try:
+            p = Path(folder)
+            if p.is_file():
+                p = p.parent
+            if p.is_dir():
+                self.current_folder = p
+                self._save_calc_prefs()
         except Exception:
             pass
 
@@ -2011,20 +2091,24 @@ class MainWindow(QMainWindow):
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Выберите скан или фото крыльев",
-            str(self.current_folder or Path.home()),
+            str(self._get_start_folder()),
             f"Изображения крыльев ({exts});;Все файлы (*.*)"
         )
         if files:
             paths = [Path(f) for f in files if Path(f).exists()]
             if paths:
-                self.current_folder = paths[0].parent
+                self._set_current_folder(paths[0].parent)
                 self._load_file_paths(paths)
 
     def _open_folder(self):
         """Открыть папку с изображениями"""
-        folder = QFileDialog.getExistingDirectory(self, "Выбрать папку со сканами крыльев")
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Выбрать папку со сканами крыльев",
+            str(self._get_start_folder()),
+        )
         if folder:
-            self.current_folder = Path(folder)
+            self._set_current_folder(Path(folder))
             self._load_folder()
 
     def _load_folder(self):
@@ -2106,6 +2190,37 @@ class MainWindow(QMainWindow):
 
         if self.file_list.count() > 0:
             self._load_current_image()
+            n_total = len(unique_paths)
+            n_with_tps = sum(1 for p in unique_paths if self.images[str(p)].wings)
+            n_new = n_total - n_with_tps
+            if hasattr(self, "statusBar"):
+                try:
+                    if n_total == 1:
+                        if n_with_tps == 1:
+                            self.statusBar().showMessage(
+                                "📂 Открыт 1 файл: подгружена готовая разметка .tps (оригинал на диске не изменяется). "
+                                "Для свежего распознавания нажмите «🔄 Распознать с нуля».",
+                                8000,
+                            )
+                        else:
+                            self.statusBar().showMessage(
+                                "📂 Открыт 1 файл (распознавание ещё не запускалось). Нажмите «⚡ Обработать» (или Пробел).",
+                                7000,
+                            )
+                    elif n_with_tps == 0:
+                        self.statusBar().showMessage(
+                            f"📂 Открыта папка ({n_total} файлов). Показан 1-й скан - распознавание ещё не запускалось. "
+                            "Нажмите «⚡ Обработать» (для всей папки сначала нажмите «✓» над списком файлов слева).",
+                            9000,
+                        )
+                    else:
+                        self.statusBar().showMessage(
+                            f"📂 Открыта папка ({n_total} файлов: с готовым .tps - {n_with_tps}, новых - {n_new}). "
+                            "Исходные .tps не изменяются при открытии; для обработки нажмите «⚡ Обработать».",
+                            9000,
+                        )
+                except Exception:
+                    pass
             # На компьютерах с большим объёмом ОЗУ фоново прогреваем кэш сканов папки
             if (
                 len(unique_paths) > 1
@@ -2166,33 +2281,104 @@ class MainWindow(QMainWindow):
             return False
 
     def _load_tps_for_image(self, img_data: ImageData, tps_path: Path):
-        """Загрузить TPS файл (через tps_io) и автоматически починить дробные координаты старых версий для Excel в. 2.5."""
+        """Загрузить TPS файл строго в режиме чтения (Zero Silent Overwrite - файл на диске НЕ изменяется!)."""
         try:
-            needs_repair = self._tps_file_needs_excel_repair(tps_path)
             load_tps_into_image(img_data, tps_path)
             restored_project = load_project(img_data, tps_path)
             if not restored_project:
                 for wing in img_data.wings:
                     wing.point_sources = ['gt'] * NUM_POINTS
-            if needs_repair and img_data.wings and img_data.height > 0:
-                self._snap_wings_to_integer_pixels(img_data, include_gt=True)
-                try:
-                    save_tps_from_image(img_data, tps_path)
-                    save_project(img_data, tps_path)
-                except Exception:
-                    pass
+                img_data.is_external_tps = True
+            else:
+                img_data.is_external_tps = False
+            img_data.ignore_external_tps = False
             img_data.is_processed = True
             img_data.analyze_all_wings()
-            if img_data.wings and hasattr(self, "statusBar"):
-                try:
-                    self.statusBar().showMessage(
-                        f"📂 Загружена сохранённая разметка ({tps_path.name}): {len(img_data.wings)} кр. - для нового распознавания с нуля нажмите «⚡ Обработать»",
-                        6000,
-                    )
-                except Exception:
-                    pass
         except Exception as e:
             print(f"Ошибка TPS: {e}")
+
+    def _update_tps_source_banner(self):
+        """Показать или скрыть баннер защиты внешнего .tps (TPSDig2 / ручная разметка)."""
+        if not hasattr(self, "tps_source_banner"):
+            return
+        img = self.current_image
+        if not img or not img.path or img.path.suffix.lower() == ".aek":
+            self.tps_source_banner.setVisible(False)
+            return
+        tps_existing = self._find_tps_for_image(img.path)
+        if tps_existing is None:
+            self.tps_source_banner.setVisible(False)
+            return
+
+        if getattr(img, "ignore_external_tps", False):
+            self.tps_source_banner.setStyleSheet(
+                "#tpsSourceBanner { background-color: #e7f5ff; border-bottom: 1px solid #74c0fc; }"
+                "#tpsSourceBanner QPushButton { padding: 3px 9px; font-weight: 600; }"
+            )
+            self.lbl_tps_source_banner.setStyleSheet("color: #1864ab; background: transparent;")
+            self.lbl_tps_source_banner.setText(
+                f"⚡ Режим чистого распознавания нейросетью (исходный «{tps_existing.name}» на диске сохранён нетронутым)."
+            )
+            self.btn_reprocess_fresh.setVisible(True)
+            self.btn_reload_tps.setVisible(True)
+            self.tps_source_banner.setVisible(True)
+        elif getattr(img, "is_external_tps", False):
+            self.tps_source_banner.setStyleSheet(
+                "#tpsSourceBanner { background-color: #fff9db; border-bottom: 1px solid #ffd43b; }"
+                "#tpsSourceBanner QPushButton { padding: 3px 9px; font-weight: 600; }"
+            )
+            self.lbl_tps_source_banner.setStyleSheet("color: #664d03; background: transparent;")
+            sep_note = "формат TPSDig2" if getattr(img, "tps_decimal_sep", ",") == "." else "ручная/внешняя разметка"
+            self.lbl_tps_source_banner.setText(
+                f"📌 Загружена разметка из «{tps_existing.name}» ({len(img.wings)} кр., {sep_note}). "
+                "Исходный .tps защищён от перезаписи."
+            )
+            self.btn_reprocess_fresh.setVisible(True)
+            self.btn_reload_tps.setVisible(False)
+            self.tps_source_banner.setVisible(True)
+        else:
+            self.tps_source_banner.setVisible(False)
+
+    def _reprocess_from_scratch(self):
+        """Забыть точки из .tps в памяти и выполнить чистое распознавание нейросетью, не трогая исходный .tps на диске."""
+        if not self.current_image or not self.current_image.path:
+            self.statusBar().showMessage("Сначала откройте скан крыльев")
+            return
+        if self.current_image.path.suffix.lower() == ".aek":
+            self.statusBar().showMessage("Для файла .aek без изображения скана распознавание недоступно")
+            return
+        img = self.current_image
+        img.ignore_external_tps = True
+        img.wings = []
+        img.analysis_results = {}
+        img.is_processed = False
+        img.is_modified = False
+        self._update_tps_source_banner()
+        self._update_display()
+        self._update_analysis_widget()
+        self._update_interpretation_widgets()
+        self._update_batch_widget()
+        self._process_images([img.path], force=True)
+
+    def _reload_from_tps(self):
+        """Снова загрузить исходные точки из файла .tps рядом с текущим сканом."""
+        if not self.current_image or not self.current_image.path:
+            return
+        tps_path = self._find_tps_for_image(self.current_image.path)
+        if tps_path is None:
+            self.statusBar().showMessage("Рядом со сканом файл .tps не найден")
+            return
+        self._load_tps_for_image(self.current_image, tps_path)
+        self._refresh_file_list_labels()
+        self._update_tps_source_banner()
+        self._update_display()
+        self._update_analysis_widget()
+        self._update_interpretation_widgets()
+        self._update_batch_widget()
+        self.statusBar().showMessage(
+            f"📂 Загружены исходные точки из «{tps_path.name}» ({len(self.current_image.wings)} кр.)",
+            5000,
+        )
 
     def _on_file_clicked(self, item):
         """Обработка клика по файлу без повторной загрузки уже открытого файла."""
@@ -2491,6 +2677,7 @@ class MainWindow(QMainWindow):
         self._update_analysis_widget()
         self._update_interpretation_widgets()
         self._update_batch_widget()
+        self._update_tps_source_banner()
         self._update_files_stats()
         self._update_split_bar_counter()
         self._set_edit_mode(EditMode.VIEW)
@@ -2567,6 +2754,7 @@ class MainWindow(QMainWindow):
             return
 
         self.current_image = self.images[path]
+        self._update_tps_source_banner()
 
         self._cancel_adding()
         self.split_regions.clear()
@@ -4202,7 +4390,7 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("Сначала откройте скан или папку с крыльями")
 
-    def _process_images(self, paths):
+    def _process_images(self, paths, force: bool = False):
         """Обработать изображения"""
         if getattr(self, 'worker', None) and self.worker.isRunning():
             self.statusBar().showMessage('Обработка уже выполняется')
@@ -4214,7 +4402,7 @@ class MainWindow(QMainWindow):
         if not paths:
             self.statusBar().showMessage("Файл .aek уже содержит координаты крыльев (без изображения скана)")
             return
-        if any(self.images[str(p)].wings for p in paths if str(p) in self.images):
+        if not force and any(self.images[str(p)].wings for p in paths if str(p) in self.images):
             if QMessageBox.question(
                 self,
                 'Повторная обработка',
@@ -4285,6 +4473,7 @@ class MainWindow(QMainWindow):
                     zero_wing_files.append(img_data.path.name)
 
         self._refresh_file_list_labels()
+        self._update_tps_source_banner()
         self._update_display()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
@@ -5118,14 +5307,35 @@ class MainWindow(QMainWindow):
                             pt.x = float(round(pt.x))
                             pt.y = float(round(pt.y))
 
+    @staticmethod
+    def _is_foreign_tps(img_data: Optional[ImageData], tps_path: Optional[Path]) -> bool:
+        """Проверить, является ли .tps внешним/чужим файлом (например, из TPSDig2 с точками, SCALE= или без ID=0)."""
+        if tps_path is None or not tps_path.exists():
+            return False
+        if tps_path.with_suffix(".nw.json").exists():
+            return False
+        if img_data is not None:
+            if getattr(img_data, "tps_decimal_sep", ",") == ".":
+                return True
+            if getattr(img_data, "tps_extra_footer", None):
+                return True
+        fmt = inspect_tps_format(tps_path)
+        return bool(fmt.get("has_dot_coords") or fmt.get("extra_footer") or not fmt.get("has_id0"))
+
     def _auto_save_tps(self, img_data: Optional[ImageData] = None) -> bool:
-        """Автоматически синхронизировать .tps файл на диске после распознавания или редактирования точек."""
+        """Автоматически синхронизировать .tps на диске (НИКОГДА не перезаписывать молча чужой/внешний .tps из TPSDig2!)."""
         target = img_data or self.current_image
         if not target or not target.path:
             return False
         if target.path.suffix.lower() == ".aek":
             return False
         tps_existing = self._find_tps_for_image(target.path)
+        # Zero Silent Overwrite: если рядом лежит внешний файл из TPSDig2/сторонней программы
+        # или включён режим игнорирования .tps («Распознать с нуля»), автосохранение его НЕ трогает!
+        if getattr(target, "ignore_external_tps", False):
+            return False
+        if tps_existing is not None and self._is_foreign_tps(target, tps_existing):
+            return False
         if not target.path.exists() and tps_existing is None:
             return False
         enabled_wings = [w for w in target.wings if getattr(w, "is_enabled", True)]
@@ -5190,9 +5400,57 @@ class MainWindow(QMainWindow):
             self._snap_wings_to_integer_pixels(img_data)
             tps_existing = self._find_tps_for_image(img_data.path) if img_data.path else None
             tps_path = tps_existing or img_data.path.with_suffix('.tps')
-            save_tps_from_image(img_data, tps_path)
-            save_project(img_data, tps_path)
+            create_bak = False
+
+            # Если пользователь сохраняет поверх внешнего/ручного .tps (напр. из TPSDig2),
+            # спрашиваем явное подтверждение и автоматически делаем резервную копию .bak
+            is_foreign = (
+                tps_existing is not None
+                and (
+                    getattr(img_data, "is_external_tps", False)
+                    or getattr(img_data, "ignore_external_tps", False)
+                    or not tps_existing.with_suffix(".nw.json").exists()
+                )
+            )
+            if is_foreign:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Question)
+                box.setWindowTitle("Сохранение поверх внешнего файла .tps")
+                box.setText(
+                    f"Рядом со сканом лежит исходный файл «{tps_existing.name}» (создан в другой программе, например TPSDig2).\n\n"
+                    "Как сохранить изменения?"
+                )
+                btn_overwrite = box.addButton("Перезаписать (с резервной копией .bak)", QMessageBox.AcceptRole)
+                btn_save_as = box.addButton("Сохранить в новый файл...", QMessageBox.ActionRole)
+                btn_cancel = box.addButton("Отмена", QMessageBox.RejectRole)
+                box.setDefaultButton(btn_save_as)
+                box.exec_()
+                clicked = box.clickedButton()
+                if clicked is btn_cancel or clicked is None:
+                    return False
+                if clicked is btn_save_as:
+                    suggested = str(tps_existing.with_name(f"{img_data.path.stem}_nw.tps"))
+                    chosen, _ = QFileDialog.getSaveFileName(
+                        self,
+                        "Сохранить разметку TPS как...",
+                        suggested,
+                        "TPS файлы (*.tps);;Все файлы (*.*)",
+                    )
+                    if not chosen:
+                        return False
+                    tps_path = Path(chosen)
+                    if tps_path.suffix.lower() != ".tps":
+                        tps_path = tps_path.with_suffix(".tps")
+                else:
+                    create_bak = True
+                    img_data.is_external_tps = False
+                    img_data.ignore_external_tps = False
+
+            save_tps_from_image(img_data, tps_path, create_backup=create_bak)
+            if tps_path == (tps_existing or img_data.path.with_suffix('.tps')):
+                save_project(img_data, tps_path)
             img_data.is_modified = False
+            self._update_tps_source_banner()
             return True
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка сохранения TPS", f"Не удалось сохранить {img_data.path.name}:\n{exc}")
@@ -5509,7 +5767,7 @@ class MainWindow(QMainWindow):
 
     def _import_aek_action(self):
         """Открыть диалог импорта разметки .aek (программа «Порода пчел 1.0.2»)."""
-        start_dir = str(self.current_folder or Path.home())
+        start_dir = str(self._get_start_folder())
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "Импорт разметки .aek (Порода пчел)",
@@ -5519,7 +5777,7 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
         aek_path = Path(file_path)
-        self.current_folder = aek_path.parent
+        self._set_current_folder(aek_path.parent)
         ok = self.import_aek_file(aek_path, interactive=True)
         if ok and self.current_image is not None:
             wings_cnt = len(self.current_image.wings)
