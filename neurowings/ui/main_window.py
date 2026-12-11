@@ -656,10 +656,14 @@ class MainWindow(QMainWindow):
 
         # ЦЕНТРАЛЬНАЯ ПАНЕЛЬ
         center_widget = QWidget()
+        center_widget.setMinimumWidth(420)
+        center_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         center_layout = QVBoxLayout(center_widget)
         center_layout.setContentsMargins(0, 0, 0, 0)
 
         self.tab_widget = QTabWidget()
+        self.tab_widget.setMinimumWidth(420)
+        self.tab_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.tab_widget.setUsesScrollButtons(True)
         self.tab_widget.tabBar().setExpanding(False)
         self.tab_widget.tabBar().setElideMode(Qt.ElideNone)
@@ -1096,6 +1100,8 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.progress_bar)
 
         self.lbl_hardware_status = QLabel()
+        self.lbl_hardware_status.setMinimumWidth(0)
+        self.lbl_hardware_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_hardware_status.setStyleSheet(
             "color: #1864ab; font-weight: bold; padding: 0 8px;"
         )
@@ -5974,6 +5980,9 @@ class MainWindow(QMainWindow):
 
     def _create_update_tab(self) -> QWidget:
         """Создать постоянную вкладку «🔄 Обновление» для проверки и установки обновлений с GitHub Releases."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -6114,7 +6123,8 @@ class MainWindow(QMainWindow):
         btns_layout.addStretch()
         layout.addLayout(btns_layout)
 
-        return tab
+        scroll.setWidget(tab)
+        return scroll
 
     def _default_release_notes_html(self) -> str:
         """Описание текущей версии по умолчанию (до получения ответа с сервера)."""

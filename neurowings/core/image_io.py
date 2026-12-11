@@ -463,20 +463,27 @@ def validate_image(path) -> Tuple[int, int]:
     """Проверить, что скан целиком читается, до добавления в рабочий список."""
     if Path(path).stat().st_size == 0:
         raise ValueError("файл пуст")
-    with Image.open(path) as image:
-        width, height = image.size
-        orientation = image.getexif().get(274, 1)
-        if image.format == "JPEG" and width * height > 4_000_000:
-            # Проверяем весь поток JPEG с меньшим пиксельным буфером.
-            image.draft("RGB", (max(1, width // 8), max(1, height // 8)))
-        image.load()
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            orientation = image.getexif().get(274, 1)
+            if image.format == "JPEG" and width * height > 4_000_000:
+                # Проверяем весь поток JPEG с меньшим пиксельным буфером.
+                image.draft("RGB", (max(1, width // 8), max(1, height // 8)))
+            image.load()
+    except ImportError as exc:
+        # Ultralytics 8.4+ патчит PIL.Image.open и при битом файле пробует импортировать pi_heif.
+        raise ValueError("повреждённый или неподдерживаемый формат изображения") from exc
     return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
 
 
 def image_size(path) -> Tuple[int, int]:
-    with Image.open(str(path)) as image:
-        w, h = image.size
-        return (h, w) if image.getexif().get(274, 1) in (5, 6, 7, 8) else (w, h)
+    try:
+        with Image.open(str(path)) as image:
+            w, h = image.size
+            return (h, w) if image.getexif().get(274, 1) in (5, 6, 7, 8) else (w, h)
+    except ImportError as exc:
+        raise ValueError("повреждённый или неподдерживаемый формат изображения") from exc
 
 
 def preload_rgb_parallel(paths, max_workers: int = 4):
