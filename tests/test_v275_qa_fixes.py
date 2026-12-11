@@ -85,16 +85,15 @@ class TestCanvasQA275(unittest.TestCase):
         return image, tps
 
     def choose(self, fragment, action):
-        def click():
-            box = self.app.activeModalWidget()
-            if isinstance(box, QMessageBox):
-                for button in box.buttons():
-                    if fragment in button.text():
-                        QTest.mouseClick(button, Qt.LeftButton)
-                        return
-                box.reject()
-        QTimer.singleShot(0, click)
-        return action()
+        def fake_exec(box):
+            for button in box.buttons():
+                if fragment in button.text():
+                    button.click()
+                    return box.result()
+            box.reject()
+            return box.result()
+        with patch.object(QMessageBox, "exec_", fake_exec):
+            return action()
 
     def test_c11_stale_project_and_c30_unmarked_comma_tps_remain_protected(self):
         for sep, stale in (('.', True), (',', False)):
@@ -821,10 +820,10 @@ class PlatformV275(unittest.TestCase):
 
         prompt = QMessageBox(QMessageBox.Question, "Удаление", "Удалить точку?",
                              QMessageBox.Yes | QMessageBox.No, window)
+        self.addCleanup(prompt.close)
         self.assertEqual(prompt.button(QMessageBox.Yes).text(), "Да")
         self.assertEqual(prompt.button(QMessageBox.No).text(), "Нет")
-        prompt.show()
-        QTest.mouseClick(prompt.button(QMessageBox.No), Qt.LeftButton)
+        prompt.button(QMessageBox.No).click()
         self.assertEqual(prompt.result(), QMessageBox.No)
 
 
