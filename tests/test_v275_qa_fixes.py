@@ -638,12 +638,19 @@ class GraphsV275RegressionTests(unittest.TestCase):
         widget.combo_chart_style.setCurrentIndex(0)
         data = ([1.70, 1.701, 1.702, 1.703], [-2.700, -2.701, -2.702, -2.703],
                 [.801, .802, .803, .804], [11, 12, 13, 14])
-        with patch.object(plt, "close", wraps=plt.close) as close:
+        captured = []
+        real_close = plt.close
+
+        def defer_close(fig=None, *args, **kwargs):
+            if fig is not None and hasattr(fig, "axes"):
+                captured.append(fig)
+                self.addCleanup(real_close, fig)
+                return None
+            return real_close(fig, *args, **kwargs)
+
+        with patch.object(plt, "close", side_effect=defer_close):
             widget.update_graphs(*data)
-        fig = next(
-            call.args[0] for call in close.call_args_list
-            if call.args and hasattr(call.args[0], "axes") and len(call.args[0].axes) == 2
-        )
+        fig = next(f for f in captured if len(f.axes) == 2)
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
         for ax in fig.axes:

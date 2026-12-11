@@ -4,60 +4,111 @@
 NeuroWings - Диалоговые окна
 """
 
+import struct
+
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFormLayout, QSpinBox, QPushButton, QDialogButtonBox, QColorDialog
 )
-from PyQt5.QtCore import QLibraryInfo, QTranslator, Qt
+from PyQt5.QtCore import QLibraryInfo, QTranslator
 from PyQt5.QtGui import QColor
 
 
-class _RussianDialogButtons(QTranslator):
-    """Русские подписи стандартных кнопок независимо от языка системы."""
+_RUSSIAN_BUTTON_TEXTS = {
+    "OK": "ОК",
+    "&OK": "ОК",
+    "Cancel": "Отмена",
+    "&Cancel": "Отмена",
+    "Save": "Сохранить",
+    "&Save": "Сохранить",
+    "Save All": "Сохранить всё",
+    "Save &All": "Сохранить всё",
+    "Open": "Открыть",
+    "&Open": "Открыть",
+    "&Yes": "Да",
+    "Yes": "Да",
+    "&No": "Нет",
+    "No": "Нет",
+    "Yes to &All": "Да для всех",
+    "Yes to All": "Да для всех",
+    "N&o to All": "Нет для всех",
+    "No to All": "Нет для всех",
+    "Close": "Закрыть",
+    "&Close": "Закрыть",
+    "Discard": "Не сохранять",
+    "&Discard": "Не сохранять",
+    "Apply": "Применить",
+    "&Apply": "Применить",
+    "Retry": "Повторить",
+    "&Retry": "Повторить",
+    "Reset": "Сбросить",
+    "&Reset": "Сбросить",
+    "Restore Defaults": "Вернуть настройки",
+    "Abort": "Прервать",
+    "&Abort": "Прервать",
+    "Ignore": "Пропустить",
+    "&Ignore": "Пропустить",
+    "Help": "Справка",
+    "&Help": "Справка",
+}
 
-    _texts = {
-        "OK": "ОК",
-        "Cancel": "Отмена",
-        "Save": "Сохранить",
-        "Save All": "Сохранить всё",
-        "Open": "Открыть",
-        "&Yes": "Да",
-        "&No": "Нет",
-        "Yes": "Да",
-        "No": "Нет",
-        "Yes to &All": "Да для всех",
-        "N&o to All": "Нет для всех",
-        "Close": "Закрыть",
-        "Discard": "Не сохранять",
-        "Apply": "Применить",
-        "Retry": "Повторить",
-        "Reset": "Сбросить",
-        "Restore Defaults": "Вернуть настройки",
-        "Abort": "Прервать",
-        "Ignore": "Пропустить",
-        "Help": "Справка",
-    }
 
-    def isEmpty(self):
-        return False
+def _qt_elf_hash(data: bytes) -> int:
+    """Стандартный ELF-хеш Qt для таблиц .qm."""
+    h = 0
+    for b in data:
+        h = ((h << 4) + b) & 0xFFFFFFFF
+        g = h & 0xF0000000
+        if g:
+            h ^= g >> 24
+        h &= (~g) & 0xFFFFFFFF
+    return h or 1
 
-    def translate(self, context, source_text, disambiguation=None, n=-1):
-        if context == "QPlatformTheme":
-            return self._texts.get(source_text)
-        return None
+
+def _build_russian_buttons_qm() -> bytes:
+    """Собрать компактный бинарный .qm для нативного C++ QTranslator (без Python-коллбэков)."""
+    contexts = ("QPlatformTheme", "QDialogButtonBox", "QMessageBox")
+    messages = bytearray()
+    hashes = []
+    for ctx in contexts:
+        ctx_bytes = ctx.encode("utf-8")
+        for src, tr in _RUSSIAN_BUTTON_TEXTS.items():
+            offset = len(messages)
+            src_bytes = src.encode("utf-8")
+            tr_bytes = tr.encode("utf-16-be")
+            messages += b"\x03" + struct.pack(">I", len(tr_bytes)) + tr_bytes
+            messages += b"\x06" + struct.pack(">I", len(src_bytes)) + src_bytes
+            messages += b"\x07" + struct.pack(">I", len(ctx_bytes)) + ctx_bytes
+            messages += b"\x01"
+            hashes.append((_qt_elf_hash(src_bytes), offset))
+    hashes.sort(key=lambda pair: (pair[0], pair[1]))
+    hash_section = b"".join(struct.pack(">II", h, off) for h, off in hashes)
+    magic = b"\x3c\xb8\x64\x18\xca\xef\x9c\x95\xcd\x21\x1c\xbf\x60\xa1\xbd\xdd"
+    return (
+        magic
+        + b"\x42" + struct.pack(">I", len(hash_section)) + hash_section
+        + b"\x69" + struct.pack(">I", len(messages)) + bytes(messages)
+    )
+
+
+_RUSSIAN_BUTTONS_QM: bytes = _build_russian_buttons_qm()
 
 
 def install_russian_dialog_buttons():
     app = QApplication.instance()
     if app is None or hasattr(app, "_neurowings_dialog_buttons"):
         return
+    installed = []
     qt_translator = QTranslator(app)
     translations_path = QLibraryInfo.location(QLibraryInfo.TranslationsPath)
     if qt_translator.load("qtbase_ru", translations_path):
         app.installTranslator(qt_translator)
-    button_translator = _RussianDialogButtons(app)
-    app.installTranslator(button_translator)
-    app.setAttribute(Qt.AA_DontUseNativeDialogs)
-    app._neurowings_dialog_buttons = button_translator
+        installed.append(qt_translator)
+    button_translator = QTranslator(app)
+    # QTranslator.loadFromData не копирует буфер, поэтому держим _RUSSIAN_BUTTONS_QM живым весь сеанс.
+    if button_translator.loadFromData(_RUSSIAN_BUTTONS_QM):
+        app.installTranslator(button_translator)
+        installed.append(button_translator)
+    app._neurowings_dialog_buttons = (_RUSSIAN_BUTTONS_QM, *installed)
 
 
 class PointSettingsDialog(QDialog):

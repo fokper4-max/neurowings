@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Union
 import matplotlib
+matplotlib.use("Agg")
 import matplotlib.style
 import numpy as np
 

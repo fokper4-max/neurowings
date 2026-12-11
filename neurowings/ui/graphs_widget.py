@@ -795,6 +795,7 @@ class GraphsWidget(QWidget):
             ax2.legend(fontsize=8.0, loc='upper left', ncol=2, facecolor='#ffffff', framealpha=0.88)
 
         fig.subplots_adjust(left=0.06, right=0.98, top=0.88, bottom=0.12, wspace=0.20)
+        fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
         for ax, x_values in panels:
             self._place_wing_labels(ax, renderer, x_values, ci_values[:n_pts], numbers)
