@@ -13,7 +13,7 @@ import tempfile
 import textwrap
 from collections import Counter
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +30,7 @@ from .constants import (
 )
 from .data_models import Wing, ImageData
 from .colony_analysis import MIN_FAMILY_WINGS, ColonyAnalysisResult, analyze_colony
+from .passport_verify import create_passport_qr_bundle, make_qr_matrix
 
 
 def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="Область 95% семьи"):
@@ -129,17 +130,20 @@ class _Passport:
     comb_age: str
     subtitle: str
     family_details: tuple[str, ...]
+    apiary: str = ""
+    mating_mode: Optional[str] = None
 
 
 def _passport(data, res, name=None, queen_number=None, tergite_color=None,
-              comb_age=None, apiary=None, notes=None, subtitle=None):
+              comb_age=None, apiary=None, notes=None, subtitle=None, mating_mode=None):
     def metadata(field, override):
         return getattr(data, field, "") if override is None else override
 
     default_name = data.path.stem if isinstance(data, ImageData) else "Сводная проба"
     age = metadata("comb_age", comb_age)
+    apiary = metadata("apiary", apiary)
     details = []
-    for label, value, limit in (("Пасека", metadata("apiary", apiary), 100),
+    for label, value, limit in (("Пасека", apiary, 100),
                                 ("Заметки", metadata("notes", notes), 300)):
         if cleaned := _plain_text(value, limit):
             details.append(f"{label}: {cleaned}")
@@ -148,14 +152,25 @@ def _passport(data, res, name=None, queen_number=None, tergite_color=None,
         _plain_text(queen_number or getattr(data, "queen_number", ""), 30),
         _plain_text(tergite_color or getattr(data, "tergite_color", ""), 36),
         _plain_text(_COMB_LABELS.get(age, age), 40), _plain_text(subtitle, 95),
-        tuple(details),
+        tuple(details), _plain_text(apiary, 100), mating_mode,
     )
+
+
+def _check_pdf_target(target):
+    if target.suffix.lower() == ".pdf":
+        return
+    try:
+        target.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError(f"PDF не может заменить существующий файл «{target.name}».")
 
 
 @contextmanager
 def _atomic_pdf(target):
     from matplotlib.backends.backend_pdf import PdfPages
 
+    _check_pdf_target(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=target.parent, suffix=".pdf")
     os.close(fd)
@@ -165,9 +180,36 @@ def _atomic_pdf(target):
             "font.family": "DejaVu Sans", "text.parse_math": False,
         }), PdfPages(temporary) as pdf:
             yield pdf
+        _check_pdf_target(target)
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _prepare_passport_image(data, p4_style, comb_age=None):
+    """Подготовить промеры для экспорта, сохранив исходные точки и номера крыльев."""
+    image = copy(data) if isinstance(data, ImageData) else ImageData(Path("."), wings=data)
+    if comb_age is not None:
+        image.comb_age = comb_age
+    image.analysis_results = {}
+    wings = image.wings
+    image.wings = []
+    prepared = []
+    for wing in wings:
+        if not isinstance(wing, Wing):
+            continue
+        if wing.is_enabled and not wing.template_points_pending and len(wing.points) == 8:
+            apply_style = p4_style is not None and wing.can_apply_p4_style()
+            if apply_style or wing.analysis is None:
+                wing = deepcopy(wing) if apply_style else copy(wing)
+                shifted = apply_style and wing.apply_p4_style(p4_style)
+                if shifted or wing.analysis is None:
+                    image.wings.append(wing)
+        prepared.append(wing)
+    if image.wings:
+        image.analyze_all_wings(force=True)
+    image.wings = prepared
+    return image
 
 
 def generate_pdf_passport(
@@ -183,18 +225,23 @@ def generate_pdf_passport(
     apiary: Optional[str] = None,
     notes: Optional[str] = None,
     comb_age: Optional[str] = None,
+    include_qr: bool = True,
 ) -> Path:
     """Сохранить две страницы паспорта. Поддерживается и прежний порядок (путь, данные)."""
     if isinstance(data, (str, Path)) and not isinstance(output_path, (str, Path)):
         data, output_path = output_path, data
     target = Path(output_path)
-    result = analysis_result or analyze_colony(
-        data, target_breed=target_breed, reanalyze_wings=not isinstance(data, list),
-    )
+    result = analysis_result
+    if result is None:
+        source = data if p4_style is None else _prepare_passport_image(data, p4_style)
+        result = analyze_colony(
+            source, target_breed=target_breed,
+            reanalyze_wings=p4_style is None and not isinstance(data, list),
+        )
     family = _passport(data, result, sample_name, queen_number, tergite_color,
                        comb_age, apiary, notes, subtitle)
     with _atomic_pdf(target) as pdf:
-        _render_passport_pages(pdf, family, p4_style)
+        _render_passport_pages(pdf, family, p4_style, include_qr)
     return target
 
 
@@ -211,7 +258,7 @@ def _category(result):
     return _CATEGORIES[-1]
 
 
-def _apiary_families(entries, target_breed, breed_score_mode, mating_mode):
+def _apiary_families(entries, target_breed, breed_score_mode, mating_mode, p4_style=None):
     families = []
     for entry in entries:
         if not isinstance(entry, dict):
@@ -225,25 +272,17 @@ def _apiary_families(entries, target_breed, breed_score_mode, mating_mode):
         if not any((w.analysis and w.analysis.is_valid) or len(w.points) == 8 for w in active):
             continue
         result = entry.get("result")
+        result_mating_mode = None
         if result is None:
-            # Считаем недостающие промеры, сохраняя ручные измерения и номера крыльев.
-            image = copy(data) if isinstance(data, ImageData) else ImageData(Path("."))
-            originals = [w for w in active if w.analysis is None and len(w.points) == 8]
-            image.analysis_results = {}
-            if entry.get("comb_age") is not None and hasattr(image, "comb_age"):
-                image.comb_age = entry["comb_age"]
-            image.wings = [copy(w) for w in originals]
-            if originals:
-                image.analyze_all_wings()
-            measured = {id(w): new for w, new in zip(originals, image.wings)}
-            image.wings = [measured.get(id(w), w) for w in wings if isinstance(w, Wing)]
+            image = _prepare_passport_image(data, p4_style, entry.get("comb_age"))
             result = analyze_colony(image, target_breed=target_breed, reanalyze_wings=False,
                                     breed_score_mode=breed_score_mode, mating_mode=mating_mode)
+            result_mating_mode = mating_mode
         if not result.total or not result.valid_count:
             continue
         fields = {key: entry.get(key) for key in
                   ("name", "queen_number", "tergite_color", "comb_age", "apiary", "notes", "subtitle")}
-        families.append(_passport(data, result, **fields))
+        families.append(_passport(data, result, mating_mode=result_mating_mode, **fields))
     return families
 
 
@@ -301,7 +340,7 @@ def generate_apiary_pdf_book(
     p4_style: Optional[str] = None,
 ) -> Path:
     """Сохранить общую таблицу и по две страницы на каждую измеренную семью."""
-    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode)
+    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode, p4_style)
     if not families:
         raise ValueError("Нет семей с измеренными крыльями для выгрузки PDF.")
     target = Path(output_path)
@@ -331,7 +370,7 @@ def export_apiary_pdf_folder(
     p4_style: Optional[str] = None,
 ) -> List[Path]:
     """Сохранить отдельные паспорта. Существующие имена пропускаются."""
-    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode)
+    families = _apiary_families(entries, target_breed, breed_score_mode, mating_mode, p4_style)
     folder = Path(folder_path)
     folder.mkdir(parents=True, exist_ok=True)
     used = {path.name.casefold() for path in folder.iterdir()}
@@ -361,17 +400,20 @@ def export_apiary_pdf_folder(
     return paths
 
 
-def _render_passport_pages(pdf, family, p4_style):
+def _render_passport_pages(pdf, family, p4_style, include_qr=True):
     from .calculations import normalize_p4_style
 
-    date = datetime.now().strftime("%d.%m.%Y %H:%M")
+    now = datetime.now()
+    date = now.strftime("%d.%m.%Y %H:%M")
     style = normalize_p4_style(p4_style)
     bg, border = {
         "elite": ("#ebfbee", "#2b8a3e"), "good": ("#ebfbee", "#2b8a3e"),
         "warn": ("#fff9db", "#e67700"), "bad": ("#fff5f5", "#c92a2a"),
         "neutral": ("#f8f9fa", "#495057"),
     }.get(family.result.verdict_level, ("#f8f9fa", "#2c5aa0"))
-    pdf.savefig(_build_measurement_page(family, date, style, bg, border), facecolor="#ffffff")
+    pdf.savefig(_build_measurement_page(
+        family, date, style, bg, border, include_qr=include_qr, passport_date=now.date(),
+    ), facecolor="#ffffff")
     pdf.savefig(_build_plain_language_page(
         res=family.result, title_str=family.name, date_str=date,
         queen_clean=family.queen_number, tergite_clean=family.tergite_color,
@@ -379,28 +421,51 @@ def _render_passport_pages(pdf, family, p4_style):
     ), facecolor="#ffffff")
 
 
-def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
+def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
+                            *, include_qr=True, passport_date=None):
+    from matplotlib.backends.backend_agg import RendererAgg
     from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle, FancyBboxPatch
     from matplotlib.gridspec import GridSpec
 
+    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS
+
     res = family.result
     title_str = family.name
     queen_clean, tergite_clean = family.queen_number, family.tergite_color
+    footer_notes = []
+    if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
+        footer_notes.append("Порог п.6: 5 баллов от 90%")
+    if eff_p4_style != P4_STYLE_BALANCED:
+        footer_notes.append(f"Точка 4: {P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}")
+
+    qr_bundle = None
+    qr_matrix = None
+    if include_qr:
+        qr_bundle = create_passport_qr_bundle(
+            res, title_str, passport_date, queen_number=queen_clean, tergite_color=tergite_clean,
+            p4_style=eff_p4_style, mating_mode=family.mating_mode, apiary=family.apiary,
+        )
+        qr_matrix = make_qr_matrix(qr_bundle["url"])
+    extended_footer = qr_matrix is not None or bool(footer_notes)
+    header_right = 0.825 if qr_matrix is not None else 0.97
+
     # Лист A4 вертикальный (8.27 x 11.69 дюймов)
-    fig = Figure(figsize=(8.27, 11.69), dpi=150)
+    # При 150 dpi в плотном QR остаётся меньше двух пикселей на клетку.
+    fig = Figure(figsize=(8.27, 11.69), dpi=450 if qr_matrix is not None else 150)
     fig.patch.set_facecolor("#ffffff")
 
     gs = GridSpec(
         4, 3,
         figure=fig,
-        height_ratios=[1.38, 1.48, 2.25, 1.32],
+        # Дополнительное место для подвала берём из ряда гистограмм.
+        height_ratios=[1.38, 1.48, 2.25, 1.14 if extended_footer else 1.32],
         hspace=0.46,
         wspace=0.28,
         left=0.07,
         right=0.96,
         top=0.96,
-        bottom=0.088,
+        bottom=0.112 if extended_footer else 0.088,
     )
 
     # 1. ШАПКА ПАСПОРТА
@@ -424,21 +489,22 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         title_display = title_display[:58].rstrip(" ,;:-.") + "...»"
     title_fs = 10.2 if len(title_display) <= 50 else (9.2 if len(title_display) <= 56 else 8.6)
 
-    ax_header.text(
+    title_artist = ax_header.text(
         0.03, 0.91,
         title_display,
         fontsize=title_fs, fontweight="bold", color="#1a1a1a", va="top",
         transform=ax_header.transAxes, zorder=2,
     )
-    ax_header.text(
-        0.97, 0.90,
+    date_artist = ax_header.text(
+        header_right, 0.90,
         f"Дата: {date_str}",
         fontsize=8.5, color="#444444", ha="right", va="top",
         transform=ax_header.transAxes, zorder=2,
     )
 
+    subtitle_artist = None
     if subtitle_clean:
-        ax_header.text(
+        subtitle_artist = ax_header.text(
             0.03, 0.76,
             _plain_text(subtitle_clean, 62) if family.comb_age else subtitle_clean,
             fontsize=7.9, color="#495057", va="top",
@@ -449,7 +515,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         verdict_y = 0.30
     else:
         breed_y, stats_y, verdict_y = 0.73, 0.55, 0.37
-        if family.comb_age and (queen_clean or tergite_clean):
+        if family.comb_age and (queen_clean or tergite_clean or qr_matrix is not None):
             breed_y, stats_y, verdict_y = 0.61, 0.46, 0.30
 
     in_target_count = len(res.wings_in_eval_breed)
@@ -464,16 +530,21 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         badge_parts.append(f"Матка №: {queen_clean}")
     if tergite_clean:
         badge_parts.append(f"Тергиты: {tergite_clean}")
+    comb_artist = None
     if family.comb_age:
         # Возраст сота получает свою строку под датой, даже при длинном номере матки.
-        ax_header.text(0.97, 0.76, f"Сот: {family.comb_age}", fontsize=7.4,
-                       ha="right", va="top", color="#1864ab", transform=ax_header.transAxes)
+        comb_artist = ax_header.text(
+            header_right, 0.76, f"Сот: {family.comb_age}", fontsize=7.4,
+            ha="right", va="top", color="#1864ab", transform=ax_header.transAxes,
+        )
     badge_text = " | ".join(badge_parts)
 
     combined_header_len = len(breed_line) + len(badge_text)
-    separate_badge_row = bool(badge_text) and combined_header_len > 85
+    separate_badge_row = bool(badge_text) and combined_header_len > (74 if qr_matrix is not None else 85)
     if separate_badge_row:
         breed_y = 0.65 if family.comb_age or subtitle_clean else 0.76
+        if qr_matrix is not None and (family.comb_age or subtitle_clean):
+            breed_y = 0.63
         stats_y, verdict_y = breed_y - 0.26, breed_y - 0.39
     breed_fontsize = 9.4 if len(breed_line) <= 68 else 8.6
     if badge_text:
@@ -483,12 +554,13 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
             breed_fontsize = min(breed_fontsize, 8.3)
         else:
             breed_fontsize = min(breed_fontsize, 8.7)
-    ax_header.text(
+    breed_artist = ax_header.text(
         0.03, breed_y,
         breed_line,
         fontsize=breed_fontsize, fontweight="bold", color=border_hex, va="top",
         transform=ax_header.transAxes, zorder=2,
     )
+    badge_artist = None
     if badge_text:
         if combined_header_len > 96:
             badge_fs = 6.5
@@ -498,8 +570,8 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
             badge_fs = 7.4
         else:
             badge_fs = 6.8
-        ax_header.text(
-            0.03 if separate_badge_row else 0.97,
+        badge_artist = ax_header.text(
+            0.03 if separate_badge_row else header_right - (0.004 if qr_matrix is not None else 0),
             breed_y - 0.13 if separate_badge_row else breed_y,
             badge_text,
             fontsize=badge_fs, fontweight="bold", color="#1864ab",
@@ -530,7 +602,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         f"{parts_txt}"
     )
     stats_fontsize = 8.2 if len(stats_line) <= 78 else (7.3 if len(stats_line) <= 104 else 6.7)
-    ax_header.text(
+    stats_artist = ax_header.text(
         0.03, stats_y,
         stats_line,
         fontsize=stats_fontsize, fontweight="bold", color="#343a40", va="top",
@@ -540,7 +612,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
     conclusion_raw = f"Заключение: {res.verdict_title}. {res.verdict_recommendation}"
     conclusion_wrapped = textwrap.fill(conclusion_raw, width=98)
     conclusion_fontsize = 7.7 if conclusion_wrapped.count("\n") >= 2 else 8.3
-    ax_header.text(
+    conclusion_artist = ax_header.text(
         0.03, verdict_y,
         conclusion_wrapped,
         fontsize=conclusion_fontsize, color="#222222", va="top",
@@ -548,6 +620,42 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         linespacing=1.22,
     )
 
+    # Проверяем ширину надписей по шрифту, включая кириллицу и длинные имена.
+    renderer = RendererAgg(1, 1, fig.dpi)
+    right_px = ax_header.transAxes.transform((header_right, 0))[0]
+
+    def fit_header_text(artist, neighbor=None, gap=0.015):
+        if artist is None:
+            return
+        right = right_px
+        if neighbor is not None:
+            right = neighbor.get_window_extent(renderer).x0 - gap * ax_header.bbox.width
+        bounds = artist.get_window_extent(renderer)
+        if bounds.x1 > right and bounds.width:
+            artist.set_fontsize(artist.get_fontsize() * (right - bounds.x0) / bounds.width)
+
+    fit_header_text(title_artist, date_artist)
+    fit_header_text(subtitle_artist, comb_artist)
+    fit_header_text(breed_artist, None if separate_badge_row else badge_artist)
+    if separate_badge_row:
+        fit_header_text(badge_artist)
+    fit_header_text(stats_artist)
+    fit_header_text(conclusion_artist)
+
+    if qr_matrix is not None:
+        header_box_pos = ax_header.get_position()
+        qr_w = 0.117
+        qr_h = qr_w * fig.get_figwidth() / fig.get_figheight()
+        qr_x = header_box_pos.x0 + 0.98 * header_box_pos.width - qr_w
+        qr_y = header_box_pos.y1 - 0.09 * header_box_pos.height - qr_h
+        ax_qr = fig.add_axes([qr_x, qr_y, qr_w, qr_h])
+        ax_qr.imshow(qr_matrix, cmap="gray", vmin=0, vmax=255, interpolation="nearest")
+        ax_qr.set_aspect("equal")
+        ax_qr.axis("off")
+        fig.text(
+            qr_x + qr_w / 2, qr_y - 0.004, f"Проверка QR\n{qr_bundle['passport_id']}",
+            ha="center", va="top", fontsize=5.6, linespacing=1.15, color="#444444",
+        )
     # 2. СВОДНАЯ ТАБЛИЦА ПОКАЗАТЕЛЕЙ И КЛАССОВ РУТТНЕРА
     ax_table = fig.add_subplot(gs[1, :])
     ax_table.axis("off")
@@ -853,36 +961,26 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex):
         ax_h.grid(True, linestyle="--", alpha=0.3)
 
     # 5. ПОДВАЛ
-    from .calculations import P4_STYLE_BALANCED, P4_STYLE_SHORT_LABELS
-    footer_notes = []
-    if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
-        footer_notes.append("Порог п.6: 5 баллов от 90%")
-    if eff_p4_style != P4_STYLE_BALANCED:
-        footer_notes.append(f"Точка 4: {P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}")
-
-    scale_line = (
-        "Шкала «Порода по крыльям» v.2.5 (до 18): 17-18 Элита | 15-16 Репродуктор | "
-        "10-14 Селекция | 5-9 На мёд | <5 Помесь"
-    )
+    footer_rows = iter((0.019, 0.033, 0.047))
+    if qr_matrix is not None:
+        fig.text(
+            0.5, next(footer_rows), f"ID: {qr_bundle['passport_id']} | pchelovodam.ru/verify",
+            ha="center", va="bottom", fontsize=7.0, color="#444444",
+        )
     if footer_notes:
         fig.text(
-            0.5, 0.038,
-            scale_line,
-            ha="center", va="bottom", fontsize=7.1, color="#555555",
-        )
-        fig.text(
-            0.5, 0.023,
+            0.5, next(footer_rows),
             "Особые настройки расчёта: " + "  |  ".join(footer_notes),
             ha="center", va="bottom", fontsize=6.9, color="#1e3a8a", fontweight="semibold",
         )
-    else:
-        fig.text(
-            0.5, 0.028,
-            scale_line,
-            ha="center", va="bottom", fontsize=7.2, color="#555555",
-        )
     fig.text(
-        0.5, 0.008,
+        0.5, next(footer_rows),
+        "Шкала «Порода по крыльям» v.2.5 (до 18): 17-18 Элита | 15-16 Репродуктор | "
+        "10-14 Селекция | 5-9 На мёд | <5 Помесь",
+        ha="center", va="bottom", fontsize=7.1, color="#555555",
+    )
+    fig.text(
+        0.5, 0.006,
         f"Стр. 1 из 2  •  На стр. 2 - подробная расшифровка простыми словами  •  {APP_NAME} (NeuroWings) v{APP_VERSION} ({APP_TELEGRAM_LABEL})",
         ha="center", va="bottom", fontsize=7.6, color="#64748b", style="italic",
     )
