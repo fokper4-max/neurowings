@@ -29,10 +29,13 @@ from ..core.data_models import ImageData
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
+    MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     ColonyAnalysisService,
 )
 
+
+_INCOMPLETE_SAMPLE = "Мало крыльев"
 
 SUITABILITY_CATEGORIES: Tuple[str, ...] = (
     "Элита",
@@ -40,6 +43,7 @@ SUITABILITY_CATEGORIES: Tuple[str, ...] = (
     "Селекция",
     "Себе и друзьям",
     "Не пригодна",
+    _INCOMPLETE_SAMPLE,
 )
 
 _SUITABILITY_COLORS_HEX: Dict[str, Tuple[str, str]] = {
@@ -49,6 +53,7 @@ _SUITABILITY_COLORS_HEX: Dict[str, Tuple[str, str]] = {
     "Селекция": ("#f4fce3", "#5c940d"),
     "Себе и друзьям": ("#fff3bf", "#d97706"),
     "Не пригодна": ("#ffe3e3", "#c92a2a"),
+    _INCOMPLETE_SAMPLE: ("#f1f3f5", "#495057"),
 }
 
 _ALL_BREEDS_LABEL = "Все породы"
@@ -56,8 +61,10 @@ _HYBRID_BREED_LABEL = "Помесь / вне стандарта"
 _MAX_PNG_ROWS = 60
 
 
-def _score_to_suitability(score: int, identified: int) -> str:
+def _score_to_suitability(score: int, identified: int, total: Optional[int] = None) -> str:
     """Классифицировать пригодность семьи по 18-балльной шкале «Порода по крыльям» v.2.5 (5 категорий)."""
+    if total is not None and total < MIN_FAMILY_WINGS:
+        return _INCOMPLETE_SAMPLE
     if int(identified) <= 0:
         return "Не пригодна"
     s = int(score)
@@ -94,6 +101,8 @@ class BatchResultsWidget(QWidget):
         self._sort_order: Qt.SortOrder = Qt.AscendingOrder
         self._refresh_callback = None
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
+        self.mating_mode = "purebred"
+        self.target_breed = "auto"
         self._setup_ui()
 
     def set_breed_score_mode(self, mode: str):
@@ -421,7 +430,7 @@ class BatchResultsWidget(QWidget):
             breed_counter[b_short] += 1
 
             suit = r.get("suitability") or _score_to_suitability(
-                int(r.get("score", 0)), int(r.get("identified", 0))
+                int(r.get("score", 0)), int(r.get("identified", 0)), int(r.get("total", 0))
             )
             suit_counter[suit] += 1
 
@@ -482,13 +491,16 @@ class BatchResultsWidget(QWidget):
             f"<span style='color:#2f9e44; font-weight:bold;'>Репродуктор: {sc['Репродуктор']}</span> | "
             f"<span style='color:#5c940d; font-weight:bold;'>Селекция: {sc['Селекция']}</span> | "
             f"<span style='color:#b35c00; font-weight:bold;'>Себе: {sc['Себе и друзьям']}</span> | "
-            f"<span style='color:#c92a2a; font-weight:bold;'>Не пригодна: {sc['Не пригодна']}</span>"
+            f"<span style='color:#c92a2a; font-weight:bold;'>Не пригодна: {sc['Не пригодна']}</span> | "
+            f"{_INCOMPLETE_SAMPLE}: {sc[_INCOMPLETE_SAMPLE]}"
         )
         self.apiary_summary_frame.setVisible(True)
 
     @staticmethod
-    def _row_bg_color(score: int, identified: int) -> QColor:
-        suit = _score_to_suitability(score, identified)
+    def _row_bg_color(score: int, identified: int, total: int) -> QColor:
+        suit = _score_to_suitability(score, identified, total)
+        if suit == _INCOMPLETE_SAMPLE:
+            return QColor("#f1f3f5")
         if suit == "Элита":
             return QColor("#d3f9d8")
         if suit in ("Репродуктор", "Селекция"):
@@ -508,7 +520,7 @@ class BatchResultsWidget(QWidget):
             f"{float(data['alpatov_pct']):.1f}%",
             f"{float(data['mean_dsa']):.2f}",
             f"{float(data['mean_hi']):.3f}",
-            str(data["breed"]),
+            _INCOMPLETE_SAMPLE if data.get("suitability") == _INCOMPLETE_SAMPLE else str(data["breed"]),
             str(int(data["score"])),
         ]
 
@@ -518,12 +530,16 @@ class BatchResultsWidget(QWidget):
             row_font = QFont()
             row_font.setBold(True)
         else:
-            bg_color = self._row_bg_color(int(data["score"]), int(data["identified"]))
+            bg_color = self._row_bg_color(int(data["score"]), int(data["identified"]), int(data["total"]))
             fg_color = QColor("#1a1a1a")
             row_font = None
 
         for col, text in enumerate(values):
             item = QTableWidgetItem(text)
+            if col == 8 and data.get("suitability") == _INCOMPLETE_SAMPLE:
+                item.setToolTip(f"Мало крыльев для оценки семьи ({data['total']} шт.). Соберите 20-30 крыльев.")
+            elif col == 8 and data.get("verdict"):
+                item.setToolTip(data["verdict"])
             item.setBackground(bg_color)
             item.setForeground(fg_color)
             if row_font is not None:
@@ -592,10 +608,16 @@ class BatchResultsWidget(QWidget):
         images: Dict[str, ImageData],
         merged_entry: Optional[dict] = None,
         breed_score_mode: Optional[str] = None,
+        mating_mode: Optional[str] = None,
+        target_breed: Optional[str] = None,
     ):
         """Обновить результаты по всем изображениям через единый ColonyAnalysisService."""
         if breed_score_mode is not None:
             self.set_breed_score_mode(breed_score_mode)
+        if mating_mode is not None:
+            self.mating_mode = mating_mode
+        if target_breed is not None:
+            self.target_breed = target_breed
         score_mode = normalize_breed_score_mode(self.breed_score_mode)
         self.batch_results = {}
         self._raw_rows = []
@@ -614,10 +636,11 @@ class BatchResultsWidget(QWidget):
             for w in m_wings:
                 if getattr(w, "analysis", None) is None and hasattr(w, "analyze"):
                     w.analyze()
-            m_target_breed = merged_entry.get("target_breed")
+            m_target_breed = merged_entry.get("target_breed", self.target_breed)
             m_res = ColonyAnalysisService.analyze_wings(
                 m_wings,
                 target_breed=m_target_breed,
+                mating_mode=self.mating_mode,
                 breed_score_mode=score_mode,
             )
 
@@ -646,7 +669,8 @@ class BatchResultsWidget(QWidget):
                 "breed_short": m_breed_short,
                 "breed_key": m_res.dominant_breed_str,
                 "score": int(m_res.total_score),
-                "suitability": _score_to_suitability(int(m_res.total_score), int(m_res.identified)),
+                "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.total),
+                "verdict": m_res.verdict_title,
             }
             self._merged_row = merged_data
             self.batch_results["__merged__"] = merged_data
@@ -654,7 +678,9 @@ class BatchResultsWidget(QWidget):
         for path, img_data in with_wings:
             res = ColonyAnalysisService.analyze_image(
                 img_data,
+                target_breed=self.target_breed,
                 reanalyze_wings=True,
+                mating_mode=self.mating_mode,
                 breed_score_mode=score_mode,
             )
             analysis_results = img_data.analysis_results
@@ -692,7 +718,8 @@ class BatchResultsWidget(QWidget):
                 "breed_short": breed_short,
                 "breed_key": breed_key,
                 "score": score,
-                "suitability": _score_to_suitability(score, identified),
+                "suitability": _score_to_suitability(score, identified, total),
+                "verdict": res.verdict_title,
             }
             self._raw_rows.append(row_data)
             self.batch_results[path] = row_data
@@ -757,6 +784,9 @@ class BatchResultsWidget(QWidget):
 
     def _default_export_dir(self) -> Path:
         """Вернуть папку первого загруженного скана (или текущий каталог)."""
+        get_folder = getattr(self.window(), "_get_start_folder", None)
+        if get_folder is not None:
+            return get_folder()
         for row in self._raw_rows:
             p_str = row.get("path")
             if p_str and p_str != "__merged__":
@@ -786,7 +816,7 @@ class BatchResultsWidget(QWidget):
                     else:
                         entry["breed_short"] = _HYBRID_BREED_LABEL
                 entry["suitability"] = entry.get("suitability") or _score_to_suitability(
-                    int(entry.get("score", 0)), int(entry.get("identified", 0))
+                    int(entry.get("score", 0)), int(entry.get("identified", 0)), int(entry.get("total", 0))
                 )
                 if key == "__merged__":
                     merged_row = entry
@@ -868,7 +898,7 @@ class BatchResultsWidget(QWidget):
             mean_dsa = round(float(data.get("mean_dsa", 0.0)), 2)
             mean_hi = round(float(data.get("mean_hi", 0.0)), 3)
             score = int(data.get("score", 0))
-            suitability = _score_to_suitability(score, identified)
+            suitability = _score_to_suitability(score, identified, total)
 
             row_vals = [
                 str(data.get("filename", "")),
@@ -1008,6 +1038,9 @@ class BatchResultsWidget(QWidget):
 
         try:
             saved = self.export_batch_to_excel(Path(path))
+            set_folder = getattr(self.window(), "_set_current_folder", None)
+            if set_folder is not None:
+                set_folder(saved.parent)
             QMessageBox.information(self, "Успех", f"Сохранено:\n{saved}")
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Ошибка: {str(e)}")
@@ -1382,7 +1415,7 @@ class BatchResultsWidget(QWidget):
                     total_i = int(r.get("total", 0))
                     ident_i = int(r.get("identified", 0))
                     score_i = int(r.get("score", 0))
-                    suit_i = _score_to_suitability(score_i, ident_i)
+                    suit_i = _score_to_suitability(score_i, ident_i, total_i)
                     b_short = r.get("breed_short") or _HYBRID_BREED_LABEL
                     if b_short == _HYBRID_BREED_LABEL:
                         b_short_cell = "Помесь"
@@ -1572,6 +1605,9 @@ class BatchResultsWidget(QWidget):
 
         try:
             saved = self.export_summary_to_png(Path(path), dpi=200)
+            set_folder = getattr(self.window(), "_set_current_folder", None)
+            if set_folder is not None:
+                set_folder(saved.parent)
             QMessageBox.information(self, "Успех", f"Сводка сохранена:\n{saved}")
         except Exception as e:
             QMessageBox.critical(self, "Ошибка", f"Ошибка экспорта PNG: {str(e)}")

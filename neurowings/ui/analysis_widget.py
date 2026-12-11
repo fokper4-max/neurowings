@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QHeaderView, QScrollArea, QFileDialog, QMessageBox,
     QApplication, QFrame, QLineEdit, QComboBox
 )
-from PyQt5.QtCore import Qt, QSize, pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
 from ..core.constants import (
@@ -29,7 +29,6 @@ from ..core.calculations import (
     P4_STYLE_BALANCED,
     P4_STYLE_KARTASHOV,
     P4_STYLE_CBEEWING,
-    P4_STYLE_LABELS,
     normalize_p4_style,
 )
 from ..core.data_models import ImageData
@@ -246,6 +245,8 @@ def _call_generate_pdf_passport(
     queen_number: Optional[str] = None,
     tergite_color: Optional[str] = None,
     p4_style: Optional[str] = None,
+    apiary: str = "",
+    notes: str = "",
 ):
     """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
     kwargs = {
@@ -267,6 +268,10 @@ def _call_generate_pdf_passport(
         kwargs["tergite_color"] = tergite_color
     if p4_style and (has_var_kw or "p4_style" in params):
         kwargs["p4_style"] = p4_style
+    if apiary and (has_var_kw or "apiary" in params):
+        kwargs["apiary"] = apiary
+    if notes and (has_var_kw or "notes" in params):
+        kwargs["notes"] = notes
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -281,6 +286,7 @@ class AnalysisWidget(QWidget):
     open_breed_standards_requested = pyqtSignal()
     queen_number_changed = pyqtSignal(str)
     tergite_color_changed = pyqtSignal(str)
+    family_details_changed = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -372,15 +378,18 @@ class AnalysisWidget(QWidget):
         score_mode_row.addWidget(lbl_p4_style)
 
         self.p4_style_combo = QComboBox()
-        self.p4_style_combo.setMinimumWidth(245)
-        self.p4_style_combo.setMaximumWidth(330)
-        for style_key in (P4_STYLE_BALANCED, P4_STYLE_KARTASHOV, P4_STYLE_CBEEWING):
-            self.p4_style_combo.addItem(P4_STYLE_LABELS[style_key], style_key)
+        self.p4_style_combo.setMinimumWidth(180)
+        for style_key, label in (
+            (P4_STYLE_BALANCED, "Баланс NeuroWings"),
+            (P4_STYLE_KARTASHOV, "По осям жилок"),
+            (P4_STYLE_CBEEWING, "Внутренний угол"),
+        ):
+            self.p4_style_combo.addItem(label, style_key)
         self.p4_style_combo.setToolTip(
             "Выбор школы постановки точки 4 в острой развилке жилок (влияет на гантельный индекс HI):\n"
             "• Стандарт NeuroWings (баланс) - по умолчанию, проверено на макрофото Карники и сканах;\n"
             "• По осям жилок («Порода по крыльям» v.2.5, Рис. 15) - строго в пересечение осей тёмных жилок (чуть длиннее 3-4, ниже HI);\n"
-            "• Внутренний угол (CBeeWing / Кай Энгфер) - глубже в угол просвета ячейки (короче 3-4, выше HI).\n"
+            "• Внутренний угол (CBeeWing) - глубже в угол просвета ячейки (короче 3-4, выше HI).\n"
             "Меняет только автоматически найденные точки 4; ручные правки и загруженные .tps не затрагиваются."
         )
         self.p4_style_combo.currentIndexChanged.connect(self._on_p4_style_combo_changed)
@@ -425,6 +434,21 @@ class AnalysisWidget(QWidget):
 
         passport_meta_row.addStretch()
         main_layout.addLayout(passport_meta_row)
+
+        family_details_row = QHBoxLayout()
+        self.apiary_edit = QLineEdit()
+        self.notes_edit = QLineEdit()
+        for label, edit, limit, stretch in (
+            ("Пасека", self.apiary_edit, 100, 1),
+            ("Заметки", self.notes_edit, 300, 2),
+        ):
+            family_details_row.addWidget(QLabel(label))
+            edit.setMaxLength(limit)
+            edit.setPlaceholderText("Необязательно")
+            edit.setToolTip("Сохраняется в карточке семьи и выводится в PDF-паспорте")
+            edit.editingFinished.connect(self._on_family_details_edited)
+            family_details_row.addWidget(edit, stretch)
+        main_layout.addLayout(family_details_row)
 
         # Информационный баннер объединённой семьи (над analysis_table, не сдвигает её строки!)
         self.aggregate_banner = QFrame()
@@ -508,13 +532,14 @@ class AnalysisWidget(QWidget):
         analysis_header = self.analysis_table.horizontalHeader()
         analysis_header.setSectionResizeMode(0, QHeaderView.Fixed)
         analysis_header.setSectionResizeMode(1, QHeaderView.Stretch)
-        analysis_header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        analysis_header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        analysis_header.setSectionResizeMode(2, QHeaderView.Fixed)
+        analysis_header.setSectionResizeMode(3, QHeaderView.Fixed)
         analysis_header.setSectionResizeMode(4, QHeaderView.Stretch)
         self.analysis_table.setColumnWidth(0, 38)
-        score_header_item = self.analysis_table.horizontalHeaderItem(3)
-        if score_header_item is not None:
-            score_header_item.setSizeHint(QSize(150, 0))
+        self.analysis_table.setColumnWidth(2, 160)
+        self.analysis_table.setColumnWidth(3, 112)
+        self.analysis_table.setTextElideMode(Qt.ElideNone)
+        self.analysis_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.analysis_table.setWordWrap(True)
         self.analysis_table.setAlternatingRowColors(True)
         self.analysis_table.setStyleSheet("""
@@ -1003,6 +1028,32 @@ class AnalysisWidget(QWidget):
             self.queen_number_edit.setText(val)
             self.queen_number_edit.blockSignals(False)
 
+    def _family_details(self):
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            return self.aggregate_meta.get("apiary", ""), self.aggregate_meta.get("notes", "")
+        return getattr(self.current_data, "apiary", ""), getattr(self.current_data, "notes", "")
+
+    def _sync_family_details(self):
+        apiary, notes = self._family_details()
+        self.apiary_edit.setEnabled(self.current_data is not None)
+        self.notes_edit.setEnabled(self.current_data is not None)
+        self.apiary_edit.setText(apiary or "")
+        self.notes_edit.setText(notes or "")
+
+    def _on_family_details_edited(self):
+        apiary = self.apiary_edit.text().strip()
+        notes = self.notes_edit.text().strip()
+        if (apiary, notes) == self._family_details():
+            return
+        if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
+            self.aggregate_meta.update(apiary=apiary, notes=notes)
+        elif self.current_data is not None and not self.aggregate_mode:
+            self.current_data.apiary = apiary
+            self.current_data.notes = notes
+        else:
+            return
+        self.family_details_changed.emit(apiary, notes)
+
     def _on_tergite_color_combo_changed(self, _index: int):
         val = str(self.tergite_color_combo.currentData() or "").strip()
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
@@ -1115,6 +1166,7 @@ class AnalysisWidget(QWidget):
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
         self._sync_queen_number_edit()
         self._sync_tergite_color_combo()
+        self._sync_family_details()
         if self.aggregate_mode:
             image_data_obj = SimpleNamespace(
                 wings=image_data, analysis_results={}, analyze_all_wings=lambda: None
@@ -1667,6 +1719,7 @@ class AnalysisWidget(QWidget):
             default_path = str(self.current_data.path.with_name(f"{self.current_data.path.stem}_паспорт.pdf"))
             sample_name = self.current_data.path.stem
 
+        default_path = self._with_working_folder(default_path)
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить PDF-Паспорт пчелосемьи", default_path, "PDF Документ (*.pdf)"
         )
@@ -1703,7 +1756,10 @@ class AnalysisWidget(QWidget):
                 queen_number=self.get_queen_number(),
                 tergite_color=self.get_tergite_color(),
                 p4_style=self.p4_style,
+                apiary=self.apiary_edit.text().strip(),
+                notes=self.notes_edit.text().strip(),
             )
+            self._remember_export_folder(path)
             QMessageBox.information(self, "PDF-Паспорт готов", f"PDF-Паспорт пчелосемьи успешно сохранён:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка создания PDF", str(exc))
@@ -1774,14 +1830,26 @@ class AnalysisWidget(QWidget):
                 return
             default = str(self.current_data.path.with_suffix('.xlsx'))
 
-        path, _ = QFileDialog.getSaveFileName(self, "Экспорт анализа", default, "Excel (*.xlsx)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт анализа", self._with_working_folder(default), "Excel (*.xlsx)"
+        )
         if not path:
             return
         try:
             self._do_export(path)
+            self._remember_export_folder(path)
             QMessageBox.information(self, "Успех", f"Экспортировано:\n{path}")
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка экспорта", str(exc))
+
+    def _with_working_folder(self, pathname: str) -> str:
+        get_folder = getattr(self.window(), "_get_start_folder", None)
+        return str(get_folder() / Path(pathname).name) if get_folder is not None else pathname
+
+    def _remember_export_folder(self, pathname: str) -> None:
+        set_folder = getattr(self.window(), "_set_current_folder", None)
+        if set_folder is not None:
+            set_folder(Path(pathname).parent)
 
     def _do_export(self, path):
         """Выполнить экспорт в Excel (атомарная запись через временный файл)."""
@@ -1796,23 +1864,60 @@ class AnalysisWidget(QWidget):
         ws.title = "Анализ"
 
         ws.cell(1, 1, "Анализ результатов исследований").font = Font(bold=True, size=14)
+        titles = ("№", "Показатель", "Значение", "Баллы", "Правило расчёта",
+                  "Точность среднего (SE)", "Доля вне стандарта", "Отключено крыльев")
+        for col, title in enumerate(titles, 1):
+            ws.cell(2, col, title).font = Font(bold=True)
+
+        def write_cell(sheet, row, col, value, *, metric=False):
+            cell = sheet.cell(row, col, value)
+            if not metric:
+                cell.data_type = "s"
+                return
+            match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)(%|°|% Алпатов)?", value.strip())
+            if not match:
+                cell.data_type = "s"
+                return
+            number, unit = match.groups()
+            decimals = len(number.partition(".")[2])
+            fmt = "0" if decimals == 0 else "0." + "0" * decimals
+            if unit and unit.startswith("%"):
+                cell.value = float(number) / 100.0
+                cell.number_format = fmt + "%"
+            else:
+                cell.value = float(number) if decimals else int(number)
+                cell.number_format = fmt + ('"°"' if unit == "°" else "")
 
         for row in range(self.analysis_table.rowCount()):
             for col in range(self.analysis_table.columnCount()):
                 item = self.analysis_table.item(row, col)
-                if item:
-                    ws.cell(row + 3, col + 1, item.text())
+                if not item:
+                    continue
+                value = item.text()
+                if col == 2:
+                    if " ± " in value and re.fullmatch(r"[+-]?\d+\.\d+°? ± \d+\.\d+°?", value):
+                        value, sem = value.split(" ± ", 1)
+                        write_cell(ws, row + 3, 6, sem, metric=True)
+                    elif (outliers := re.fullmatch(r"(\d+) \((\d+\.\d+%)\)", value)):
+                        value, pct = outliers.groups()
+                        write_cell(ws, row + 3, 7, pct, metric=True)
+                    elif (active := re.fullmatch(r"(\d+) \(отключено: (\d+)\)", value)):
+                        value, disabled = active.groups()
+                        write_cell(ws, row + 3, 8, disabled, metric=True)
+                    elif (score := re.fullmatch(r"(-?\d+) из \d+", value)):
+                        value = score.group(1)
+                write_cell(ws, row + 3, col + 1, value, metric=col in (0, 2, 3))
 
         extra_row = self.analysis_table.rowCount() + 4
         queen_num = self.get_queen_number()
         if queen_num:
             ws.cell(extra_row, 1, "Номер матки:").font = Font(bold=True)
-            ws.cell(extra_row, 2, queen_num)
+            write_cell(ws, extra_row, 2, queen_num)
             extra_row += 1
         tergite_val = self.get_tergite_color()
         if tergite_val:
             ws.cell(extra_row, 1, "Окрас брюшка (тергиты):").font = Font(bold=True)
-            ws.cell(extra_row, 2, tergite_val)
+            write_cell(ws, extra_row, 2, tergite_val)
             extra_row += 1
 
         if self.aggregate_mode and isinstance(self.aggregate_meta, dict):
@@ -1824,7 +1929,7 @@ class AnalysisWidget(QWidget):
             else:
                 note_text = f"Объединённая семья «{sample_name}»"
             ws.cell(extra_row, 1, "Примечание:").font = Font(bold=True)
-            ws.cell(extra_row, 2, note_text)
+            write_cell(ws, extra_row, 2, note_text)
 
         ws2 = wb.create_sheet("Крылья")
         col_count = self.results_table.columnCount()
@@ -1847,7 +1952,7 @@ class AnalysisWidget(QWidget):
             for col in range(col_count):
                 item = self.results_table.item(row, col)
                 if item:
-                    ws2.cell(row + 2, col + 1, item.text())
+                    write_cell(ws2, row + 2, col + 1, item.text(), metric=col < 5)
 
         target = Path(path)
         fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix='.xlsx')

@@ -39,7 +39,7 @@ DEFAULT_AI_BASE_URL = "https://freshapplestudio.ru/uf-api/v1"
 DEFAULT_AI_PRIMARY_MODEL = "neurowings-morpho"
 DEFAULT_AI_FALLBACK_MODEL = "neurowings-morpho-fallback"
 
-_AI_USER_AGENT = "NeuroWings-AI/2.7.4"
+_AI_USER_AGENT = "NeuroWings-AI/2.7.5"
 _AI_CACHE_MAX_SIZE = 64
 
 _AI_RESPONSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -111,6 +111,7 @@ SYSTEM_PROMPT_APIARY = """Ты - опытный пчеловод-селекци�
 
 Строгие правила:
 - Только реальные названия семей и цифры из JSON, ничего не выдумывать.
+- Называй лучших для вывода маток только из top_best, кандидатов на замену только из worst_colonies. При пустом списке скажи, что таких семей нет. Пробы с менее 15 активными крыльями не оценивай как семьи и не присваивай им племенных титулов. Две группы на графике сами по себе не доказывают смешение пород.
 - Запрещены длинное и среднее тире - ставь только обычный дефис "-".
 - Не выводи рассуждения, сразу пиши итог на 200-320 слов в ровно 5 блоках:
 
@@ -782,6 +783,7 @@ def build_apiary_ai_payload(
         "selection_10_14": 0,
         "commercial_5_9": 0,
         "unsuitable_lt_5": 0,
+        "incomplete": 0,
     }
     collected_issues: List[str] = []
     seen_issues = set()
@@ -814,12 +816,14 @@ def build_apiary_ai_payload(
             "dsa": round(_safe_float(raw.get("dsa", raw.get("mean_dsa", 0.0))), 2),
             "hi": round(_safe_float(raw.get("hi", raw.get("mean_hi", 0.0))), 3),
             "verdict": sanitize_ai_text(str(raw.get("verdict", raw.get("verdict_title", "")) or "")),
+            "verdict_level": str(raw.get("verdict_level", "")),
             "issues": issues,
         }
         clean_items.append(item)
 
-        breeds_distribution[breed_ru] = breeds_distribution.get(breed_ru, 0) + 1
-        if score >= 17:
+        if wings_cnt < 15:
+            suitability["incomplete"] += 1
+        elif score >= 17:
             suitability["elite_17_18"] += 1
         elif score >= 15:
             suitability["reproducer_15_16"] += 1
@@ -829,6 +833,8 @@ def build_apiary_ai_payload(
             suitability["commercial_5_9"] += 1
         else:
             suitability["unsuitable_lt_5"] += 1
+        if wings_cnt >= 15:
+            breeds_distribution[breed_ru] = breeds_distribution.get(breed_ru, 0) + 1
 
         if issues:
             line = f"{name} ({breed_ru}): {', '.join(issues)}"
@@ -857,15 +863,15 @@ def build_apiary_ai_payload(
         }
 
     sorted_desc = sorted(
-        clean_items,
+        (it for it in clean_items if it["wings"] >= 15),
         key=lambda x: (x["score"], x["match_pct"], x["id_pct"]),
         reverse=True,
     )
     sorted_asc = list(reversed(sorted_desc))
 
-    scores = [it["score"] for it in clean_items]
-    matches = [it["match_pct"] for it in clean_items]
-    id_pcts = [it["id_pct"] for it in clean_items]
+    scores = [it["score"] for it in sorted_desc] or [0]
+    matches = [it["match_pct"] for it in sorted_desc] or [0.0]
+    id_pcts = [it["id_pct"] for it in sorted_desc] or [0.0]
     total_wings = sum(it["wings"] for it in clean_items)
     small_samples = [
         {"name": it["name"], "wings": it["wings"]}
@@ -895,8 +901,8 @@ def build_apiary_ai_payload(
             "min": round(min(id_pcts), 1),
             "max": round(max(id_pcts), 1),
         },
-        "top_best": sorted_desc[:5],
-        "worst_colonies": sorted_asc[:5],
+        "top_best": [it for it in sorted_desc if it["score"] >= 12 and it["verdict_level"] != "bad"][:5],
+        "worst_colonies": [it for it in sorted_asc if it["score"] < 10][:5],
         "shape_issues": collected_issues[:20],
         "small_samples": small_samples[:10],
     }

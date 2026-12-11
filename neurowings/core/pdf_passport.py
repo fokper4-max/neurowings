@@ -13,6 +13,8 @@ import textwrap
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Union
+import matplotlib
+import matplotlib.style
 import numpy as np
 
 from .constants import (
@@ -80,6 +82,13 @@ def _compute_axis_limits(
     return lo, hi
 
 
+@matplotlib.style.context("default")
+@matplotlib.rc_context({
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "font.family": "DejaVu Sans",
+    "text.parse_math": False,
+})
 def generate_pdf_passport(
     data: Union[ImageData, List[Wing]],
     output_path: Union[str, Path],
@@ -90,6 +99,8 @@ def generate_pdf_passport(
     queen_number: Optional[str] = None,
     tergite_color: Optional[str] = None,
     p4_style: Optional[str] = None,
+    apiary: Optional[str] = None,
+    notes: Optional[str] = None,
 ) -> Path:
     """
     Сгенерировать двухстраничный PDF-Паспорт морфометрии пчелосемьи (формат A4):
@@ -109,8 +120,6 @@ def generate_pdf_passport(
 
     Возвращает путь к созданному PDF-файлу.
     """
-    import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle, FancyBboxPatch
     from matplotlib.gridspec import GridSpec
@@ -129,6 +138,10 @@ def generate_pdf_passport(
             queen_number = getattr(data, "queen_number", "")
         if not tergite_color:
             tergite_color = getattr(data, "tergite_color", "")
+        if apiary is None:
+            apiary = getattr(data, "apiary", "")
+        if notes is None:
+            notes = getattr(data, "notes", "")
     else:
         wings = list(data or [])
         default_title = "Сводная проба"
@@ -148,7 +161,6 @@ def generate_pdf_passport(
         reanalyze_wings=not isinstance(data, list),
     )
 
-    plt.style.use("default")
     # Лист A4 вертикальный (8.27 x 11.69 дюймов)
     fig = plt.figure(figsize=(8.27, 11.69), dpi=150)
     fig.patch.set_facecolor("#ffffff")
@@ -659,6 +671,14 @@ def generate_pdf_passport(
         date_str=date_str,
         queen_clean=queen_clean,
         tergite_clean=tergite_clean,
+        family_details=tuple(
+            f"{label}: {cleaned}"
+            for label, value, limit in (("Пасека", apiary, 100), ("Заметки", notes, 300))
+            if (cleaned := textwrap.shorten(
+                str(value or "").replace(chr(0x2014), "-").replace(chr(0x2013), "-"),
+                width=limit, placeholder="...",
+            ))
+        ),
         eff_p4_style=eff_p4_style,
         bg_hex=bg_hex,
         border_hex=border_hex,
@@ -697,6 +717,11 @@ def _plural_ru_wings(n: int) -> str:
     return f"{n} крыльев"
 
 
+def _format_wing_numbers(numbers: List[int]) -> str:
+    preview = ", ".join(f"№{n}" for n in numbers[:6])
+    return f"{preview} и ещё {len(numbers) - 6}" if len(numbers) > 6 else preview
+
+
 def _build_plain_language_page(
     *,
     res: ColonyAnalysisResult,
@@ -704,6 +729,7 @@ def _build_plain_language_page(
     date_str: str,
     queen_clean: str,
     tergite_clean: str,
+    family_details: tuple[str, ...],
     eff_p4_style: str,
     bg_hex: str,
     border_hex: str,
@@ -812,19 +838,21 @@ def _build_plain_language_page(
         )
 
     if res.not_identified > 0:
-        out_hint = ""
-        if wings_out:
-            nums_preview = ", ".join(f"№{n}" for n in wings_out[:6])
-            w_lbl = "крыло" if len(wings_out) == 1 else "крылья"
-            out_hint = f" В первую очередь проверьте в таблице {w_lbl} {nums_preview}: иногда точка чуть съехала или попалась залётная пчела."
-        verb_out = "вышло" if (res.not_identified % 10 == 1 and res.not_identified % 100 != 11) else "вышли"
+        all_out = res.wings_out_of_all_breeds
+        out_hint = f" ({_format_wing_numbers(all_out)})" if all_out else ""
         b1_bullets.append(
-            f"• Выбросы (необычные крылья): {_plural_ru_wings(res.not_identified)} ({res.not_id_pct:.1f}%) "
-            f"{verb_out} за рамки чистых пород (штраф {res.penalty_not_id} б.).{out_hint}"
+            f"• Выбросы за рамками всех чистых пород: {_plural_ru_wings(res.not_identified)}{out_hint} "
+            f"({res.not_id_pct:.1f}%, штраф {res.penalty_not_id} б.)."
         )
     else:
         b1_bullets.append(
             "• Выбросов нет (0 штрафов): все проверенные крылья попали в рамки классических пород."
+        )
+    outside_all = set(res.wings_out_of_all_breeds)
+    additional_out = [n for n in wings_out if n not in outside_all]
+    if res.eval_breed and additional_out:
+        b1_bullets.append(
+            f"• Дополнительно за рамками основной породы: {_format_wing_numbers(additional_out)}."
         )
 
     if res.ci_score == 2 and res.hi_score == 2:
@@ -1004,8 +1032,10 @@ def _build_plain_language_page(
             meta_parts.append(f"Матка №: {queen_clean}")
         if tergite_clean:
             meta_parts.append(f"Тергиты: {tergite_clean}")
-        meta_line = "  |  ".join(meta_parts)
-        h_header = pad_t + 0.024 * scale + 0.016 * scale + len(lead_lines) * (0.0145 * scale) + pad_b
+        meta_lines = ["  |  ".join(meta_parts)]
+        for detail in family_details:
+            meta_lines.extend(textwrap.wrap(detail, width=wrap_w))
+        h_header = pad_t + (0.024 + 0.016 * len(meta_lines) + 0.0145 * len(lead_lines)) * scale + pad_b
 
         # Блок 1
         b1_wrapped = [_wrap_block(b, wrap_w) for b in b1_bullets]
@@ -1046,7 +1076,7 @@ def _build_plain_language_page(
             "gap": gap,
             "item_gap": item_gap,
             "lead_lines": lead_lines,
-            "meta_line": meta_line,
+            "meta_lines": meta_lines,
             "h_header": h_header,
             "b1_wrapped": b1_wrapped,
             "h_b1": h_b1,
@@ -1101,11 +1131,11 @@ def _build_plain_language_page(
     )
     ax.text(
         left_x + pad_x, y_cur - lay["pad_t"] - 0.023 * sc,
-        lay["meta_line"],
-        fontsize=7.6 * sc, color="#475569", va="top", zorder=2,
+        "\n".join(lay["meta_lines"]),
+        fontsize=7.6 * sc, color="#475569", va="top", linespacing=1.28, zorder=2,
     )
     ax.text(
-        left_x + pad_x, y_cur - lay["pad_t"] - 0.040 * sc,
+        left_x + pad_x, y_cur - lay["pad_t"] - (0.024 + 0.016 * len(lay["meta_lines"])) * sc,
         "\n".join(lay["lead_lines"]),
         fontsize=8.6 * sc, fontweight="semibold", color="#1e293b", va="top", linespacing=1.28, zorder=2,
     )

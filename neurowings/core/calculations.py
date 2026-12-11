@@ -408,7 +408,7 @@ P4_STYLE_CBEEWING = "cbeewing_inner"
 P4_STYLE_LABELS: Dict[str, str] = {
     P4_STYLE_BALANCED: "Стандарт NeuroWings (баланс)",
     P4_STYLE_KARTASHOV: "По осям жилок («Порода по крыльям» v.2.5, Рис. 15)",
-    P4_STYLE_CBEEWING: "Внутренний угол (CBeeWing / Кай Энгфер)",
+    P4_STYLE_CBEEWING: "Внутренний угол (CBeeWing)",
 }
 
 P4_STYLE_SHORT_LABELS: Dict[str, str] = {

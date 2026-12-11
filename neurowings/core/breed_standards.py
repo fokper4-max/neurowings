@@ -248,6 +248,7 @@ def has_custom_breed_standards() -> bool:
             or c["enabled"] != d["enabled"]
             or c["name_ru"] != d["name_ru"]
             or c["short_ru"] != d["short_ru"]
+            or c["color"].lower() != d["color"].lower()
             or any(abs(a - b) > 1e-6 for a, b in zip(c["ci"], d["ci"]))
             or any(abs(a - b) > 1e-6 for a, b in zip(c["dsa"], d["dsa"]))
             or any(abs(a - b) > 1e-6 for a, b in zip(c["hi"], d["hi"]))
@@ -446,7 +447,7 @@ def explain_wing_out_of_standard(
     }
 
 
-# Немецкий строгий стандарт Среднерусской (Mellifera) из CBeeWing / nordbiene.de (Кай Энгфер)
+# Немецкий строгий стандарт Среднерусской (Mellifera) из CBeeWing / nordbiene.de
 CBEEWING_MELLIFERA_BOUNDS: Dict[str, List[float]] = {
     "ci": [1.00, 1.90],
     "dsa": [-12.00, 0.00],
@@ -457,7 +458,7 @@ CBEEWING_MELLIFERA_BOUNDS: Dict[str, List[float]] = {
 def get_cbeewing_preset_entries(base_entries: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """
     Вернуть список эталонов с немецкими строгими границами Среднерусской (Mellifera)
-    из программы CBeeWing (Кай Энгфер / nordbiene.de: CI 1.00..1.90, DsA -12..0, HI 0.600..0.923).
+    из программы CBeeWing (nordbiene.de: CI 1.00..1.90, DsA -12..0, HI 0.600..0.923).
     Остальные породы сохраняются.
     """
     entries = copy.deepcopy(base_entries) if base_entries else get_default_breed_entries()

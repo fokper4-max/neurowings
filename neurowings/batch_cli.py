@@ -1,5 +1,13 @@
 """Offline batch recognition, reproducible overlay export, and smoke-export diagnostics."""
-import argparse, hashlib, inspect, json, os, sys, traceback
+import argparse
+import hashlib
+import inspect
+import json
+import os
+import shutil
+import sys
+import tempfile
+import traceback
 from pathlib import Path
 
 
@@ -158,73 +166,152 @@ def run_smoke_export(output_dir: str) -> int:
         traceback.print_exc()
         return 1
 
-def main(args):
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--recognize',required=True)
-    parser.add_argument('--output',required=True)
-    parser.add_argument('--power-mode',default='auto',choices=['auto','ultra_quality','turbo_speed','eco'])
-    opts=parser.parse_args(args)
+def _write_recognition_result(photo, output, wings):
+    from PIL import Image, ImageDraw, ImageFont
+
+    from .core.data_models import ImageData
+    from .core.image_io import read_rgb
+    from .core.tps_io import save_tps_from_image
+
+    output.mkdir(parents=True, exist_ok=True)
+    rgb = read_rgb(photo)
+    wings.sort(key=lambda wing: (round(wing.get_center()[1] / 400), wing.get_center()[0]))
+    rows = [wing.get_active_points() for wing in wings]
+    normalized_name = f"{photo.stem}-normalized.jpg"
+    overlay_name = f"{photo.stem}-points.jpg"
+
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        staging = Path(staging)
+        normalized = staging / normalized_name
+        Image.fromarray(rgb).save(normalized, quality=98)
+        data = ImageData(normalized, wings=wings, width=rgb.shape[1], height=rgb.shape[0])
+        tps_path = normalized.with_suffix(".tps")
+        save_tps_from_image(data, tps_path)
+        (staging / "points.json").write_text(json.dumps(rows, default=float), encoding="utf-8")
+
+        overlay = Image.fromarray(rgb)
+        draw = ImageDraw.Draw(overlay)
+        try:
+            point_font = ImageFont.load_default(size=22)
+            wing_font = ImageFont.load_default(size=46)
+        except TypeError:
+            point_font = wing_font = ImageFont.load_default()
+        for i, points in enumerate(rows, 1):
+            if not points:
+                continue
+            for j, (x, y) in enumerate(points, 1):
+                draw.ellipse((x - 1, y - 1, x + 1, y + 1), fill="red")
+                draw.text((x + 4, y - 16), str(j), fill="blue", font=point_font)
+            cx = sum(x for x, _ in points) / len(points)
+            cy = sum(y for _, y in points) / len(points)
+            draw.text((cx, cy - 120), f"[{i}]", fill="blue", font=wing_font, stroke_width=1, stroke_fill="white")
+        overlay.save(staging / overlay_name, quality=95)
+
+        created = []
+        try:
+            for name in (normalized_name, tps_path.name, "points.json", overlay_name):
+                destination = output / name
+                with (staging / name).open("rb") as source, destination.open("xb") as target:
+                    created.append(destination)
+                    shutil.copyfileobj(source, target)
+        except OSError:
+            for destination in created:
+                destination.unlink()
+            raise
+
+    return len(wings), sum(map(len, rows))
+
+
+def main(args=None):
+    parser = argparse.ArgumentParser(description="Распознавание крыльев на одном скане или в папке.")
+    parser.add_argument("--recognize", required=True, type=Path, metavar="СКАН_ИЛИ_ПАПКА")
+    parser.add_argument("--output", required=True, type=Path, metavar="ПАПКА_РЕЗУЛЬТАТОВ")
+    parser.add_argument("--power-mode", default="auto", choices=["auto", "ultra_quality", "turbo_speed", "eco"])
+    opts = parser.parse_args(args)
+
+    from .core.constants import ALLOWED_IMAGE_EXTENSIONS, APP_VERSION
+
+    source = opts.recognize.resolve()
+    output = opts.output.resolve()
+    is_batch = source.is_dir()
+    if is_batch:
+        if source == output:
+            parser.error("Для результатов выберите отдельную папку.")
+        photos = sorted(
+            photo for photo in source.rglob("*")
+            if photo.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
+            and not photo.is_symlink() and photo.is_file()
+            and not (output.is_relative_to(source) and photo.is_relative_to(output))
+        )
+    else:
+        photos = [source] if source.is_file() else []
+    if not photos:
+        parser.error(f"Не найдено снимков для обработки: {source}")
+
     import torch
     from ultralytics import YOLO
-    from PyQt5.QtWidgets import QApplication
-    from .core.constants import APP_VERSION
+
     from .core.hardware_profiler import HardwareProfiler
-    from .core.image_io import read_rgb
-    from .core.data_models import ImageData
-    from .core.tps_io import save_tps_from_image
-    from .workers.processing import ProcessingWorker
-    from PIL import Image
-    out=Path(opts.output);out.mkdir(parents=True,exist_ok=True)
-    photo=Path(opts.recognize)
-    root=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent))
-    models=Path(os.environ.get('NEUROWINGS_MODELS_DIR', str(root/'models')))
-    manifest=json.loads((Path(__file__).parent/'core/model_manifest.json').read_text())
-    for name in ['yolo_detect_best.pt','yolo_pose_best.pt']:
-        if hashlib.sha256((models/name).read_bytes()).hexdigest()!=manifest[name]:
-            raise ValueError('Model checksum mismatch: '+name)
+    from .core.image_io import validate_image
     from .core.models import load_stage2_model, load_subpixel_model, load_stage2_portable_model
-    profile=HardwareProfiler.apply_profile(opts.power_mode)
-    device=torch.device(profile.device if profile.device in ('cuda','mps') else 'cpu')
-    m_s2 = load_stage2_model(models/'stage2_best.pth', device) if (models/'stage2_best.pth').exists() else None
-    m_sp = load_subpixel_model(models/'subpixel_best.pth', device) if (models/'subpixel_best.pth').exists() else None
-    m_port = load_stage2_portable_model(models/'stage2_portable.pth', device) if (models/'stage2_portable.pth').exists() else None
-    worker=ProcessingWorker(
-        [photo],
-        YOLO(str(models/'yolo_detect_best.pt')),
-        YOLO(str(models/'yolo_pose_best.pt')),
-        m_s2,
-        device,
-        model_subpixel=m_sp,
-        model_stage2_portable=m_port,
-        enable_refinement=True,
-        compute_profile=profile,
-    )
-    result={};errors=[]
-    worker.finished.connect(result.update);worker.error.connect(errors.append)
-    worker.run()
-    if errors: raise RuntimeError(errors)
-    wings=result[str(photo)]
-    wings.sort(key=lambda w:(round(w.get_center()[1]/400),w.get_center()[0]))
-    rgb=read_rgb(photo)
-    dest=out/(photo.stem+'-normalized.jpg');Image.fromarray(rgb).save(dest,quality=98)
-    data=ImageData(dest,wings=wings,width=rgb.shape[1],height=rgb.shape[0])
-    save_tps_from_image(data,dest.with_suffix('.tps'))
-    rows=[w.get_active_points() for w in wings]
-    (out/'points.json').write_text(json.dumps(rows, default=float))
-    from PIL import ImageDraw, ImageFont
-    overlay=Image.fromarray(rgb)
-    draw=ImageDraw.Draw(overlay)
-    try:
-        point_font=ImageFont.load_default(size=22)
-        wing_font=ImageFont.load_default(size=46)
-    except TypeError:
-        point_font=wing_font=ImageFont.load_default()
-    for i,points in enumerate(rows):
-        for j,(x,y) in enumerate(points):
-            draw.ellipse((x-1,y-1,x+1,y+1),fill='red')
-            draw.text((x+4,y-16),str(j+1),fill='blue',font=point_font)
-        cx=sum(p[0] for p in points)/8;cy=sum(p[1] for p in points)/8
-        draw.text((cx,cy-120),'['+str(i+1)+']',fill='blue',font=wing_font,stroke_width=1,stroke_fill='white')
-    overlay.save(out/(photo.stem+'-points.jpg'),quality=95)
-    print(json.dumps({'wings':len(wings),'points':sum(map(len,rows)),'version':APP_VERSION}),flush=True)
-    return 0
+    from .workers.processing import ProcessingWorker
+
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    models = Path(os.environ.get("NEUROWINGS_MODELS_DIR", str(root / "models")))
+    manifest = json.loads((Path(__file__).parent / "core/model_manifest.json").read_text())
+    for name in ("yolo_detect_best.pt", "yolo_pose_best.pt"):
+        if hashlib.sha256((models / name).read_bytes()).hexdigest() != manifest[name]:
+            raise ValueError(f"Контрольная сумма модели не совпала: {name}")
+    profile = HardwareProfiler.apply_profile(opts.power_mode)
+    device = torch.device(profile.device if profile.device in ("cuda", "mps") else "cpu")
+    detector = YOLO(str(models / "yolo_detect_best.pt"))
+    pose = YOLO(str(models / "yolo_pose_best.pt"))
+    stage2_path = models / "stage2_best.pth"
+    subpixel_path = models / "subpixel_best.pth"
+    portable_path = models / "stage2_portable.pth"
+    stage2 = load_stage2_model(stage2_path, device) if stage2_path.exists() else None
+    subpixel = load_subpixel_model(subpixel_path, device) if subpixel_path.exists() else None
+    portable = load_stage2_portable_model(portable_path, device) if portable_path.exists() else None
+
+    report = []
+    for photo in photos:
+        try:
+            validate_image(photo)
+            worker = ProcessingWorker(
+                [photo], detector, pose, stage2, device,
+                model_subpixel=subpixel, model_stage2_portable=portable,
+                enable_refinement=True, compute_profile=profile,
+            )
+            result = {}
+            errors = []
+            worker.finished.connect(result.update)
+            worker.error.connect(errors.append)
+            worker.run()
+            if errors or str(photo) not in result:
+                raise RuntimeError(errors[0] if errors else "Нет результата обработки.")
+            result_dir = output / photo.relative_to(source) if is_batch else output
+            wings, points = _write_recognition_result(photo, result_dir, result[str(photo)])
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Ошибка обработки «{photo.name}»: {exc}", file=sys.stderr, flush=True)
+            continue
+        report.append({"source": str(photo), "output": str(result_dir), "wings": wings, "points": points})
+
+    if is_batch:
+        payload = {
+            "version": APP_VERSION,
+            "processed": len(report),
+            "failed": len(photos) - len(report),
+            "wings": sum(item["wings"] for item in report),
+            "points": sum(item["points"] for item in report),
+            "files": report,
+        }
+    elif report:
+        payload = {"wings": report[0]["wings"], "points": report[0]["points"], "version": APP_VERSION}
+    else:
+        return 1
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+    return int(len(report) != len(photos))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

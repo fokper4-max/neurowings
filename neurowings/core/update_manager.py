@@ -65,6 +65,26 @@ class UpdateError(RuntimeError):
     """Raised when update metadata or download is invalid."""
 
 
+def _check_update_cancelled(is_cancelled):
+    if is_cancelled is not None and is_cancelled():
+        raise UpdateError("Обновление остановлено.")
+
+
+def _read_update_response(response, is_cancelled, limit=-1):
+    if is_cancelled is None:
+        return response.read() if limit < 0 else response.read(limit)
+    read = getattr(response, "read1", response.read)
+    data = bytearray()
+    while limit < 0 or len(data) < limit:
+        _check_update_cancelled(is_cancelled)
+        chunk = read(65536 if limit < 0 else min(65536, limit - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    _check_update_cancelled(is_cancelled)
+    return data
+
+
 def parse_semver(version: str) -> Optional[Tuple[int, ...]]:
     """Extract leading 2-4 numeric semver components (e.g. 'v2.3.0' -> (2, 3, 0)).
 
@@ -491,7 +511,7 @@ def _extract_sha256_from_checksum_text(text: str, asset_name: str = "") -> str:
     return m_any.group(1).lower() if m_any else ""
 
 
-def resolve_release_sha256(release_info: dict, timeout: int = 12) -> dict:
+def resolve_release_sha256(release_info: dict, timeout: int = 12, *, is_cancelled=None) -> dict:
     """Return a copy of release_info, resolving sha256 from sha256_url if missing."""
     result = dict(release_info or {})
     existing = str(result.get("sha256") or "").strip().lower()
@@ -504,15 +524,16 @@ def resolve_release_sha256(release_info: dict, timeout: int = 12) -> dict:
     if not sha256_url or not _is_trusted_sha256_url(sha256_url, download_url):
         return result
 
+    _check_update_cancelled(is_cancelled)
     try:
         sha_req = Request(sha256_url, headers={"User-Agent": USER_AGENT})
         with urlopen(sha_req, timeout=timeout, context=_ssl_context()) as sha_resp:
-            sha_text = sha_resp.read(65536).decode("utf-8", errors="ignore")
+            sha_text = _read_update_response(sha_resp, is_cancelled, limit=65536).decode("utf-8", errors="ignore")
         digest = _extract_sha256_from_checksum_text(sha_text, str(result.get("asset_name") or ""))
         if digest:
             result["sha256"] = digest
     except Exception:
-        pass
+        _check_update_cancelled(is_cancelled)
     return result
 
 
@@ -542,7 +563,7 @@ def _release_sort_cmp(a: dict, b: dict) -> int:
     return 0
 
 
-def fetch_available_releases(timeout: int = 12, limit: int = 20) -> List[dict]:
+def fetch_available_releases(timeout: int = 12, limit: int = 20, *, is_cancelled=None) -> List[dict]:
     """Fetch, normalize, sort, and deduplicate GitHub Releases with .exe assets."""
     url = APP_GITHUB_RELEASES_LIST_API_URL
     if limit and limit > 20:
@@ -558,8 +579,9 @@ def fetch_available_releases(timeout: int = 12, limit: int = 20) -> List[dict]:
         "Accept": "application/vnd.github+json",
     }
     request = Request(url, headers=headers)
+    _check_update_cancelled(is_cancelled)
     with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
-        data = json.loads(response.read().decode("utf-8"))
+        data = json.loads(_read_update_response(response, is_cancelled))
 
     if isinstance(data, dict):
         raw_items = [data]
@@ -582,7 +604,7 @@ def fetch_available_releases(timeout: int = 12, limit: int = 20) -> List[dict]:
     return releases
 
 
-def fetch_update_feed(feed_url: str = "", timeout: int = 12) -> dict:
+def fetch_update_feed(feed_url: str = "", timeout: int = 12, *, is_cancelled=None) -> dict:
     """Load and normalize update feed JSON (tries GitHub Releases API first, then fallback feed)."""
     if isinstance(feed_url, (list, tuple)):
         candidate_urls = [str(u).strip() for u in feed_url if str(u).strip()]
@@ -602,6 +624,7 @@ def fetch_update_feed(feed_url: str = "", timeout: int = 12) -> dict:
 
     last_exc = None
     for url in candidate_urls:
+        _check_update_cancelled(is_cancelled)
         try:
             headers = {
                 "User-Agent": USER_AGENT,
@@ -612,12 +635,13 @@ def fetch_update_feed(feed_url: str = "", timeout: int = 12) -> dict:
                 headers["Accept"] = "application/vnd.github+json"
             request = Request(url, headers=headers)
             with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
-                data = json.loads(response.read().decode("utf-8"))
+                data = json.loads(_read_update_response(response, is_cancelled))
+            _check_update_cancelled(is_cancelled)
             info = normalize_update_info(data, url)
             if info is None:
                 raise UpdateError("В ответе сервера обновлений не найден подходящий релиз с EXE-файлом.")
             if not info.get("sha256") and info.get("sha256_url"):
-                info = resolve_release_sha256(info, timeout=min(timeout, 5))
+                info = resolve_release_sha256(info, timeout=min(timeout, 5), is_cancelled=is_cancelled)
             return info
         except Exception as exc:
             last_exc = exc
@@ -627,7 +651,7 @@ def fetch_update_feed(feed_url: str = "", timeout: int = 12) -> dict:
     raise UpdateError("Не удалось загрузить информацию об обновлениях.")
 
 
-def fetch_update_bundle(feed_url: str = "", timeout: int = 12) -> dict:
+def fetch_update_bundle(feed_url: str = "", timeout: int = 12, *, is_cancelled=None) -> dict:
     """Fetch latest update info together with all available releases in a single GitHub API request."""
     url_str = str(feed_url or "").strip()
     use_github_list = (
@@ -636,12 +660,14 @@ def fetch_update_bundle(feed_url: str = "", timeout: int = 12) -> dict:
     )
 
     if use_github_list:
+        _check_update_cancelled(is_cancelled)
         try:
-            releases = fetch_available_releases(timeout=timeout)
+            releases = fetch_available_releases(timeout=timeout, is_cancelled=is_cancelled)
+            _check_update_cancelled(is_cancelled)
             if releases:
                 latest = dict(releases[0])
                 if not latest.get("sha256") and latest.get("sha256_url"):
-                    latest = resolve_release_sha256(latest, timeout=timeout)
+                    latest = resolve_release_sha256(latest, timeout=timeout, is_cancelled=is_cancelled)
                     releases[0] = dict(latest)
                     if latest.get("sha256"):
                         _mark_duplicate_binaries(releases)
@@ -653,7 +679,8 @@ def fetch_update_bundle(feed_url: str = "", timeout: int = 12) -> dict:
         except Exception:
             pass
 
-    latest = fetch_update_feed(feed_url, timeout=timeout)
+    _check_update_cancelled(is_cancelled)
+    latest = fetch_update_feed(feed_url, timeout=timeout, is_cancelled=is_cancelled)
     return {
         "latest": latest,
         "releases": [latest],
@@ -722,7 +749,9 @@ def _ssl_context():
     return ssl.create_default_context()
 
 
-def download_update(info: dict, destination: Path, progress_callback=None, timeout: int = 30) -> Path:
+def download_update(
+    info: dict, destination: Path, progress_callback=None, timeout: int = 30, *, is_cancelled=None,
+) -> Path:
     """Download the update EXE to destination."""
     download_url = info.get("download_url", "").strip()
     if not download_url:
@@ -739,39 +768,52 @@ def download_update(info: dict, destination: Path, progress_callback=None, timeo
         raise UpdateError("Для обновления обязательна корректная SHA256.")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = destination.with_suffix(destination.suffix + ".part")
+    temp_path = None
 
     request = Request(download_url, headers={"User-Agent": USER_AGENT})
-    with urlopen(request, timeout=timeout, context=_ssl_context()) as response, temp_path.open("wb") as fh:
-        total_header = response.headers.get("Content-Length")
-        total_bytes = int(total_header) if total_header and total_header.isdigit() else int(info.get("asset_size") or 0)
-        downloaded = 0
+    try:
+        _check_update_cancelled(is_cancelled)
+        with urlopen(request, timeout=timeout, context=_ssl_context()) as response:
+            with tempfile.NamedTemporaryFile(
+                dir=destination.parent, prefix=destination.name + ".", suffix=".part", delete=False,
+            ) as fh:
+                temp_path = Path(fh.name)
+                total_header = response.headers.get("Content-Length")
+                total_bytes = int(total_header) if total_header and total_header.isdigit() else int(info.get("asset_size") or 0)
+                downloaded = 0
+                read = response.read
+                if is_cancelled is not None:
+                    read = getattr(response, "read1", read)
 
-        while True:
-            chunk = response.read(1024 * 512)
-            if not chunk:
-                break
-            fh.write(chunk)
-            downloaded += len(chunk)
-            if progress_callback:
-                progress_callback(downloaded, total_bytes)
+                while True:
+                    _check_update_cancelled(is_cancelled)
+                    chunk = read(1024 * 512)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback:
+                        progress_callback(downloaded, total_bytes)
 
-    if expected:
-        actual_sha256 = _sha256(temp_path)
-        if actual_sha256 != expected:
+        if total_bytes > 0 and downloaded != total_bytes:
+            raise UpdateError("Загрузка прервалась. Получен неполный файл обновления.")
+        _check_update_cancelled(is_cancelled)
+        if expected:
+            if _sha256(temp_path) != expected:
+                raise UpdateError("Контрольная сумма обновления не совпадает.")
+        else:
+            # Для GitHub Releases без SHA256 проверяем размер и PE-заголовок.
+            with temp_path.open("rb") as fh:
+                magic = fh.read(2)
+            if downloaded <= 1_000_000 or magic != b"MZ":
+                raise UpdateError("Скачанный EXE-файл повреждён или имеет недопустимый размер.")
+
+        _check_update_cancelled(is_cancelled)
+        temp_path.replace(destination)
+        return destination
+    finally:
+        if temp_path is not None:
             temp_path.unlink(missing_ok=True)
-            raise UpdateError("Контрольная сумма обновления не совпадает.")
-    else:
-        # Для GitHub Releases без SHA256 проверяем размер (> 1 МБ) и PE-заголовок MZ
-        actual_size = temp_path.stat().st_size
-        with temp_path.open("rb") as fh:
-            magic = fh.read(2)
-        if actual_size <= 1_000_000 or magic != b"MZ":
-            temp_path.unlink(missing_ok=True)
-            raise UpdateError("Скачанный EXE-файл повреждён или имеет недопустимый размер.")
-
-    temp_path.replace(destination)
-    return destination
 
 
 def _build_clean_windows_env() -> dict:

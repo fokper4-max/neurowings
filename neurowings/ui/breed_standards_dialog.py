@@ -118,7 +118,7 @@ class BreedStandardsDialog(QDialog):
         self.btn_cbeewing = QPushButton("🇩🇪 СР: CBeeWing (Кай)")
         self.btn_cbeewing.setToolTip(
             "Подставить для Среднерусской (Mellifera) строгие немецкие границы CBeeWing / nordbiene.de "
-            "(Кай Энгфер: CI 1.00-1.90, DsA -12..0°, HI 0.600-0.923)"
+            "(CBeeWing: CI 1.00-1.90, DsA -12..0°, HI 0.600-0.923)"
         )
         self.btn_cbeewing.clicked.connect(self._on_apply_cbeewing_preset)
         actions_row.addWidget(self.btn_cbeewing)
@@ -342,6 +342,7 @@ class BreedStandardsDialog(QDialog):
                 e["key"] == d["key"]
                 and e["enabled"] == d["enabled"]
                 and e["name_ru"] == d["name_ru"]
+                and e["color"].lower() == d["color"].lower()
                 and abs(e["ci"][0] - d["ci"][0]) < 1e-6
                 and abs(e["ci"][1] - d["ci"][1]) < 1e-6
                 and abs(e["dsa"][0] - d["dsa"][0]) < 1e-6

@@ -67,6 +67,10 @@ class Wing:
     p4_balanced_anchor: Optional[Tuple[float, float]] = None
     p4_style_applied: str = P4_STYLE_BALANCED
 
+    template_points_pending: List[int] = field(default_factory=list)
+    external_tps_row: Optional[int] = None
+    is_mirrored: bool = False
+
     def can_apply_p4_style(self) -> bool:
         """Проверить, была ли точка 4 (P4) поставлена автоматически (не вручную и не из эталонного .tps)."""
         if len(self.points) != 8:
@@ -147,7 +151,8 @@ class Wing:
         return result
     
     def analyze(self, image_height: Optional[int] = None, image_width: Optional[int] = None,
-                round_coords: bool = True, invert_y: Optional[bool] = None):
+                round_coords: bool = True, invert_y: Optional[bool] = None,
+                rounding_offsets: Optional[Tuple[int, int]] = None):
         """
         Выполнить анализ крыла
         
@@ -161,7 +166,9 @@ class Wing:
         """
         points = self.get_active_points()
         reason = ""
-        if len(points) != 8 or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+        if self.template_points_pending:
+            reason = "Шаблон: поставьте все 8 точек на пересечения жилок"
+        elif len(points) != 8 or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
             reason = "Не все 8 точек расставлены на крыле"
         elif any(x < 0 or y < 0 or (image_width and x >= image_width) or (image_height and y >= image_height) for x, y in points):
             reason = "Точка вышла за пределы изображения"
@@ -179,13 +186,19 @@ class Wing:
         # В WingsDig/tpsDig2/Excel: Y отсчитывается снизу, а координаты на холсте привязаны к целым пикселям
         if image_height is not None and image_height > 0:
             if round_coords:
-                points = [(float(round(px)), float(round(image_height - py))) for px, py in points]
+                # При повороте сохраняем исходное округление ровно половинных координат.
+                ox, oy = rounding_offsets or (0, image_height % 2)
+                points = [(float(round(px + ox) - ox), float(image_height - round(py + oy) + oy))
+                          for px, py in points]
             else:
                 points = [(float(px), float(image_height) - float(py)) for px, py in points]
         elif invert_y:
             points = [(float(px), -float(py)) for px, py in points]
         
         indices = calculate_indices(points)
+        # Зеркальный показ скана меняет знак угла на экране, но не анатомию крыла.
+        if self.is_mirrored:
+            indices["DsA"] = -indices["DsA"]
         breeds, index_valid = identify_breed(indices['CI'], indices['DsA'], indices['HI'])
         problem_points = get_problem_points(index_valid)
         _, projection = calculate_dsa_excel(points)
@@ -223,6 +236,15 @@ class ImageData:
     tps_extra_footer: List[str] = field(default_factory=list)
     analysis_results: Dict = field(default_factory=dict)
 
+    apiary: str = ""
+    notes: str = ""
+    external_tps_fingerprint: Optional[str] = None
+    tps_id_line: Optional[str] = None
+    tps_load_warning: str = ""
+    tps_preserve_precision: bool = False
+    is_mirrored: bool = False
+    rounding_offsets: Optional[Tuple[int, int]] = None
+
     def apply_p4_style_all_wings(self, style: str) -> int:
         """Применить стиль точки 4 ко всем автоматическим крыльям изображения и пересчитать индексы."""
         norm = normalize_p4_style(style)
@@ -239,12 +261,17 @@ class ImageData:
         self.analysis_results = {}
         is_aek = (self.source_format == "aek") or (str(self.path).lower().endswith(".aek"))
         for wing in self.wings:
+            wing.is_mirrored = self.is_mirrored
             if is_aek:
                 if not force and not self.is_modified and wing.analysis is not None:
                     continue
                 wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
             else:
-                wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
+                wing.analyze(
+                    image_height=self.height if self.height > 0 else None,
+                    image_width=self.width if self.width > 0 else None,
+                    rounding_offsets=self.rounding_offsets,
+                )
 
     def reidentify_all_wings(self):
         """Перепроверить породную принадлежность всех крыльев по актуальному справочнику BREEDS."""
@@ -262,7 +289,11 @@ class ImageData:
                 if is_aek:
                     wing.analyze(image_height=None, image_width=None, round_coords=False, invert_y=True)
                 else:
-                    wing.analyze(image_height=self.height if self.height > 0 else None, image_width=self.width if self.width > 0 else None)
+                    wing.analyze(
+                        image_height=self.height if self.height > 0 else None,
+                        image_width=self.width if self.width > 0 else None,
+                        rounding_offsets=self.rounding_offsets,
+                    )
 
 
 class EditMode(Enum):

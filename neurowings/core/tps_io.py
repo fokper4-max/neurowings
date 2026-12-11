@@ -11,6 +11,7 @@ def inspect_tps_format(tps_path):
     info = {
         "decimal_sep": ",",
         "has_id0": False,
+        "id_line": None,
         "has_dot_coords": False,
         "has_comma_coords": False,
         "extra_footer": [],
@@ -46,9 +47,11 @@ def inspect_tps_format(tps_path):
             while i < len(lines) and not lines[i].upper().startswith("LM="):
                 ln = lines[i]
                 lu = ln.upper()
-                if lu == "ID=0":
-                    info["has_id0"] = True
-                elif not lu.startswith("IMAGE=") and not lu.startswith("ID="):
+                if lu.startswith("ID="):
+                    if info["id_line"] is None:
+                        info["id_line"] = ln
+                    info["has_id0"] |= lu == "ID=0"
+                elif not lu.startswith("IMAGE="):
                     extra.append(ln)
                 i += 1
             continue
@@ -73,9 +76,11 @@ def load_tps_into_image(img_data, tps_path):
     except UnicodeDecodeError: text = raw.decode('cp1251')
     lines = [x.strip() for x in text.splitlines() if x.strip()]
     wings=[]; i=0
+    found_block = False
     while i < len(lines):
         if not lines[i].upper().startswith('LM='):
             i+=1; continue
+        found_block = True
         count=int(lines[i].split('=',1)[1]); i+=1
         if count < 0 or count % 8 or count > 100000: raise ValueError('TPS: LM должен быть неотрицательным кратным 8')
         points=[]
@@ -96,11 +101,17 @@ def load_tps_into_image(img_data, tps_path):
             )
             for j in range(0, count, 8)
         )
+    if not found_block:
+        raise ValueError("TPS: отсутствует строка LM=")
+    for idx, wing in enumerate(wings):
+        wing.external_tps_row = idx
     img_data.width=width; img_data.height=height; img_data.wings=wings
     if hasattr(img_data, "tps_decimal_sep"):
         img_data.tps_decimal_sep = fmt["decimal_sep"]
     if hasattr(img_data, "tps_extra_footer"):
         img_data.tps_extra_footer = list(fmt["extra_footer"])
+    if hasattr(img_data, "tps_id_line"):
+        img_data.tps_id_line = fmt["id_line"]
 
 
 def save_tps_from_image(
@@ -129,7 +140,7 @@ def save_tps_from_image(
     if not eff_extra and existing_fmt is not None and existing_fmt.get("extra_footer"):
         eff_extra = list(existing_fmt["extra_footer"])
 
-    enabled_wings=[w for w in img_data.wings if getattr(w, 'is_enabled', True)]
+    enabled_wings = [w for w in img_data.wings if w.is_enabled and not w.template_points_pending]
     lines=[f'LM={len(enabled_wings)*8}']
     for wing in enabled_wings:
         points=wing.get_active_points()
@@ -148,10 +159,12 @@ def save_tps_from_image(
                 coord_line = coord_line.replace('.', ',')
             lines.append(coord_line)
     lines.append(f'IMAGE={img_data.path.name}')
-    if eff_sep == ",":
-        lines.append('ID=0')
-    elif existing_fmt is not None and existing_fmt.get("has_id0"):
-        lines.append('ID=0')
+    id_line = existing_fmt.get("id_line") if existing_fmt is not None else None
+    id_line = id_line or getattr(img_data, "tps_id_line", None)
+    if id_line:
+        lines.append(id_line)
+    elif eff_sep == ",":
+        lines.append("ID=0")
     for extra_ln in eff_extra:
         if extra_ln and extra_ln not in lines:
             lines.append(extra_ln)

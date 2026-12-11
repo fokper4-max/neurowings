@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-НейроКрылья - RUN (v2.7.4)
+НейроКрылья - RUN (v2.7.5)
 
 Точка входа десктопного приложения:
 - Ротируемое логирование (RotatingFileHandler, 2 МБ, 3 файла резервных копий)
@@ -157,7 +157,7 @@ def main():
             from neurowings.batch_cli import run_smoke_export
             sys.exit(run_smoke_export(_out_dir))
 
-    if "--recognize" in sys.argv:
+    if any(arg in ("--recognize", "--help", "-h") or arg.startswith("--recognize=") for arg in sys.argv[1:]):
         from neurowings.batch_cli import main as batch_main
         return batch_main(sys.argv[1:])
 

@@ -45,6 +45,7 @@ from ..core.ai_interpreter import (
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
+    MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     analyze_colony,
 )
@@ -141,6 +142,8 @@ def _call_generate_pdf_passport(
     queen_number: Optional[str] = None,
     tergite_color: Optional[str] = None,
     p4_style: Optional[str] = None,
+    apiary: str = "",
+    notes: str = "",
 ):
     """Вызвать generate_pdf_passport с поддержкой опциональных аргументов subtitle, queen_number, tergite_color, p4_style."""
     kwargs = {
@@ -162,6 +165,10 @@ def _call_generate_pdf_passport(
         kwargs["tergite_color"] = tergite_color
     if p4_style and (has_var_kw or "p4_style" in params):
         kwargs["p4_style"] = p4_style
+    if apiary and (has_var_kw or "apiary" in params):
+        kwargs["apiary"] = apiary
+    if notes and (has_var_kw or "notes" in params):
+        kwargs["notes"] = notes
     return generate_pdf_passport(data, path, **kwargs)
 
 
@@ -1305,6 +1312,9 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             default_path = "Паспорт_пчелосемьи.pdf"
             sample_name = "Сводная проба"
 
+        get_folder = getattr(self.window(), "_get_start_folder", None)
+        if get_folder is not None:
+            default_path = str(get_folder() / Path(default_path).name)
         path, _ = QFileDialog.getSaveFileName(
             self,
             "Сохранить PDF-Паспорт пчелосемьи",
@@ -1316,12 +1326,18 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         try:
             queen_num = ""
             tergite_val = ""
+            apiary = ""
+            notes = ""
             if isinstance(self._current_data, ImageData):
                 queen_num = str(getattr(self._current_data, "queen_number", "") or "").strip()
                 tergite_val = str(getattr(self._current_data, "tergite_color", "") or "").strip()
+                apiary = self._current_data.apiary
+                notes = self._current_data.notes
             elif isinstance(self.aggregate_meta, dict):
                 queen_num = str(self.aggregate_meta.get("queen_number") or "").strip()
                 tergite_val = str(self.aggregate_meta.get("tergite_color") or "").strip()
+                apiary = str(self.aggregate_meta.get("apiary") or "")
+                notes = str(self.aggregate_meta.get("notes") or "")
             _call_generate_pdf_passport(
                 self._current_data,
                 path,
@@ -1332,7 +1348,12 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
                 queen_number=queen_num,
                 tergite_color=tergite_val,
                 p4_style=getattr(self, "p4_style", "balanced"),
+                apiary=apiary,
+                notes=notes,
             )
+            set_folder = getattr(self.window(), "_set_current_folder", None)
+            if set_folder is not None:
+                set_folder(Path(path).parent)
             QMessageBox.information(
                 self, "PDF-Паспорт готов", f"PDF-Паспорт успешно сохранён:\n{path}"
             )
@@ -1351,6 +1372,8 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         super().__init__(parent)
         self.title_text = title
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
+        self.mating_mode = "purebred"
+        self.target_breed = "auto"
         self._init_ai_state(kind="apiary", button_default_text="🔄 Разбор пасеки с ИИ")
         self._setup_ui()
 
@@ -1409,33 +1432,37 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         self.text_edit.setText(msg)
         self._sync_ai_controls()
 
-    def _detect_shape(self, values):
-        issues = []
-        if len(values) < 3:
-            return issues
-        counts, _ = np.histogram(values, bins=10)
-        for i in range(1, len(counts) - 1):
-            if counts[i] == 0 and counts[i - 1] > 0 and counts[i + 1] > 0:
-                issues.append("провал в середине графика (семья распалась на две группы)")
-                break
-        peaks = 0
-        for i in range(1, len(counts) - 1):
-            if counts[i] > counts[i - 1] and counts[i] > counts[i + 1] and counts[i] > 0:
-                peaks += 1
-        if peaks > 1:
-            issues.append("два разных «горба» на графике - в семье смешаны 2 породы")
-        if np.std(values) < 0.03 * abs(np.mean(values)):
-            issues.append("очень узкий разброс (семья ровная и однородная)")
-        return issues
+    def _detect_shape(self, values, min_gap: float = 0.25):
+        finite = np.asarray(values, dtype=float)
+        ordered = np.sort(finite[np.isfinite(finite)])
+        if len(ordered) < 6:
+            return []
+        min_group = max(3, (len(ordered) + 4) // 5)
+        candidates = np.diff(ordered)[min_group - 1:len(ordered) - min_group]
+        if len(candidates):
+            split = int(np.argmax(candidates)) + min_group
+            gap = float(ordered[split] - ordered[split - 1])
+            within = max(ordered[split - 1] - ordered[0], ordered[-1] - ordered[split])
+            if gap >= max(min_gap, within):
+                return ["на графике две разнесённые группы крыльев, проверьте разметку и данные семьи"]
+        if np.std(ordered) < 0.03 * abs(np.mean(ordered)):
+            return ["очень узкий разброс промеров"]
+        return []
 
     def update_global(
         self,
         images: dict,
         single_mode: bool = False,
         breed_score_mode: Optional[str] = None,
+        mating_mode: Optional[str] = None,
+        target_breed: Optional[str] = None,
     ):
         if breed_score_mode is not None:
             self.set_breed_score_mode(breed_score_mode)
+        if mating_mode is not None:
+            self.mating_mode = mating_mode
+        if target_breed is not None:
+            self.target_breed = target_breed
         if single_mode:
             self.set_message(
                 "Включён режим «🔗 Объединить в 1 семью»: сейчас все выбранные файлы анализируются вместе как одна семья.\n\n"
@@ -1453,20 +1480,23 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 continue
             res = analyze_colony(
                 img,
+                target_breed=self.target_breed,
                 reanalyze_wings=True,
+                mating_mode=self.mating_mode,
                 breed_score_mode=self.breed_score_mode,
             )
-            if not res.ci.values:
+            if not res.total:
                 continue
             issues = []
-            issues += [f"CI: {p}" for p in self._detect_shape(res.ci.values)]
-            issues += [f"DsA: {p}" for p in self._detect_shape(res.dsa.values)]
-            issues += [f"HI: {p}" for p in self._detect_shape(res.hi.values)]
+            if res.total >= MIN_FAMILY_WINGS:
+                issues += [f"CI: {p}" for p in self._detect_shape(res.ci.values)]
+                issues += [f"DsA: {p}" for p in self._detect_shape(res.dsa.values, min_gap=2.0)]
+                issues += [f"HI: {p}" for p in self._detect_shape(res.hi.values, min_gap=0.06)]
             summaries.append(
                 {
                     "name": Path(path_str).name if hasattr(Path(path_str), "name") else str(path_str),
-                    "breed": res.dominant_breed or "-",
-                    "breed_ru": res.dominant_breed_ru,
+                    "breed": res.eval_breed or "-",
+                    "breed_ru": res.eval_breed_ru,
                     "score": res.total_score,
                     "max_score": getattr(res, "max_possible_score", 18),
                     "verdict": res.verdict_title,
@@ -1496,12 +1526,17 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
 
         # Сортируем семьи от лучших к худшим по итоговому баллу и соответствию своей породе
         summaries.sort(key=lambda x: (x["score"], x["match_pct"], x["id_pct"]), reverse=True)
-        worst = summaries[-1]
+        evaluated = [s for s in summaries if s["wings"] >= MIN_FAMILY_WINGS]
+        incomplete = [s for s in summaries if s["wings"] < MIN_FAMILY_WINGS]
+        best = [s for s in evaluated if s["score"] >= 12 and s["verdict_level"] != "bad"][:3]
+        weak = [s for s in evaluated if s["score"] < 10]
+        for sample in incomplete:
+            sample["verdict"] = f"Мало крыльев для оценки семьи ({sample['wings']} шт.). Соберите 20-30 крыльев."
 
         total_wings = sum(int(s.get("wings", 0)) for s in summaries)
-        elite_cnt = sum(1 for s in summaries if s["score"] >= 15)
-        mid_cnt = sum(1 for s in summaries if 10 <= s["score"] < 15)
-        admix_cnt = sum(1 for s in summaries if s["score"] < 10)
+        elite_cnt = sum(1 for s in evaluated if s["score"] >= 15)
+        mid_cnt = sum(1 for s in evaluated if 10 <= s["score"] < 15)
+        admix_cnt = len(weak)
 
         def fmt_item(s):
             probs = "; ".join(s["issues"]) if s["issues"] else "крылья ложатся ровно, без расслоения"
@@ -1525,46 +1560,55 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 f'<p style="margin:0; font-size:13px;">'
                 f'Племенные и чистые (15-18 баллов): <b>{elite_cnt}</b> | '
                 f'Хорошие для отбора (10-14 баллов): <b>{mid_cnt}</b> | '
-                f'С примесью (меньше 10 баллов): <b>{admix_cnt}</b>{mode_caption}</p>'
+                f'С примесью (меньше 10 баллов): <b>{admix_cnt}</b> | '
+                f'Неполные пробы: <b>{len(incomplete)}</b>{mode_caption}</p>'
             ),
             "</td></tr></table>",
         ]
 
-        lines.append("<p><b>🏆 Лучшие семьи для вывода маток (самые чистые по породе):</b></p><ul>")
-        for s in summaries[:3]:
-            lines.append(f"<li>{fmt_item(s)}</li>")
-        lines.append("</ul>")
+        lines.append("<p><b>🏆 Лучшие семьи для вывода маток:</b></p>")
+        if best:
+            lines.append("<ul>")
+            for s in best:
+                lines.append(f"<li>{fmt_item(s)}</li>")
+            lines.append("</ul>")
+        else:
+            lines.append("<p>Среди оценённых семей подходящих для вывода маток пока нет.</p>")
 
-        if len(summaries) > 1:
+        if weak:
             lines.append(
                 "<p><b>🟠 Семья с самой сильной примесью (кандидат на замену матки):</b></p>"
             )
-            lines.append(f"<p>{fmt_item(worst)}</p>")
+            lines.append(f"<p>{fmt_item(weak[-1])}</p>")
 
-        if len(summaries) > 3:
+        if evaluated:
             lines.append("<p><b>📋 Полный рейтинг семей на пасеке:</b></p><ol>")
-            for s in summaries:
-                lines.append(
-                    f"<li><b>{html.escape(s['name'])}</b> - {html.escape(s['breed_ru'])}, "
-                    f"<b>{s['score']}/{s.get('max_score', 18)}</b> балл. "
-                    f"(в стандарте {s['id_pct']:.1f}%, крыльев: {s.get('wings', 0)})</li>"
-                )
+            for s in evaluated:
+                lines.append(f"<li>{fmt_item(s)}</li>")
             lines.append("</ol>")
+
+        if incomplete:
+            lines.append("<p><b>Неполные пробы (мало крыльев):</b></p><ul>")
+            for s in incomplete:
+                lines.append(f"<li><b>{html.escape(s['name'])}</b> - {html.escape(s['verdict'])}</li>")
+            lines.append("</ul>")
 
         lines.append(
             "<p><b>📊 Проверка ровности семей (нет ли смешения разных пород внутри одного улья):</b></p><ul>"
         )
         any_issues = False
-        for s in summaries:
+        for s in evaluated:
             if s["issues"]:
                 any_issues = True
                 lines.append(
                     f"<li><b>{html.escape(s['name'])}</b> ({html.escape(s['breed_ru'])}): "
                     f"{html.escape('; '.join(s['issues']))}</li>"
                 )
-        if not any_issues:
+        if not evaluated:
+            lines.append("<li>Для оценки формы распределения пока мало крыльев.</li>")
+        elif not any_issues:
             lines.append(
-                "<li>Во всех семьях крылья ложатся ровно, без разрыва на несколько породных групп.</li>"
+                "<li>В оценённых пробах нет заметного разрыва между группами крыльев.</li>"
             )
         lines.append("</ul>")
 

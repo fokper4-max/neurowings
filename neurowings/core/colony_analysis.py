@@ -33,6 +33,9 @@ from .calculations import (
 from .data_models import Wing, ImageData
 
 
+MIN_FAMILY_WINGS = 15
+
+
 HYBRIDIZATION_LABELS = {
     3: "отсутствует",
     2: "несущественная",
@@ -111,6 +114,7 @@ class ColonyAnalysisResult:
     wing_numbers_valid: List[int] = field(default_factory=list)
     wings_in_eval_breed: List[int] = field(default_factory=list)
     wings_out_of_eval_breed: List[int] = field(default_factory=list)
+    wings_out_of_all_breeds: List[int] = field(default_factory=list)
 
     def to_summary_dict(self) -> Dict[str, object]:
         """Словарь для сохранения в ImageData.analysis_results."""
@@ -281,7 +285,8 @@ class ColonyAnalysisService:
         is_free = (mating_mode == "free_mated")
         res.total_wings_all = len(wings)
         active_entries: List[Tuple[int, Wing]] = [
-            (idx + 1, w) for idx, w in enumerate(wings) if getattr(w, "is_enabled", True)
+            (idx + 1, w) for idx, w in enumerate(wings)
+            if getattr(w, "is_enabled", True) and not getattr(w, "template_points_pending", False)
         ]
         res.disabled_wings_count = res.total_wings_all - len(active_entries)
         res.total = len(active_entries)
@@ -317,15 +322,21 @@ class ColonyAnalysisService:
         # учитываем активный пул основных пород (get_active_primary_breeds()).
         primary_breeds = get_active_primary_breeds()
         primary_set = set(primary_breeds)
-        classic_identified = sum(
-            1 for _, w in active_entries
+        classic_identified = {
+            wing_num for wing_num, w in active_entries
             if w.analysis and w.analysis.breeds and any(b in primary_set for b in w.analysis.breeds)
-        )
-        all_identified = sum(1 for _, w in active_entries if w.analysis and w.analysis.is_identified)
+        }
+        all_identified = {
+            wing_num for wing_num, w in active_entries if w.analysis and w.analysis.is_identified
+        }
         if target_breed and target_breed not in ("auto",) and target_breed not in primary_set:
-            res.identified = all_identified
+            identified_numbers = all_identified
         else:
-            res.identified = classic_identified if classic_identified > 0 else all_identified
+            identified_numbers = classic_identified or all_identified
+        res.identified = len(identified_numbers)
+        res.wings_out_of_all_breeds = [
+            wing_num for wing_num, _ in active_entries if wing_num not in identified_numbers
+        ]
         res.not_identified = res.total - res.identified
         res.id_wings_pct = 100.0 * res.identified / res.total if res.total > 0 else 0.0
         res.not_id_pct = 100.0 * res.not_identified / res.total if res.total > 0 else 0.0

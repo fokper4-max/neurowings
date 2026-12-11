@@ -317,7 +317,7 @@ def save_aek_from_wings(
     ]
 
     for wing in wings or []:
-        if not getattr(wing, "is_enabled", True):
+        if not wing.is_enabled or wing.template_points_pending:
             continue
         pts = wing.get_active_points()
         if len(pts) != NUM_POINTS:

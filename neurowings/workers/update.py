@@ -17,7 +17,7 @@ from ..core.update_manager import (
 class UpdateCheckWorker(QThread):
     """Check the update feed and available releases in the background."""
 
-    finished = pyqtSignal(dict)
+    completed = pyqtSignal(dict)
     error = pyqtSignal(str)
 
     def __init__(self, feed_url: str, current_version: str):
@@ -27,20 +27,24 @@ class UpdateCheckWorker(QThread):
 
     def run(self):
         try:
-            bundle = fetch_update_bundle(self.feed_url)
+            bundle = fetch_update_bundle(
+                self.feed_url, timeout=4, is_cancelled=self.isInterruptionRequested,
+            )
             info = dict(bundle["latest"])
             info["available_releases"] = list(bundle.get("releases") or [])
             info["update_available"] = is_newer_version(info["version"], self.current_version)
-            self.finished.emit(info)
+            if not self.isInterruptionRequested():
+                self.completed.emit(info)
         except Exception as exc:
-            self.error.emit(str(exc))
+            if not self.isInterruptionRequested():
+                self.error.emit(str(exc))
 
 
 class UpdateDownloadWorker(QThread):
     """Download the update EXE in the background."""
 
     progress = pyqtSignal(int, int)
-    finished = pyqtSignal(str)
+    completed = pyqtSignal(str)
     error = pyqtSignal(str)
 
     def __init__(self, info: dict, destination: Path):
@@ -53,9 +57,16 @@ class UpdateDownloadWorker(QThread):
         try:
             if isinstance(self.update_info, dict):
                 if not self.update_info.get("sha256") and self.update_info.get("sha256_url"):
-                    self.update_info = resolve_release_sha256(self.update_info)
+                    self.update_info = resolve_release_sha256(
+                        self.update_info, timeout=4, is_cancelled=self.isInterruptionRequested,
+                    )
                     self.info = self.update_info
-            path = download_update(self.update_info, self.destination, progress_callback=self.progress.emit)
-            self.finished.emit(str(path))
+            path = download_update(
+                self.update_info, self.destination, progress_callback=self.progress.emit,
+                timeout=5, is_cancelled=self.isInterruptionRequested,
+            )
+            if not self.isInterruptionRequested():
+                self.completed.emit(str(path))
         except Exception as exc:
-            self.error.emit(str(exc))
+            if not self.isInterruptionRequested():
+                self.error.emit(str(exc))

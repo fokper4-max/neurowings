@@ -5,15 +5,66 @@ NeuroWings - Диалоговые окна
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QFormLayout, QSpinBox, QPushButton, QDialogButtonBox, QColorDialog
+    QApplication, QDialog, QFormLayout, QSpinBox, QPushButton, QDialogButtonBox, QColorDialog
 )
+from PyQt5.QtCore import QLibraryInfo, QTranslator, Qt
 from PyQt5.QtGui import QColor
+
+
+class _RussianDialogButtons(QTranslator):
+    """Русские подписи стандартных кнопок независимо от языка системы."""
+
+    _texts = {
+        "OK": "ОК",
+        "Cancel": "Отмена",
+        "Save": "Сохранить",
+        "Save All": "Сохранить всё",
+        "Open": "Открыть",
+        "&Yes": "Да",
+        "&No": "Нет",
+        "Yes": "Да",
+        "No": "Нет",
+        "Yes to &All": "Да для всех",
+        "N&o to All": "Нет для всех",
+        "Close": "Закрыть",
+        "Discard": "Не сохранять",
+        "Apply": "Применить",
+        "Retry": "Повторить",
+        "Reset": "Сбросить",
+        "Restore Defaults": "Вернуть настройки",
+        "Abort": "Прервать",
+        "Ignore": "Пропустить",
+        "Help": "Справка",
+    }
+
+    def isEmpty(self):
+        return False
+
+    def translate(self, context, source_text, disambiguation=None, n=-1):
+        if context == "QPlatformTheme":
+            return self._texts.get(source_text)
+        return None
+
+
+def install_russian_dialog_buttons():
+    app = QApplication.instance()
+    if app is None or hasattr(app, "_neurowings_dialog_buttons"):
+        return
+    qt_translator = QTranslator(app)
+    translations_path = QLibraryInfo.location(QLibraryInfo.TranslationsPath)
+    if qt_translator.load("qtbase_ru", translations_path):
+        app.installTranslator(qt_translator)
+    button_translator = _RussianDialogButtons(app)
+    app.installTranslator(button_translator)
+    app.setAttribute(Qt.AA_DontUseNativeDialogs)
+    app._neurowings_dialog_buttons = button_translator
 
 
 class PointSettingsDialog(QDialog):
     """Диалог настроек отображения точек"""
     
     def __init__(self, current_radius, current_color, parent=None):
+        install_russian_dialog_buttons()
         super().__init__(parent)
         self.setWindowTitle("Настройки точек")
         self.setModal(True)

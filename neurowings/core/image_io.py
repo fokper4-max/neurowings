@@ -459,6 +459,20 @@ def read_display_tiles(
     return [(0.0, 0.0, pm)], int(orig_w), int(orig_h), float(sx), float(sy)
 
 
+def validate_image(path) -> Tuple[int, int]:
+    """Проверить, что скан целиком читается, до добавления в рабочий список."""
+    if Path(path).stat().st_size == 0:
+        raise ValueError("файл пуст")
+    with Image.open(path) as image:
+        width, height = image.size
+        orientation = image.getexif().get(274, 1)
+        if image.format == "JPEG" and width * height > 4_000_000:
+            # Проверяем весь поток JPEG с меньшим пиксельным буфером.
+            image.draft("RGB", (max(1, width // 8), max(1, height // 8)))
+        image.load()
+    return (height, width) if orientation in (5, 6, 7, 8) else (width, height)
+
+
 def image_size(path) -> Tuple[int, int]:
     with Image.open(str(path)) as image:
         w, h = image.size

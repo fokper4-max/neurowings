@@ -401,7 +401,7 @@ class Regression(unittest.TestCase):
 
    win._rotate_current_image_cw()
    self.assertEqual((win.current_image.width, win.current_image.height), (100, 200))
-   self.assertAlmostEqual(win.current_image.wings[0].points[0].x, 80.0)
+   self.assertAlmostEqual(win.current_image.wings[0].points[0].x, 79.0)
    self.assertAlmostEqual(win.current_image.wings[0].points[0].y, 10.0)
    win.close()
 
@@ -729,6 +729,7 @@ class Regression(unittest.TestCase):
   # 6. Проверка вкладки «🔄 Обновление» и всплывающего окна Да/Нет в MainWindow
   with tempfile.TemporaryDirectory() as home_tmp:
    with patch.object(Path, "home", return_value=Path(home_tmp)), \
+        patch("neurowings.ui.main_window.sys.platform", "win32"), \
         patch.object(MainWindow, "_load_models"), \
         patch.object(MainWindow, "_load_gpt_config"):
     win = MainWindow()
@@ -854,14 +855,14 @@ class Regression(unittest.TestCase):
    # При открытии файл на диске остался неизменным байт-в-байт!
    self.assertEqual(_hl.sha256(legacy_tps.read_bytes()).hexdigest(), legacy_sha)
    self.assertTrue(legacy_data.is_external_tps)
-   # Явное сохранение с create_backup=True создаёт .bak с оригиналом и записывает исправленные целые координаты + ID=0
+   # Явное сохранение с create_backup=True создаёт .bak с оригиналом и записывает исправленные целые координаты с сохранением исходного ID
    save_tps_from_image(legacy_data, legacy_tps, create_backup=True)
    self.assertEqual(_hl.sha256(legacy_tps.with_name(legacy_tps.name + ".bak").read_bytes()).hexdigest(), legacy_sha)
    self.assertFalse(win._tps_file_needs_excel_repair(legacy_tps))
    repaired_text = legacy_tps.read_text(encoding="cp1251")
    self.assertIn("2251,00000 14788,00000", repaired_text)
-   self.assertIn("ID=0", repaired_text)
-   self.assertNotIn("ID=1", repaired_text)
+   self.assertIn("ID=1", repaired_text)
+   self.assertNotIn("ID=0", repaired_text)
    win.close()
 
  def test_excel_roundup_score_and_onefile_updater_script(self):
@@ -998,6 +999,7 @@ class Regression(unittest.TestCase):
   from PIL import Image
   from PyQt5.QtWidgets import QMessageBox
   from neurowings.ui.main_window import MainWindow
+  from neurowings.core.project_io import save_project
 
   pts = [
    (116.0, 283.0), (181.0, 278.0), (143.0, 278.0), (124.0, 279.0),
@@ -1016,6 +1018,8 @@ class Regression(unittest.TestCase):
     height=400,
    )
    save_tps_from_image(init_data, tps_p)
+   # Подтверждаем, что эта проба сохранена самой программой.
+   save_project(init_data, tps_p)
    self.assertIn("LM=8", tps_p.read_text(encoding="cp1251"))
 
    with patch.object(MainWindow, "_load_models"), patch.object(MainWindow, "_load_gpt_config"):
@@ -1076,7 +1080,7 @@ class Regression(unittest.TestCase):
      )
     ]
 
-    # Поворот 90 влево (ccw90): (240, 120) -> (120, 240), (x, y) -> (y, 240 - x)
+    # Поворот 90 влево (ccw90): (240, 120) -> (120, 240), (x, y) -> (y, 239 - x), как в самом растре
     win._rotate_current_image_ccw()
     self.assertEqual((win.current_image.width, win.current_image.height), (120, 240))
     self.assertEqual(image_size(img_p), (120, 240))
@@ -1088,11 +1092,11 @@ class Regression(unittest.TestCase):
     w_ccw = win.current_image.wings[0]
     for (ox, oy), pt in zip(orig_pts, w_ccw.points):
      self.assertAlmostEqual(pt.x, oy, places=6)
-     self.assertAlmostEqual(pt.y, 240.0 - ox, places=6)
+     self.assertAlmostEqual(pt.y, 239.0 - ox, places=6)
     self.assertAlmostEqual(w_ccw.bbox.x1, orig_bbox.y1, places=6)
-    self.assertAlmostEqual(w_ccw.bbox.y1, 240.0 - orig_bbox.x2, places=6)
+    self.assertAlmostEqual(w_ccw.bbox.y1, 239.0 - orig_bbox.x2, places=6)
     self.assertAlmostEqual(w_ccw.bbox.x2, orig_bbox.y2, places=6)
-    self.assertAlmostEqual(w_ccw.bbox.y2, 240.0 - orig_bbox.x1, places=6)
+    self.assertAlmostEqual(w_ccw.bbox.y2, 239.0 - orig_bbox.x1, places=6)
 
     # Обратный поворот 90 вправо (cw90): возврат 1:1 к (240, 120) и исходным координатам
     win._rotate_current_image_cw()
@@ -1576,7 +1580,7 @@ class Regression(unittest.TestCase):
   self.assertEqual(classify_version_relation(future_ver, APP_VERSION), "upgrade")
 
   with tempfile.TemporaryDirectory() as home_tmp:
-   with patch.object(Path, "home", return_value=Path(home_tmp)):
+   with patch.object(Path, "home", return_value=Path(home_tmp)), patch("neurowings.ui.main_window.sys.platform", "win32"):
     self.assertEqual(load_update_prefs(), {})
     save_update_prefs({"ignored_version": ignored_sample_ver})
     self.assertEqual(load_update_prefs().get("ignored_version"), ignored_sample_ver)
