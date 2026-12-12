@@ -165,8 +165,11 @@ jobs:
           YOLO_AUTOINSTALL: 'false'
         run: |
           $ErrorActionPreference = 'Continue'
-          python -m pip install --only-binary=:all: PyMuPDF
+          # Keep PDF test dependencies off the packaging interpreter's import path.
+          $pdfTestDeps = Join-Path $env:RUNNER_TEMP 'nw-pdf-test-deps'
+          python -m pip install --only-binary=:all: --target $pdfTestDeps PyMuPDF==1.27.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PYTHONPATH = $pdfTestDeps
           python -c "import fitz; from matplotlib import font_manager; font_manager.findfont('DejaVu Sans'); print('PDF test dependency and matplotlib font cache ready')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X faulthandler -u -m unittest discover -s tests -p "test_*.py" -v
