@@ -430,6 +430,9 @@ class AnalysisWidget(QWidget):
             "Сравнить средние промеры семьи с породными эталонами по нескольким признакам сразу."
         )
         sample_mode_row.addWidget(self.science_mode_checkbox)
+        sample_mode_row.addStretch()
+        main_layout.addLayout(sample_mode_row)
+
         self.hindwing_row = QWidget()
         hindwing_layout = QHBoxLayout(self.hindwing_row)
         hindwing_layout.setContentsMargins(0, 0, 0, 0)
@@ -444,9 +447,7 @@ class AnalysisWidget(QWidget):
         self.hamuli_input.editingFinished.connect(self._hindwing_edited)
         self.extra_venation_spin.valueChanged.connect(self._hindwing_edited)
         self.hindwing_row.hide()
-        sample_mode_row.addWidget(self.hindwing_row)
-        sample_mode_row.addStretch()
-        main_layout.addLayout(sample_mode_row)
+        main_layout.addWidget(self.hindwing_row, alignment=Qt.AlignLeft)
         self.caste_combo.currentIndexChanged.connect(self._on_sample_mode_changed)
         self.science_mode_checkbox.toggled.connect(self._on_sample_mode_changed)
 

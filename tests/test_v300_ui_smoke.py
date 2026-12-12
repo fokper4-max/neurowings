@@ -36,7 +36,7 @@ with patch.object(Path, "home", return_value=Path(_IMPORT_HOME.name)), \
     from PyQt5.QtCore import QEvent, QPoint, QSettings, Qt
     from PyQt5.QtGui import QMouseEvent
     from PyQt5.QtTest import QTest
-    from PyQt5.QtWidgets import QAction, QApplication, QFileDialog, QMessageBox
+    from PyQt5.QtWidgets import QAction, QApplication, QFileDialog, QMessageBox, QScrollArea
     from neurowings.ui.main_window import MainWindow
 
 
@@ -957,10 +957,28 @@ class UiSmokeTests(UiSmokeCase):
         self.assertEqual(window.current_image.hamuli_counts, [20, 21, 19, 22])
         self.assertEqual(hind.mean_hamuli, 20.5)
         self.assertEqual(hind.extra_venation_pct, 25)
-        self.assertLessEqual(window.width(), 1366)
-        self.assertLessEqual(window.height(), 768)
-        for control in (widget.hamuli_input, widget.extra_venation_spin):
-            self.assertTrue(window.rect().contains(control.mapTo(window, control.rect().bottomRight())))
+        scroll = widget.findChild(QScrollArea)
+        viewport = scroll.viewport()
+        for narrow in (False, True):
+            if narrow:
+                # Узкая панель и широкая подпись имитируют разницу метрик Qt.
+                widget.science_mode_checkbox.setMinimumWidth(720)
+                scroll.setMaximumWidth(720)
+            self.app.processEvents()
+            if narrow:
+                self.assertGreater(scroll.widget().width(), viewport.width())
+            scroll.horizontalScrollBar().setValue(0)
+            self.assertLessEqual(window.width(), 1366)
+            self.assertLessEqual(window.height(), 768)
+            for control in (widget.hamuli_input, widget.extra_venation_spin):
+                with self.subTest(narrow=narrow, control=type(control).__name__):
+                    bounds = control.rect().translated(control.mapTo(viewport, QPoint(0, 0)))
+                    self.assertTrue(viewport.rect().contains(bounds), f"{bounds} вне {viewport.rect()}")
+                    self.assertTrue(window.rect().contains(control.mapTo(window, control.rect().bottomRight())))
+                    hit = viewport.childAt(bounds.center())
+                    self.assertTrue(hit is control or (hit is not None and control.isAncestorOf(hit)))
+                    QTest.mouseClick(hit, Qt.LeftButton, pos=hit.mapFrom(viewport, bounds.center()))
+                    self.assertTrue(control.hasFocus())
         cva = widget.last_result.multivariate_result.cva_summary
         for axis, share in zip(("CV1", "CV2"), cva["cva_explained_variance"]):
             self.assertIn(f"{axis} = {cva[axis]:.2f} ({share:.1%}", widget.v3_science_label.text())
@@ -982,8 +1000,10 @@ class UiSmokeTests(UiSmokeCase):
                 self.assertEqual(kwargs["scutum_width_mm"], 4.31)
                 self.assertEqual(kwargs["drone_summary"].hindwing.mean_hamuli, 20.5)
                 self.assertIsNotNone(kwargs["multivariate_summary"])
+        window.tab_widget.setCurrentWidget(widget)
         QTest.keyClick(widget.caste_combo, Qt.Key_Up)
         self.assertTrue(widget.hamuli_input.isHidden() or widget.hamuli_input.parentWidget().isHidden())
+        self.assertFalse(widget.extra_venation_spin.isVisible())
 
     def test_editing_hamuli_updates_venation_percentage(self):
         self._activate_lab()
