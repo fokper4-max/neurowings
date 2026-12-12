@@ -115,7 +115,7 @@ class SubPixelModel(nn.Module if TORCH_AVAILABLE else object):
 
 
 def verify_model(path):
-    manifest=json.loads((Path(__file__).parent/'model_manifest.json').read_text())
+    manifest = json.loads((Path(__file__).parent / "model_manifest.json").read_text(encoding="utf-8"))
     p=Path(path)
     if hashlib.sha256(p.read_bytes()).hexdigest() != manifest.get(p.name):
         raise ValueError('Checkpoint is not in the verified release manifest')

@@ -424,7 +424,7 @@ def main(args=None):
 
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     models = Path(os.environ.get("NEUROWINGS_MODELS_DIR", str(root / "models")))
-    manifest = json.loads((Path(__file__).parent / "core/model_manifest.json").read_text())
+    manifest = json.loads((Path(__file__).parent / "core/model_manifest.json").read_text(encoding="utf-8"))
     for name in ("yolo_detect_best.pt", "yolo_pose_best.pt"):
         if hashlib.sha256((models / name).read_bytes()).hexdigest() != manifest[name]:
             raise ValueError(f"Контрольная сумма модели не совпала: {name}")

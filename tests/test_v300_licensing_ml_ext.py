@@ -166,7 +166,7 @@ class ManagerTests(unittest.TestCase):
 
 class ModelTests(unittest.TestCase):
     def test_base_manifest_unchanged_and_optional_specs(self):
-        manifest = json.loads((ROOT / 'neurowings/core/model_manifest.json').read_text())
+        manifest = json.loads((ROOT / 'neurowings/core/model_manifest.json').read_text(encoding='utf-8'))
         self.assertEqual({name: manifest[name] for name in BASE_HASHES}, BASE_HASHES)
         self.assertEqual(set(manifest['optional_v3']), set(models.OPTIONAL_V3_MODEL_SPECS))
         for spec in models.get_optional_model_manifest().values():
@@ -208,9 +208,18 @@ class ModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'stage2_best.pth'
             path.write_bytes(b'fixture')
-            original = json.loads((ROOT / 'neurowings/core/model_manifest.json').read_text())
-            original[path.name] = hashlib.sha256(b'fixture').hexdigest()
-            with patch.object(models.json, 'loads', return_value=original):
+            manifest_path = ROOT / 'neurowings/core/model_manifest.json'
+            original_read_text = Path.read_text
+            expected_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+
+            def read_manifest_with_windows_default(target, encoding=None, errors=None):
+                if target == manifest_path:
+                    manifest = json.loads(original_read_text(target, encoding or 'cp1252', errors))
+                    manifest[path.name] = expected_hash
+                    return json.dumps(manifest)
+                return original_read_text(target, encoding, errors)
+
+            with patch.object(Path, 'read_text', new=read_manifest_with_windows_default):
                 self.assertIsNone(models.verify_model(path))
                 path.write_bytes(b'changed')
                 with self.assertRaises(ValueError):

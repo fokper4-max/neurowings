@@ -871,10 +871,12 @@ class CommandLineV275(unittest.TestCase):
             manifest = {sample.name: hashlib.sha256(sample.read_bytes()).hexdigest() for sample in models.iterdir()}
             original_read_text = Path.read_text
 
-            def recognize_model_manifest(path, *args, **kwargs):
+            def recognize_model_manifest(path, encoding=None, errors=None):
                 if path == manifest_path:
-                    return json.dumps(manifest)
-                return original_read_text(path, *args, **kwargs)
+                    content = json.loads(original_read_text(path, encoding or "cp1252", errors))
+                    content.update(manifest)
+                    return json.dumps(content)
+                return original_read_text(path, encoding, errors)
 
             output = root / "Выходной каталог"
             args = ["run.py", "--recognize", str(source), "--output", str(output)]
