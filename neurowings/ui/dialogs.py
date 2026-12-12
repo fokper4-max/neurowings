@@ -5,12 +5,16 @@ NeuroWings - Диалоговые окна
 """
 
 import struct
+from typing import Optional
 
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QFormLayout, QSpinBox, QPushButton, QDialogButtonBox, QColorDialog
+    QApplication, QColorDialog, QDialog, QDialogButtonBox, QFormLayout,
+    QLabel, QLineEdit, QPushButton, QSpinBox,
 )
-from PyQt5.QtCore import QLibraryInfo, QTranslator
+from PyQt5.QtCore import QLibraryInfo, QTranslator, pyqtSignal
 from PyQt5.QtGui import QColor
+
+from neurowings.core.licensing import LicenseManager, TIER_FREE
 
 
 _RUSSIAN_BUTTON_TEXTS = {
@@ -154,3 +158,71 @@ class PointSettingsDialog(QDialog):
     def get_settings(self):
         """Получить настройки"""
         return self.spin_radius.value(), self.selected_color
+
+
+class LicenseDialog(QDialog):
+    """Показывает тариф, остаток запросов и результат работы с ключом."""
+
+    license_changed = pyqtSignal(dict)
+
+    def __init__(self, parent=None, license_manager: Optional[LicenseManager] = None):
+        super().__init__(parent)
+        self.license_manager = LicenseManager() if license_manager is None else license_manager
+        self.setWindowTitle("Лицензия NeuroWings")
+        layout = QFormLayout(self)
+        self.tier_label = QLabel()
+        self.quota_label = QLabel()
+        layout.addRow("Текущий тариф", self.tier_label)
+        layout.addRow("Запросов к ИИ осталось в этом месяце", self.quota_label)
+        self.free_features_label = QLabel(
+            "Бесплатно доступны распознавание по 8 точкам, работа с файлами TPS и AEK, "
+            "экспорт в Excel, PDF-паспорт одной пробы, графики и анализ без интернета."
+        )
+        self.free_features_label.setWordWrap(True)
+        layout.addRow(self.free_features_label)
+        self.key_edit = QLineEdit()
+        self.key_edit.setPlaceholderText("NWLIC1...")
+        layout.addRow("Ключ Pro или Lab", self.key_edit)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        layout.addRow(self.status_label)
+        buttons = QDialogButtonBox()
+        self.activate_button = buttons.addButton("Активировать ключ", QDialogButtonBox.ActionRole)
+        self.reset_button = buttons.addButton("Сбросить на Free", QDialogButtonBox.ActionRole)
+        self.close_button = buttons.addButton("Закрыть", QDialogButtonBox.RejectRole)
+        self.activate_button.setDefault(True)
+        self.activate_button.clicked.connect(self._activate_key)
+        self.reset_button.clicked.connect(self._reset_license)
+        self.close_button.clicked.connect(self.accept)
+        layout.addRow(buttons)
+        self._show_status(self.license_manager.get_status())
+
+    def _show_status(self, status):
+        self.tier_label.setText(status["tier_ru"])
+        self.quota_label.setText(f'{status["ai_remaining"]} из {status["ai_quota_limit"]}')
+        self.reset_button.setEnabled(status.get("reason") != "no_key" or status["tier"] != TIER_FREE)
+
+    def _activate_key(self):
+        key = self.key_edit.text().strip()
+        if not key:
+            self.status_label.setText("Вставьте лицензионный ключ.")
+            self.key_edit.setFocus()
+            return
+        activated, message, status = self.license_manager.activate_key(key)
+        if activated:
+            self.key_edit.clear()
+            self.license_changed.emit(status)
+        self._show_status(status)
+        self.status_label.setText(message)
+
+    def _reset_license(self):
+        try:
+            self.license_manager.clear_key()
+        except OSError:
+            self.status_label.setText("Не удалось сбросить ключ. Проверьте доступ к папке.")
+            return
+        self.key_edit.clear()
+        status = self.license_manager.get_status()
+        self._show_status(status)
+        self.status_label.setText("Включён бесплатный тариф Free.")
+        self.license_changed.emit(status)

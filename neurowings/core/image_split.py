@@ -706,6 +706,7 @@ def _transfer_wings_for_region(
     x2: int,
     y2: int,
     rotation_mode: str,
+    source_height: int,
 ) -> List[Wing]:
     if not wings:
         return []
@@ -713,18 +714,33 @@ def _transfer_wings_for_region(
     cw = x2 - x1
     ch = y2 - y1
     new_w, new_h = (ch, cw) if rotation_mode in ("ccw90", "cw90") else (cw, ch)
-    max_x = float(max(0, new_w - 1))
-    max_y = float(max(0, new_h - 1))
     transferred: List[Wing] = []
 
+    def scan_y(y, origin):
+        # DrawWing хранит Y от нижней границы, рамка нарезки задана от верхней.
+        return source_height - y if origin == "bottom" else y
+
+    def crop_point(x, y, origin, max_x, max_y):
+        nx, ny = _transform_point(x, scan_y(y, origin), x1, y1, cw, ch, rotation_mode)
+        return max(0.0, min(max_x, nx)), max(0.0, min(max_y, ny))
+
     for wing in wings:
+        origin = wing.y_origin
         cx, cy = wing.get_center()
-        if not (x1 <= cx <= x2 and y1 <= cy <= y2):
+        if not (x1 <= cx <= x2 and y1 <= scan_y(cy, origin) <= y2):
             continue
+
+        # LM=19 сохраняет дробные координаты, LM=8 округляет их до пикселя при записи TPS.
+        if wing.points_19:
+            max_x = max(0.0, float(new_w) - 1e-4)
+            max_y = max(0.0, float(new_h) - 1e-4)
+        else:
+            max_x = float(max(0, new_w - 1))
+            max_y = float(max(0, new_h - 1))
 
         cloned = copy.deepcopy(wing)
         seen_point_ids = set()
-        for attr in ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt"):
+        for attr in ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt", "points_19"):
             pts: List[WingPoint] = getattr(cloned, attr, None)
             if not pts:
                 continue
@@ -734,17 +750,17 @@ def _transfer_wings_for_region(
                     continue
                 seen_point_ids.add(pt_id)
                 if math.isfinite(pt.x) and math.isfinite(pt.y):
-                    nx, ny = _transform_point(pt.x, pt.y, x1, y1, cw, ch, rotation_mode)
-                    pt.x = max(0.0, min(max_x, nx))
-                    pt.y = max(0.0, min(max_y, ny))
+                    pt.x, pt.y = crop_point(pt.x, pt.y, origin, max_x, max_y)
+
+        if origin == "bottom" or cloned.points_19:
+            cloned.y_origin = "top"
+        if cloned.points_19:
+            # У вырезанного скана собственные блоки TPS.
+            cloned.tps19_block = None
 
         if cloned.bbox is not None:
-            bx1, by1 = _transform_point(cloned.bbox.x1, cloned.bbox.y1, x1, y1, cw, ch, rotation_mode)
-            bx2, by2 = _transform_point(cloned.bbox.x2, cloned.bbox.y2, x1, y1, cw, ch, rotation_mode)
-            bx1 = max(0.0, min(max_x, bx1))
-            by1 = max(0.0, min(max_y, by1))
-            bx2 = max(0.0, min(max_x, bx2))
-            by2 = max(0.0, min(max_y, by2))
+            bx1, by1 = crop_point(cloned.bbox.x1, cloned.bbox.y1, origin, max_x, max_y)
+            bx2, by2 = crop_point(cloned.bbox.x2, cloned.bbox.y2, origin, max_x, max_y)
             cloned.bbox = BBox(
                 x1=min(bx1, bx2),
                 y1=min(by1, by2),
@@ -880,7 +896,7 @@ def split_image_regions(
             finally:
                 crop.close()
 
-            transferred_wings = _transfer_wings_for_region(wings, x1, y1, x2, y2, rot_mode)
+            transferred_wings = _transfer_wings_for_region(wings, x1, y1, x2, y2, rot_mode, orig_h)
             results.append((out_path, transferred_wings))
 
             if progress_cb is not None:

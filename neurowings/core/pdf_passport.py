@@ -17,7 +17,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.style
@@ -30,6 +30,8 @@ from .constants import (
 )
 from .data_models import Wing, ImageData
 from .colony_analysis import MIN_FAMILY_WINGS, ColonyAnalysisResult, analyze_colony
+from .drone_analysis import DroneColonyResult, normalize_caste
+from .multivariate import ColonyMultivariateResult
 from .passport_verify import create_passport_qr_bundle, make_qr_matrix
 
 
@@ -132,16 +134,30 @@ class _Passport:
     family_details: tuple[str, ...]
     apiary: str = ""
     mating_mode: Optional[str] = None
+    caste: str = "worker"
+    scutum_width_mm: Optional[float] = None
+    drone_summary: Optional[Dict[str, Any] | DroneColonyResult] = None
+    multivariate_summary: Optional[Dict[str, Any] | ColonyMultivariateResult] = None
+
+    @property
+    def drone(self):
+        return self.drone_summary if self.caste == "drone" else None
 
 
 def _passport(data, res, name=None, queen_number=None, tergite_color=None,
-              comb_age=None, apiary=None, notes=None, subtitle=None, mating_mode=None):
+              comb_age=None, apiary=None, notes=None, subtitle=None, mating_mode=None,
+              caste=None, scutum_width_mm=None, drone_summary=None,
+              multivariate_summary=None):
     def metadata(field, override):
         return getattr(data, field, "") if override is None else override
 
     default_name = data.path.stem if isinstance(data, ImageData) else "Сводная проба"
     age = metadata("comb_age", comb_age)
     apiary = metadata("apiary", apiary)
+    result_caste = getattr(res, "caste", "worker")
+    caste = caste or result_caste
+    if normalize_caste(caste) == "drone" or normalize_caste(result_caste) == "drone":
+        caste = "drone"
     details = []
     for label, value, limit in (("Пасека", apiary, 100),
                                 ("Заметки", metadata("notes", notes), 300)):
@@ -153,6 +169,10 @@ def _passport(data, res, name=None, queen_number=None, tergite_color=None,
         _plain_text(tergite_color or getattr(data, "tergite_color", ""), 36),
         _plain_text(_COMB_LABELS.get(age, age), 40), _plain_text(subtitle, 95),
         tuple(details), _plain_text(apiary, 100), mating_mode,
+        _plain_text(caste, 20),
+        getattr(data, "scutum_width_mm", None) if scutum_width_mm is None else scutum_width_mm,
+        getattr(res, "drone_result", None) if drone_summary is None else drone_summary,
+        getattr(res, "multivariate_result", None) if multivariate_summary is None else multivariate_summary,
     )
 
 
@@ -164,6 +184,54 @@ def _check_pdf_target(target):
     except FileNotFoundError:
         return
     raise FileExistsError(f"PDF не может заменить существующий файл «{target.name}».")
+
+
+def _summary_value(summary, key):
+    if isinstance(summary, dict):
+        return summary.get(key)
+    return getattr(summary, key, None)
+
+
+def _passport_extension_lines(drone_summary=None, multivariate_summary=None):
+    lines = []
+    if drone_summary:
+        parts = []
+        verdict = _summary_value(drone_summary, "verdict_title")
+        below = _summary_value(drone_summary, "below_class_11_count")
+        hamuli = _summary_value(drone_summary, "hamuli_mean")
+        if hamuli is None:
+            hamuli = _summary_value(_summary_value(drone_summary, "hindwing"), "mean_hamuli")
+        if verdict:
+            parts.append(f"Вердикт по трутням: {_plain_text(verdict, 80)}")
+        if below is not None:
+            parts.append(f"Ниже класса 11: {below}")
+        if hamuli is not None:
+            parts.append(f"Зацепки: {float(hamuli):.2f}")
+        if parts:
+            lines.append(" | ".join(parts))
+    if multivariate_summary:
+        parts = []
+        breed = _summary_value(multivariate_summary, "best_breed_ru")
+        posterior = _summary_value(multivariate_summary, "top_posterior_pct")
+        centroid = _summary_value(multivariate_summary, "centroid_result")
+        if centroid is not None:
+            breed = breed or _summary_value(centroid, "best_breed_ru")
+            probabilities = _summary_value(centroid, "posteriors_pct") or {}
+            if posterior is None:
+                posterior = probabilities.get(_summary_value(centroid, "best_breed"))
+        if breed:
+            parts.append(f"Многомерная оценка: {_plain_text(breed, 60)}")
+        if posterior is not None:
+            parts.append(f"вероятность {float(posterior):.1f}%")
+        if parts:
+            lines.append(" | ".join(parts))
+        cva = _summary_value(multivariate_summary, "cva_summary")
+        if cva:
+            axes = [f"{axis}: {float(value):.2f}" for axis in ("CV1", "CV2")
+                    if (value := _summary_value(cva, axis)) is not None]
+            if axes:
+                lines.append(" | ".join(axes))
+    return lines
 
 
 @contextmanager
@@ -226,6 +294,10 @@ def generate_pdf_passport(
     notes: Optional[str] = None,
     comb_age: Optional[str] = None,
     include_qr: bool = True,
+    caste: Optional[str] = None,
+    scutum_width_mm: Optional[float] = None,
+    drone_summary: Optional[Dict[str, Any] | DroneColonyResult] = None,
+    multivariate_summary: Optional[Dict[str, Any] | ColonyMultivariateResult] = None,
 ) -> Path:
     """Сохранить две страницы паспорта. Поддерживается и прежний порядок (путь, данные)."""
     if isinstance(data, (str, Path)) and not isinstance(output_path, (str, Path)):
@@ -237,9 +309,13 @@ def generate_pdf_passport(
         result = analyze_colony(
             source, target_breed=target_breed,
             reanalyze_wings=p4_style is None and not isinstance(data, list),
+            caste=caste or getattr(data, "caste", "worker"),
+            science_mode=getattr(data, "science_mode", False),
         )
     family = _passport(data, result, sample_name, queen_number, tergite_color,
-                       comb_age, apiary, notes, subtitle)
+                       comb_age, apiary, notes, subtitle, caste=caste,
+                       scutum_width_mm=scutum_width_mm, drone_summary=drone_summary,
+                       multivariate_summary=multivariate_summary)
     with _atomic_pdf(target) as pdf:
         _render_passport_pages(pdf, family, p4_style, include_qr)
     return target
@@ -249,7 +325,22 @@ _CATEGORIES = ("Элита", "Репродуктор", "Селекция", "По
 _SMALL_SAMPLE_CATEGORY = "Мало крыльев"
 
 
-def _category(result):
+def _drone_conclusion(summary):
+    title = _plain_text(_summary_value(summary, "verdict_title") or "Нет данных", 100)
+    notes = _summary_value(summary, "recommendations") or []
+    return " ".join([title + ".", *(_plain_text(note, 200) for note in notes)])
+
+
+def _category(result, drone=None):
+    if drone is None and getattr(result, "caste", "worker") == "drone":
+        drone = getattr(result, "drone_result", None)
+    if drone is not None:
+        count = _summary_value(drone, "valid_count")
+        if (result.valid_count if count is None else count) < MIN_FAMILY_WINGS:
+            return _SMALL_SAMPLE_CATEGORY
+        return {"fit": "Пригодна", "conditional": "Условно годна", "unfit": "Выбраковка"}.get(
+            _summary_value(drone, "verdict_status"), _summary_value(drone, "verdict_title") or "Нет данных"
+        )
     if result.total < MIN_FAMILY_WINGS:
         return _SMALL_SAMPLE_CATEGORY
     for label, threshold in zip(_CATEGORIES, (17, 15, 10, 5)):
@@ -276,12 +367,15 @@ def _apiary_families(entries, target_breed, breed_score_mode, mating_mode, p4_st
         if result is None:
             image = _prepare_passport_image(data, p4_style, entry.get("comb_age"))
             result = analyze_colony(image, target_breed=target_breed, reanalyze_wings=False,
-                                    breed_score_mode=breed_score_mode, mating_mode=mating_mode)
+                                    breed_score_mode=breed_score_mode, mating_mode=mating_mode,
+                                    caste=entry.get("caste") or image.caste,
+                                    science_mode=getattr(image, "science_mode", False))
             result_mating_mode = mating_mode
         if not result.total or not result.valid_count:
             continue
         fields = {key: entry.get(key) for key in
-                  ("name", "queen_number", "tergite_color", "comb_age", "apiary", "notes", "subtitle")}
+                  ("name", "queen_number", "tergite_color", "comb_age", "apiary", "notes", "subtitle",
+                   "caste", "scutum_width_mm", "drone_summary", "multivariate_summary") if key in entry}
         families.append(_passport(data, result, mating_mode=result_mating_mode, **fields))
     return families
 
@@ -290,8 +384,14 @@ def _render_apiary_summary(pdf, families, title):
     from matplotlib.figure import Figure
 
     count = len(families)
-    mean = sum(f.result.total_score for f in families) / count
-    categories = Counter(_category(f.result) for f in families)
+    worker_scores = [f.result.total_score for f in families if f.drone is None]
+    mean_text = (f"    Средний балл: {sum(worker_scores) / len(worker_scores):.1f}" if worker_scores else "")
+    categories = Counter(_category(f.result, f.drone) for f in families)
+    labels = (*_CATEGORIES, _SMALL_SAMPLE_CATEGORY) if len(worker_scores) == count else categories
+    entries = [f"{label}: {categories[label]}" for label in labels]
+    per_line = len(entries) if len(worker_scores) == count else 4
+    category_text = "\n".join("   |   ".join(entries[i:i + per_line])
+                              for i in range(0, len(entries), per_line))
     rows_per_page = 30
     pages = (count + rows_per_page - 1) // rows_per_page
     for page in range(pages):
@@ -300,17 +400,19 @@ def _render_apiary_summary(pdf, families, title):
         ax.axis("off")
         ax.text(0, 1, "Сводка по пасеке", fontsize=20, weight="bold", color="#1b4965", va="top")
         ax.text(0, 0.955, _plain_text(title, 72), fontsize=10, va="top")
-        ax.text(0, 0.915, f"{datetime.now():%d.%m.%Y}    Семей: {count}    Средний балл: {mean:.1f}",
+        ax.text(0, 0.915, f"{datetime.now():%d.%m.%Y}    Семей: {count}{mean_text}",
                 fontsize=11, weight="bold", va="top")
-        ax.text(0, 0.877, "   |   ".join(f"{k}: {categories[k]}" for k in (*_CATEGORIES, _SMALL_SAMPLE_CATEGORY)),
+        ax.text(0, 0.877, category_text,
                 fontsize=8, va="top", color="#34495e")
         start = page * rows_per_page
         rows = []
         for family in families[start:start + rows_per_page]:
             res = family.result
+            drone = family.drone
             rows.append([_plain_text(family.name, 22), _plain_text(family.queen_number, 13) or "-",
                          _plain_text(BREED_SHORT_NAMES_RU.get(res.eval_breed, res.eval_breed_ru), 17),
-                         f"{res.breed_match_pct:.1f}", str(res.total_score), _category(res)])
+                         f"{res.breed_match_pct:.1f}", "-" if drone is not None else str(res.total_score),
+                         _plain_text(_category(res, drone), 26)])
         height = (len(rows) + 1) * 0.025
         table = ax.table(cellText=rows,
                          colLabels=["Семья", "№ матки", "Порода", "Совпадение, %", "Балл", "Категория"],
@@ -406,11 +508,16 @@ def _render_passport_pages(pdf, family, p4_style, include_qr=True):
     now = datetime.now()
     date = now.strftime("%d.%m.%Y %H:%M")
     style = normalize_p4_style(p4_style)
+    level = family.result.verdict_level
+    if family.drone is not None:
+        level = {"fit": "good", "conditional": "warn", "unfit": "bad"}.get(
+            _summary_value(family.drone_summary, "verdict_status"), "neutral"
+        )
     bg, border = {
         "elite": ("#ebfbee", "#2b8a3e"), "good": ("#ebfbee", "#2b8a3e"),
         "warn": ("#fff9db", "#e67700"), "bad": ("#fff5f5", "#c92a2a"),
         "neutral": ("#f8f9fa", "#495057"),
-    }.get(family.result.verdict_level, ("#f8f9fa", "#2c5aa0"))
+    }.get(level, ("#f8f9fa", "#2c5aa0"))
     pdf.savefig(_build_measurement_page(
         family, date, style, bg, border, include_qr=include_qr, passport_date=now.date(),
     ), facecolor="#ffffff")
@@ -418,6 +525,8 @@ def _render_passport_pages(pdf, family, p4_style, include_qr=True):
         res=family.result, title_str=family.name, date_str=date,
         queen_clean=family.queen_number, tergite_clean=family.tergite_color,
         family_details=family.family_details, eff_p4_style=style, bg_hex=bg, border_hex=border,
+        caste=family.caste, scutum_width_mm=family.scutum_width_mm,
+        drone_summary=family.drone_summary, multivariate_summary=family.multivariate_summary,
     ), facecolor="#ffffff")
 
 
@@ -434,10 +543,16 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
     title_str = family.name
     queen_clean, tergite_clean = family.queen_number, family.tergite_color
     footer_notes = []
-    if getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
+    if family.drone is None and getattr(res, "breed_score_mode", "excel_strict") == "threshold_90":
         footer_notes.append("Порог п.6: 5 баллов от 90%")
     if eff_p4_style != P4_STYLE_BALANCED:
         footer_notes.append(f"Точка 4: {P4_STYLE_SHORT_LABELS.get(eff_p4_style, eff_p4_style)}")
+    extension_lines = [
+        wrapped for line in _passport_extension_lines(family.drone_summary, family.multivariate_summary)
+        for wrapped in textwrap.wrap(line, width=100)
+    ]
+    extension_height = 0.14 * len(extension_lines)
+    header_height = 1.38 + extension_height
 
     qr_bundle = None
     qr_matrix = None
@@ -445,6 +560,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         qr_bundle = create_passport_qr_bundle(
             res, title_str, passport_date, queen_number=queen_clean, tergite_color=tergite_clean,
             p4_style=eff_p4_style, mating_mode=family.mating_mode, apiary=family.apiary,
+            caste=family.caste, drone_verdict=_summary_value(family.drone_summary, "verdict_title"),
         )
         qr_matrix = make_qr_matrix(qr_bundle["url"])
     extended_footer = qr_matrix is not None or bool(footer_notes)
@@ -459,7 +575,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         4, 3,
         figure=fig,
         # Дополнительное место для подвала берём из ряда гистограмм.
-        height_ratios=[1.38, 1.48, 2.25, 1.14 if extended_footer else 1.32],
+        height_ratios=[header_height, 1.48, 2.25, 1.14 if extended_footer else 1.32],
         hspace=0.46,
         wspace=0.28,
         left=0.07,
@@ -518,13 +634,29 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         if family.comb_age and (queen_clean or tergite_clean or qr_matrix is not None):
             breed_y, stats_y, verdict_y = 0.61, 0.46, 0.30
 
+    extension_parts = []
+    if family.caste != "worker":
+        caste_labels = {"drone": "Трутни", "queen": "Матка", "worker": "Рабочие пчёлы"}
+        extension_parts.append(f"Каста: {caste_labels.get(family.caste, family.caste)}")
+    if family.scutum_width_mm is not None:
+        extension_parts.append(f"Скутум матки: {float(family.scutum_width_mm):.2f} мм")
+    extension_artist = None
+    if extension_parts:
+        extension_artist = ax_header.text(
+            0.03, 0.68, " | ".join(extension_parts), fontsize=7.5,
+            color="#495057", va="top", transform=ax_header.transAxes, zorder=2,
+        )
+        breed_y -= 0.10
+        stats_y -= 0.10
+        verdict_y -= 0.10
+
     in_target_count = len(res.wings_in_eval_breed)
     in_target_pct = (100.0 * in_target_count / res.total) if res.total > 0 else 0.0
 
-    breed_line = (
-        f"Порода: {res.eval_breed_ru}  |  "
-        f"Балл: {res.total_score} из {res.max_possible_score}"
-    )
+    drone = family.drone
+    breed_line = f"Порода: {res.eval_breed_ru}"
+    if drone is None:
+        breed_line += f"  |  Балл: {res.total_score} из {res.max_possible_score}"
     badge_parts = []
     if queen_clean:
         badge_parts.append(f"Матка №: {queen_clean}")
@@ -609,7 +741,9 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         transform=ax_header.transAxes, zorder=2,
     )
 
-    conclusion_raw = f"Заключение: {res.verdict_title}. {res.verdict_recommendation}"
+    conclusion = (_drone_conclusion(drone) if drone is not None
+                  else f"{res.verdict_title}. {res.verdict_recommendation}")
+    conclusion_raw = f"Заключение: {conclusion}"
     conclusion_wrapped = textwrap.fill(conclusion_raw, width=98)
     conclusion_fontsize = 7.7 if conclusion_wrapped.count("\n") >= 2 else 8.3
     conclusion_artist = ax_header.text(
@@ -619,6 +753,17 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         transform=ax_header.transAxes, zorder=2,
         linespacing=1.22,
     )
+
+    extension_summary = None
+    if extension_lines:
+        inset = extension_height / header_height
+        for artist in ax_header.texts:
+            x, y = artist.get_position()
+            artist.set_position((x, inset + y * (1 - inset)))
+        extension_summary = ax_header.text(
+            0.03, inset + 0.055, "\n".join(extension_lines), fontsize=7.5,
+            color="#495057", va="top", transform=ax_header.transAxes, zorder=2,
+        )
 
     # Проверяем ширину надписей по шрифту, включая кириллицу и длинные имена.
     renderer = RendererAgg(1, 1, fig.dpi)
@@ -636,14 +781,36 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
 
     fit_header_text(title_artist, date_artist)
     fit_header_text(subtitle_artist, comb_artist)
+    fit_header_text(extension_artist)
     fit_header_text(breed_artist, None if separate_badge_row else badge_artist)
     if separate_badge_row:
         fit_header_text(badge_artist)
     fit_header_text(stats_artist)
     fit_header_text(conclusion_artist)
+    fit_header_text(extension_summary)
+
+    # Оставляем запас для различий метрик шрифта в Agg и готовом PDF.
+    header_box_pos = ax_header.get_position()
+    to_axes = ax_header.transAxes.inverted()
+    padding = renderer.points_to_pixels(5) / ax_header.bbox.height
+    bottom = conclusion_artist.get_window_extent(renderer).transformed(to_axes).y0
+    if extension_summary is not None:
+        extension_summary.set_y(min(extension_summary.get_position()[1], bottom - padding))
+        bottom = extension_summary.get_window_extent(renderer).transformed(to_axes).y0
+
+    # При нехватке места расширяем рамку вниз в промежуток перед таблицей.
+    # Сохраняем положение надписей на листе и исходную область для QR.
+    frame_y = header_box.get_y()
+    if bottom < frame_y + padding:
+        growth = (frame_y + padding - bottom) / (1 - frame_y)
+        height = header_box_pos.height * (1 + growth)
+        ax_header.set_position((header_box_pos.x0, header_box_pos.y1 - height,
+                                header_box_pos.width, height))
+        for artist in ax_header.texts:
+            y = artist.get_position()[1]
+            artist.set_y((y + growth) / (1 + growth))
 
     if qr_matrix is not None:
-        header_box_pos = ax_header.get_position()
         qr_w = 0.117
         qr_h = qr_w * fig.get_figwidth() / fig.get_figheight()
         qr_x = header_box_pos.x0 + 0.98 * header_box_pos.width - qr_w
@@ -723,6 +890,12 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         ],
     ]
 
+    if drone is not None:
+        col_labels = col_labels[:-1]
+        col_widths = col_widths[:-1]
+        width_sum = sum(col_widths)
+        col_widths = [width / width_sum for width in col_widths]
+        table_rows = [row[:-1] for row in table_rows]
     tbl_height = 0.93
     tbl = ax_table.table(
         cellText=table_rows,
@@ -973,10 +1146,13 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             "Особые настройки расчёта: " + "  |  ".join(footer_notes),
             ha="center", va="bottom", fontsize=6.9, color="#1e3a8a", fontweight="semibold",
         )
-    fig.text(
-        0.5, next(footer_rows),
+    scale_caption = (
+        "Оценка отцовской семьи по кубитальному индексу трутней" if drone is not None else
         "Шкала «Порода по крыльям» v.2.5 (до 18): 17-18 Элита | 15-16 Репродуктор | "
-        "10-14 Селекция | 5-9 На мёд | <5 Помесь",
+        "10-14 Селекция | 5-9 На мёд | <5 Помесь"
+    )
+    fig.text(
+        0.5, next(footer_rows), scale_caption,
         ha="center", va="bottom", fontsize=7.1, color="#555555",
     )
     fig.text(
@@ -1053,6 +1229,10 @@ def _build_plain_language_page(
     eff_p4_style: str,
     bg_hex: str,
     border_hex: str,
+    caste: str = "worker",
+    scutum_width_mm: Optional[float] = None,
+    drone_summary: Optional[Dict[str, Any] | DroneColonyResult] = None,
+    multivariate_summary: Optional[Dict[str, Any] | ColonyMultivariateResult] = None,
 ):
     """Построить 2-ю страницу PDF-паспорта: большая и понятная расшифровка для простого пчеловода."""
     from matplotlib.figure import Figure
@@ -1065,6 +1245,24 @@ def _build_plain_language_page(
     ax.set_xlim(0.0, 1.0)
     ax.set_ylim(0.0, 1.0)
     ax.axis("off")
+
+    if caste == "drone" and drone_summary is not None:
+        ax.text(.06, .95, "Оценка отцовской семьи", size=18, weight="bold", color=border_hex)
+        details = [title_str, f"Дата: {date_str}", "Каста: Трутни", f"Порода: {res.eval_breed_ru}"]
+        if queen_clean:
+            details.append(f"Матка №: {queen_clean}")
+        if tergite_clean:
+            details.append(f"Тергиты: {tergite_clean}")
+        if scutum_width_mm is not None:
+            details.append(f"Скутум матки: {scutum_width_mm:.2f} мм")
+        details.extend(family_details)
+        details.extend(("", "Промеры трутней", f"Средний кубитальный индекс: {res.ci.mean:.3f}"))
+        details.extend(_passport_extension_lines(drone_summary, multivariate_summary))
+        details.extend(("", "Заключение", _drone_conclusion(drone_summary)))
+        lines = [textwrap.fill(item, width=75) for item in details]
+        ax.text(.06, .90, "\n".join(lines), size=11, linespacing=1.5, va="top")
+        ax.text(.94, .04, "Стр. 2 из 2", size=8, ha="right")
+        return fig2
 
     score = int(res.total_score)
     max_score = int(res.max_possible_score or 18)
@@ -1371,9 +1569,17 @@ def _build_plain_language_page(
             meta_parts.append(f"Матка №: {queen_clean}")
         if tergite_clean:
             meta_parts.append(f"Тергиты: {tergite_clean}")
+        if caste != "worker":
+            caste_labels = {"drone": "Трутни", "queen": "Матка", "worker": "Рабочие пчёлы"}
+            meta_parts.append(f"Каста: {caste_labels.get(caste, caste)}")
+        if scutum_width_mm is not None:
+            meta_parts.append(f"Скутум матки: {float(scutum_width_mm):.2f} мм")
         meta_lines = ["  |  ".join(meta_parts)]
         for detail in family_details:
             meta_lines.extend(textwrap.wrap(detail, width=wrap_w))
+        extension_lines = _passport_extension_lines(drone_summary, multivariate_summary)
+        for line in extension_lines:
+            meta_lines.extend(textwrap.wrap(line, width=wrap_w))
         h_header = pad_t + (0.024 + 0.016 * len(meta_lines) + 0.0145 * len(lead_lines)) * scale + pad_b
 
         # Блок 1

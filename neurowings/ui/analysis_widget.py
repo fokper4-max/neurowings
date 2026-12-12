@@ -14,9 +14,9 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QLabel, QPushButton, QHeaderView, QScrollArea, QFileDialog, QMessageBox,
-    QApplication, QFrame, QLineEdit, QComboBox, QSizePolicy
+    QApplication, QFrame, QLineEdit, QComboBox, QCheckBox, QSizePolicy, QSpinBox
 )
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QSignalBlocker, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
 from ..core.constants import (
@@ -32,6 +32,7 @@ from ..core.calculations import (
     normalize_p4_style,
 )
 from ..core.data_models import ImageData
+from ..core.drone_analysis import CASTE_DRONE, CASTE_WORKER, analyze_drone_colony, normalize_caste
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
@@ -40,6 +41,7 @@ from ..core.colony_analysis import (
 )
 from ..core.pdf_passport import generate_pdf_passport
 from .dialogs import install_russian_dialog_buttons
+from .sample_analysis import analyze_sample, prepare_passport_sample
 
 
 # Мягкая светофорная палитра для ячеек analysis_table: ключ -> (цвет фона, цвет текста)
@@ -261,6 +263,15 @@ def _call_generate_pdf_passport(
     except (TypeError, ValueError):
         params = {}
         has_var_kw = True
+    extensions = {
+        "caste": getattr(analysis_result, "caste", getattr(data, "caste", "worker")),
+        "scutum_width_mm": getattr(data, "scutum_width_mm", None),
+    }
+    if getattr(analysis_result, "drone_result", None) is not None:
+        extensions["drone_summary"] = analysis_result.drone_result
+    if getattr(analysis_result, "multivariate_result", None) is not None:
+        extensions["multivariate_summary"] = analysis_result.multivariate_result
+    kwargs.update({k: v for k, v in extensions.items() if has_var_kw or k in params})
     if subtitle and (has_var_kw or "subtitle" in params):
         kwargs["subtitle"] = subtitle
     if queen_number and (has_var_kw or "queen_number" in params):
@@ -285,6 +296,9 @@ class AnalysisWidget(QWidget):
     goto_source_wing_signal = pyqtSignal(str, int)
     merged_name_changed = pyqtSignal(str)
     breed_score_mode_changed = pyqtSignal(str)
+    caste_changed = pyqtSignal(str)
+    science_mode_changed = pyqtSignal(bool)
+    hindwing_changed = pyqtSignal(object, object)
     p4_style_changed = pyqtSignal(str)
     open_breed_standards_requested = pyqtSignal()
     queen_number_changed = pyqtSignal(str)
@@ -405,6 +419,37 @@ class AnalysisWidget(QWidget):
         score_mode_row.addStretch()
         main_layout.addLayout(score_mode_row)
 
+        sample_mode_row = QHBoxLayout()
+        sample_mode_row.addWidget(QLabel("Каста:"))
+        self.caste_combo = QComboBox()
+        self.caste_combo.addItem("Рабочие (♀♀)", CASTE_WORKER)
+        self.caste_combo.addItem("Трутни (♂♂)", CASTE_DRONE)
+        sample_mode_row.addWidget(self.caste_combo)
+        self.science_mode_checkbox = QCheckBox("Наука / НИИ (Махаланобис / CVA)")
+        self.science_mode_checkbox.setToolTip(
+            "Сравнить средние промеры семьи с породными эталонами по нескольким признакам сразу."
+        )
+        sample_mode_row.addWidget(self.science_mode_checkbox)
+        self.hindwing_row = QWidget()
+        hindwing_layout = QHBoxLayout(self.hindwing_row)
+        hindwing_layout.setContentsMargins(0, 0, 0, 0)
+        self.hamuli_input = QLineEdit()
+        self.hamuli_input.setPlaceholderText("Зацепки, напр: 20 21 19 22")
+        hindwing_layout.addWidget(self.hamuli_input)
+        hindwing_layout.addWidget(QLabel("Доп. жилки, шт."))
+        self.extra_venation_spin = QSpinBox()
+        self.extra_venation_spin.setToolTip("Число задних крыльев с добавочными жилками в этой пробе.")
+        hindwing_layout.addWidget(self.extra_venation_spin)
+        self.hamuli_input.textChanged.connect(self._hindwing_edited)
+        self.hamuli_input.editingFinished.connect(self._hindwing_edited)
+        self.extra_venation_spin.valueChanged.connect(self._hindwing_edited)
+        self.hindwing_row.hide()
+        sample_mode_row.addWidget(self.hindwing_row)
+        sample_mode_row.addStretch()
+        main_layout.addLayout(sample_mode_row)
+        self.caste_combo.currentIndexChanged.connect(self._on_sample_mode_changed)
+        self.science_mode_checkbox.toggled.connect(self._on_sample_mode_changed)
+
         # Строка 2 настроек: Паспортные данные семьи (№ матки + окрас брюшка / желтизна тергитов)
         passport_meta_row = QHBoxLayout()
         passport_meta_row.setSpacing(8)
@@ -509,6 +554,15 @@ class AnalysisWidget(QWidget):
 
         self.aggregate_banner.setVisible(False)
         main_layout.addWidget(self.aggregate_banner)
+
+        self.v3_science_label = QLabel()
+        self.v3_science_label.setTextFormat(Qt.PlainText)
+        self.v3_science_label.setWordWrap(True)
+        self.v3_science_label.setStyleSheet(
+            "background: #e7f5ff; color: #163e63; padding: 6px 10px; border-radius: 5px;"
+        )
+        self.v3_science_label.hide()
+        main_layout.addWidget(self.v3_science_label)
 
         # Крупная наглядная цветная плашка итогового вердикта (между aggregate_banner и analysis_table)
         self.verdict_banner = QFrame()
@@ -761,7 +815,7 @@ class AnalysisWidget(QWidget):
 
     def _update_verdict_banner(self, res):
         """Показать или скрыть крупную цветную плашку итогового вердикта."""
-        if res is None or getattr(res, "total", 0) <= 0:
+        if res is None or getattr(res, "total", 0) <= 0 or self.get_caste() == CASTE_DRONE:
             self.verdict_banner.setVisible(False)
             return
 
@@ -1153,18 +1207,183 @@ class AnalysisWidget(QWidget):
             self.comb_age_combo.blockSignals(blocked)
 
     def _analyze_current_sample(self, mating_mode: str, *, reanalyze_wings: bool = False):
-        kwargs = {
-            "target_breed": self.target_breed,
-            "mating_mode": mating_mode,
-            "breed_score_mode": self.breed_score_mode,
-            "comb_age": self.get_comb_age(),
-            "image_dpi": getattr(self.current_data, "dpi", None),
-        }
-        if self.aggregate_mode:
-            return ColonyAnalysisService.analyze_wings(self.current_data, **kwargs)
-        return ColonyAnalysisService.analyze_image(
-            self.current_data, reanalyze_wings=reanalyze_wings, **kwargs
+        return analyze_sample(
+            self.current_data, self.aggregate_meta,
+            caste=self.get_caste(), science_mode=self.is_science_mode(),
+            mating_mode=mating_mode, target_breed=self.target_breed,
+            breed_score_mode=self.breed_score_mode, comb_age=self.get_comb_age(),
+            reanalyze_wings=reanalyze_wings,
         )
+
+    def get_caste(self) -> str:
+        return self.caste_combo.currentData()
+
+    def set_caste(self, caste: str, refresh: bool = True):
+        index = self.caste_combo.findData(normalize_caste(caste))
+        if index != self.caste_combo.currentIndex():
+            with QSignalBlocker(self.caste_combo):
+                self.caste_combo.setCurrentIndex(index)
+            if refresh:
+                self._refresh_sample_mode()
+
+    def is_science_mode(self) -> bool:
+        return self.science_mode_checkbox.isChecked()
+
+    def set_science_mode(self, enabled: bool, refresh: bool = True):
+        if self.is_science_mode() != bool(enabled):
+            with QSignalBlocker(self.science_mode_checkbox):
+                self.science_mode_checkbox.setChecked(bool(enabled))
+            if refresh:
+                self._refresh_sample_mode()
+
+    def _on_sample_mode_changed(self, _value):
+        previous_result = self.last_result
+        if self.sender() is self.caste_combo:
+            self.caste_changed.emit(self.get_caste())
+        else:
+            self.science_mode_changed.emit(self.is_science_mode())
+        if self.last_result is previous_result:
+            self._refresh_sample_mode()
+
+    def _refresh_sample_mode(self):
+        self.update_statistics(self.current_data, aggregate_meta=self.aggregate_meta)
+
+    def _sync_hindwing_inputs(self):
+        self.hindwing_row.setVisible(self.get_caste() == CASTE_DRONE)
+        self.hindwing_row.setEnabled(self.current_data is not None and not self.aggregate_mode)
+        self.hindwing_row.setToolTip("Введите промеры для каждого скана отдельно." if self.aggregate_mode else "")
+        if self.aggregate_mode:
+            meta = self.aggregate_meta or {}
+            counts = meta.get("hamuli_counts", [])
+            flags = meta.get("extra_venation_flags", [])
+        else:
+            counts = getattr(self.current_data, "hamuli_counts", [])
+            flags = getattr(self.current_data, "extra_venation_flags", [])
+        counts = counts or []
+        flags = flags or []
+        with QSignalBlocker(self.hamuli_input):
+            self.hamuli_input.setText(" ".join(map(str, counts)))
+        positive = self._set_venation_count(counts, sum(flag == 1 for flag in flags))
+        if flags and len(flags) != len(counts):
+            normalized = [i < positive for i in range(len(counts))]
+            if self.aggregate_mode:
+                self.aggregate_meta["extra_venation_flags"] = normalized
+            else:
+                self.current_data.extra_venation_flags = normalized
+        self.hamuli_input.setToolTip("")
+        self.hamuli_input.setStyleSheet("")
+        self.extra_venation_spin.setEnabled(True)
+
+    def _set_venation_count(self, counts, positive):
+        with QSignalBlocker(self.extra_venation_spin):
+            self.extra_venation_spin.setMaximum(len(counts) or 1000)
+            self.extra_venation_spin.setValue(positive)
+        return self.extra_venation_spin.value()
+
+    def _hamuli_values(self):
+        counts = []
+        for token in filter(None, re.split(r"[\s,;]+", self.hamuli_input.text())):
+            if not re.fullmatch(r"\d+", token):
+                return None
+            try:
+                count = int(token)
+            except ValueError:
+                return None
+            if not 1 <= count <= 60:
+                return None
+            counts.append(count)
+        return counts
+
+    def _hindwing_edited(self, value=None):
+        if self.current_data is None or self.aggregate_mode or self.get_caste() != CASTE_DRONE:
+            return
+        counts = self._hamuli_values()
+        message = "Введите число зацепок для каждого крыла: целое число от 1 до 60." if counts is None else ""
+        self.hamuli_input.setToolTip(message)
+        self.hamuli_input.setStyleSheet("border: 1px solid #b91c1c;" if message else "")
+        self.extra_venation_spin.setEnabled(counts is not None)
+        if counts is None:
+            self.v3_science_label.setText(message)
+            self.v3_science_label.show()
+            return
+        # При наборе "999" первый символ корректен, но сохранять его как замер нельзя.
+        if isinstance(value, str) and self.hamuli_input.isModified():
+            self._update_science_label(self.last_result)
+            return
+        positive = self._set_venation_count(counts, self.extra_venation_spin.value())
+        flags = [i < positive for i in range(len(counts))]
+        if counts == self.current_data.hamuli_counts and flags == self.current_data.extra_venation_flags:
+            self._update_science_label(self.last_result)
+            return
+        self.current_data.hamuli_counts = counts
+        self.current_data.extra_venation_flags = flags
+        drone_result = None
+        if self.last_result is not None:
+            wings = [wing for wing in self.current_data.wings if not wing.template_points_pending]
+            drone_result = analyze_drone_colony(
+                wings, target_breed=self.last_result.eval_breed, hamuli_counts=counts,
+                extra_venation_flags=self.current_data.extra_venation_flags, image_dpi=self.current_data.dpi,
+            )
+            self.last_result.drone_result = drone_result
+        self._update_science_label(self.last_result)
+        self.hindwing_changed.emit(self.current_data, drone_result)
+
+    def _update_science_label(self, res):
+        lines = []
+        if self.get_caste() == CASTE_DRONE:
+            drone = getattr(res, "drone_result", None)
+            if drone is None:
+                lines.append("Трутни. Для оценки отцовской семьи нужны промеры крыльев.")
+            else:
+                lines.append(f"Трутни. {drone.verdict_title}.")
+                if drone.valid_count:
+                    lines.append(f"Ниже 11 класса (кубитальный индекс < 1.40): {drone.below_class_11_pct:.1f}% "
+                                 f"({drone.below_class_11_count} из {drone.valid_count}).")
+                hindwing = drone.hindwing
+                if hindwing is None or hindwing.mean_hamuli is None:
+                    lines.append("Зацепки на заднем крыле: нет замеров.")
+                else:
+                    lo, hi = hindwing.hamuli_range
+                    lines.append(f"Зацепки на заднем крыле: в среднем {hindwing.mean_hamuli:.1f}, "
+                                 f"обычный диапазон {lo}-{hi}.")
+                if hindwing is not None and hindwing.extra_venation_pct is not None:
+                    lines.append(f"Добавочные жилки: {hindwing.extra_venation_count} из "
+                                 f"{hindwing.extra_venation_total} крыльев ({hindwing.extra_venation_pct:.1f}%).")
+            if not self.hamuli_input.text().strip() and self.extra_venation_spin.value() > 0:
+                lines.append("Для расчёта доли добавочных жилок введите зацепки задних крыльев.")
+        if self.is_science_mode():
+            science = getattr(res, "multivariate_result", None)
+            centroid = science.centroid_result if science is not None else None
+            if science is not None:
+                lines.append(f"В научном расчёте учтено крыльев: {science.valid_wing_count} из {res.valid_count}.")
+            if science is None and res is not None:
+                lines.append("Наука / НИИ. Не удалось сравнить промеры с породными эталонами.")
+            elif centroid is None:
+                lines.append("Наука / НИИ. Нет пригодных крыльев для сравнения с эталонами.")
+            else:
+                ranked = []
+                for rank, breed in enumerate((centroid.best_breed, centroid.second_breed), 1):
+                    if breed:
+                        ranked.append(f"{rank}. {format_breed_ru(breed, short=True)} "
+                                      f"{centroid.posteriors_pct[breed]:.1f}% "
+                                      f"(расстояние Махаланобиса {centroid.distances[breed]:.2f})")
+                lines.append("Наука / НИИ. Вероятности по средним промерам семьи: " + ", ".join(ranked) + ".")
+                if centroid.is_outlier:
+                    lines.append("Промеры семьи сильно отличаются даже от ближайшего эталона.")
+            cva = getattr(science, "cva_summary", None)
+            if cva:
+                axes = []
+                ratios = cva.get("cva_explained_variance", ())
+                for index, axis in enumerate(("CV1", "CV2")):
+                    if cva.get(axis) is not None:
+                        share = f" ({ratios[index]:.1%} дисперсии)" if index < len(ratios) else ""
+                        axes.append(f"{axis} = {cva[axis]:.2f}{share}")
+                if axes:
+                    lines.append("CVA: " + ", ".join(axes))
+        if self.get_caste() == CASTE_DRONE and res is not None:
+            lines.append("Баллы в таблице ниже даны для справки по шкале рабочих пчёл.")
+        self.v3_science_label.setText("\n".join(lines))
+        self.v3_science_label.setVisible(bool(lines))
 
     def _update_quality_alerts(self, res):
         self._current_kausche_outliers = list(res.kausche_outliers) if res is not None else []
@@ -1261,6 +1480,7 @@ class AnalysisWidget(QWidget):
         self.current_data = image_data
         self.aggregate_mode = isinstance(image_data, list)
         self.aggregate_meta = aggregate_meta if self.aggregate_mode else None
+        self._sync_hindwing_inputs()
         self._sync_queen_number_edit()
         self._sync_tergite_color_combo()
         self._sync_comb_age_combo()
@@ -1274,6 +1494,7 @@ class AnalysisWidget(QWidget):
 
         if not wings:
             self.last_result = None
+            self._update_science_label(None)
             self._update_verdict_banner(None)
             self._update_quality_alerts(None)
             self._update_results_stats_footer(None)
@@ -1289,6 +1510,7 @@ class AnalysisWidget(QWidget):
 
         res = self._analyze_current_sample(effective_mating_mode, reanalyze_wings=True)
         self.last_result = res
+        self._update_science_label(res)
         self._update_quality_alerts(res)
 
         # Обновляем крупную цветную плашку вердикта над analysis_table
@@ -1814,9 +2036,16 @@ class AnalysisWidget(QWidget):
             return
 
         try:
-            analysis_res = self._analyze_current_sample(mating_mode) if mating_mode else self.last_result
+            meta = self.aggregate_meta if isinstance(self.aggregate_meta, dict) else {}
+            data, analysis_res = prepare_passport_sample(
+                self.current_data, meta, None if mating_mode else self.last_result,
+                caste=self.get_caste(), science_mode=self.is_science_mode(),
+                mating_mode=mating_mode or meta.get("mating_mode") or self.mating_mode,
+                target_breed=self.target_breed, breed_score_mode=self.breed_score_mode,
+                comb_age=self.get_comb_age(),
+            )
             _call_generate_pdf_passport(
-                self.current_data,
+                data,
                 path,
                 sample_name=sample_name,
                 target_breed=self.target_breed,

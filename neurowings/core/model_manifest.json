@@ -3,5 +3,28 @@
   "stage2_best.pth": "ff33f68df300b6ea2138c4679019a3d40560a927ec079c9cabcca318570795f3",
   "yolo_detect_best.pt": "d73499bcdbae85a2c7b39e50c3990340c78c7ed42040c76f0aa03a4306090359",
   "subpixel_best.pth": "995969d3bba55ff0c19382a46cffddb6e8f3e66ed0ed22db5d8a2874d74d598b",
-  "yolo_pose_best.pt": "640c68ca3204b3ab46e2b89947ae39757e49180af17869741ee2735b34733b82"
+  "yolo_pose_best.pt": "640c68ca3204b3ab46e2b89947ae39757e49180af17869741ee2735b34733b82",
+  "optional_v3": {
+    "yolo_pose_19pt.pt": {
+      "sha256": "",
+      "status": "planned",
+      "task": "pose_19pt",
+      "min_input": 768,
+      "description": "19-точечная pose-модель жилкования переднего крыла (IdentiFly/DrawWing)"
+    },
+    "hindwing_hamuli_det.pt": {
+      "sha256": "",
+      "status": "planned",
+      "task": "hamuli_and_extra_venation",
+      "min_input": 640,
+      "description": "Детектор зацепок (hamuli) и добавочного жилкования заднего крыла"
+    },
+    "wing_caste_quality.pt": {
+      "sha256": "",
+      "status": "planned",
+      "task": "caste_and_defect_cls",
+      "min_input": 384,
+      "description": "Классификатор касты (рабочая/трутень/матка), стороны (L/R) и брака крыла"
+    }
+  }
 }

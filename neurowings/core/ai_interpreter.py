@@ -28,6 +28,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .licensing import LicenseManager
+
 try:
     import certifi
 except ImportError:  # pragma: no cover - резерв при отсутствии certifi
@@ -1303,8 +1305,39 @@ def request_ai_interpretation(
     force_refresh: bool = False,
     timeout_primary: float = 28.0,
     timeout_fallback: float = 22.0,
+    enforce_quota: bool = False,
 ) -> dict:
     """Запросить ИИ-расшифровку с кэшированием и автоматическим failover на резервную модель."""
+    license_manager = LicenseManager() if enforce_quota else None
+
+    def quota_error(message):
+        return {
+            "ok": False,
+            "text": "",
+            "model_used": "",
+            "provider_used": "",
+            "used_fallback": False,
+            "from_cache": False,
+            "offline": False,
+            "error_ru": message,
+        }
+
+    def complete_model_response(result, cache_key=None):
+        if license_manager is not None:
+            if not result["text"]:
+                return quota_error("Модель ИИ вернула пустой ответ.")
+            consumed, _, _ = license_manager.consume_ai_quota(1)
+            if not consumed:
+                return quota_error("Не удалось учесть запрос ИИ. Проверьте остаток лимита и доступ к папке настроек.")
+        if cache_key is not None:
+            _cache_put(cache_key, result)
+        return result
+
+    if license_manager is not None:
+        allowed, _, _, message = license_manager.check_ai_quota()
+        if not allowed:
+            return quota_error(message)
+
     norm_kind = "apiary" if str(kind or "").strip().lower() == "apiary" else "colony"
     system_prompt = SYSTEM_PROMPT_APIARY if norm_kind == "apiary" else SYSTEM_PROMPT_COLONY
     user_prompt = _build_user_prompt(payload or {}, norm_kind)
@@ -1337,7 +1370,7 @@ def request_ai_interpretation(
                 content = getattr(msg_obj, "content", "") or ""
             clean_text = sanitize_ai_text(str(content))
             _validate_colony_ai_response(clean_text, payload)
-            return {
+            return complete_model_response({
                 "ok": True,
                 "text": clean_text,
                 "model_used": eff_primary,
@@ -1346,7 +1379,7 @@ def request_ai_interpretation(
                 "from_cache": False,
                 "offline": False,
                 "error_ru": "",
-            }
+            })
         except Exception as exc:
             return {
                 "ok": False,
@@ -1424,8 +1457,7 @@ def request_ai_interpretation(
             "offline": False,
             "error_ru": "",
         }
-        _cache_put(cache_key, result)
-        return result
+        return complete_model_response(result, cache_key)
     except Exception as exc:
         last_exc = exc
 
@@ -1453,8 +1485,7 @@ def request_ai_interpretation(
                 "offline": False,
                 "error_ru": "",
             }
-            _cache_put(cache_key, result)
-            return result
+            return complete_model_response(result, cache_key)
         except Exception as exc:
             last_exc = exc
 

@@ -276,6 +276,9 @@ def load_aek_into_image(aek_path: Union[Path, str], img_data: ImageData) -> int:
         )
 
     img_data.wings = loaded_wings
+    img_data.landmark_mode = NUM_POINTS
+    img_data.tps19_format = None
+    img_data.tps_decimal_sep = ","
     img_data.is_processed = True
     img_data.is_modified = False
     img_data.source_format = "aek"

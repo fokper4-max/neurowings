@@ -12,6 +12,7 @@ NeuroWings - Единый доменный сервис морфометриче
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -34,6 +35,14 @@ from .calculations import (
     measure_kausche_angle,
 )
 from .data_models import Wing, ImageData, wing_span_to_mm
+from .multivariate import classify_colony_mahalanobis
+
+
+class _InheritedWorkerCaste(str):
+    """Значение по умолчанию, отличимое от явно переданного "worker"."""
+
+
+_DEFAULT_CASTE = _InheritedWorkerCaste("worker")
 
 
 MIN_FAMILY_WINGS = 15
@@ -126,10 +135,14 @@ class ColonyAnalysisResult:
     wing_size_warning: str = ""
     comb_age: str = ""
     breed_biology: Dict[str, str] = field(default_factory=dict)
+    caste: str = "worker"
+    science_mode: bool = False
+    drone_result: Optional[object] = None
+    multivariate_result: Optional[object] = None
 
     def to_summary_dict(self) -> Dict[str, object]:
         """Словарь для сохранения в ImageData.analysis_results."""
-        return {
+        summary = {
             "total": self.total,
             "total_all": self.total_wings_all,
             "disabled_count": self.disabled_wings_count,
@@ -157,7 +170,20 @@ class ColonyAnalysisResult:
             "is_bimodal": bool(self.bimodality.get("is_bimodal")),
             "comb_age": self.comb_age,
             "wing_span_mm_mean": self.wing_span_mm_mean,
+            "caste": self.caste,
+            "science_mode": self.science_mode,
         }
+        if self.drone_result is not None:
+            summary["drone_verdict"] = self.drone_result.verdict_title
+        if self.multivariate_result is not None:
+            centroid = self.multivariate_result.centroid_result
+            summary["mahalanobis_breed"] = centroid.best_breed if centroid is not None else None
+            cva = self.multivariate_result.cva_summary
+            if cva is not None:
+                summary.update(cva_cv1=cva["CV1"], cva_cv2=cva["CV2"], cva_breed=cva["cva_breed"])
+                summary["cva_explained_variance"] = cva["cva_explained_variance"]
+        summary["science_cva"] = self.science_mode
+        return summary
 
 
 def _compute_index_stats(values: List[float], abs_mean_for_cv: bool = True) -> IndexStats:
@@ -304,6 +330,55 @@ class ColonyAnalysisService:
 
     @staticmethod
     def analyze_wings(
+        wings: List[Wing],
+        target_breed: Optional[str] = None,
+        mating_mode: str = "purebred",
+        breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
+        comb_age: str = "",
+        image_dpi: Optional[float] = None,
+        caste: str = "worker",
+        science_mode: bool = False,
+        hamuli_counts: Optional[List[int]] = None,
+        extra_venation_flags: Optional[List[bool]] = None,
+        *,
+        points_y_origin: str = "bottom",
+    ) -> ColonyAnalysisResult:
+        from .drone_analysis import analyze_drone_colony, normalize_caste
+
+        result = ColonyAnalysisService._analyze_base_wings(
+            wings, target_breed, mating_mode, breed_score_mode, comb_age, image_dpi
+        )
+        result.caste = normalize_caste(caste)
+        result.science_mode = science_mode
+        if result.caste == "worker" and not science_mode:
+            return result
+
+        ready_wings = [wing for wing in (wings or []) if not getattr(wing, "template_points_pending", False)]
+        if result.caste == "drone":
+            result.drone_result = analyze_drone_colony(
+                ready_wings,
+                target_breed=result.eval_breed,
+                hamuli_counts=hamuli_counts,
+                extra_venation_flags=extra_venation_flags,
+                image_dpi=image_dpi,
+            )
+        if science_mode:
+            # Сразу после загрузки точки уже есть, а обычные индексы ещё не рассчитаны.
+            has_19 = any(
+                len(getattr(wing, "points_19", ())) == 19 for wing in ready_wings
+                if getattr(wing, "is_enabled", True) and (wing.analysis is None or wing.analysis.is_valid)
+            )
+            mode = "19pt" if has_19 else "8pt"
+            try:
+                result.multivariate_result = classify_colony_mahalanobis(
+                    ready_wings, mode=mode, points_y_origin=points_y_origin,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning("Не удалось выполнить анализ Махаланобиса", exc_info=True)
+        return result
+
+    @staticmethod
+    def _analyze_base_wings(
         wings: List[Wing],
         target_breed: Optional[str] = None,
         mating_mode: str = "purebred",
@@ -614,26 +689,47 @@ class ColonyAnalysisService:
         breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
         comb_age: Optional[str] = None,
         image_dpi: Optional[float] = None,
+        caste: str = _DEFAULT_CASTE,
+        science_mode: bool = False,
+        hamuli_counts: Optional[List[int]] = None,
+        extra_venation_flags: Optional[List[bool]] = None,
     ) -> ColonyAnalysisResult:
         score_mode = normalize_breed_score_mode(breed_score_mode)
         eff_comb_age = getattr(image_data, "comb_age", "") if comb_age is None else comb_age
         eff_dpi = getattr(image_data, "dpi", None) if image_dpi is None else image_dpi
-        if not image_data or not image_data.wings:
-            return ColonyAnalysisService.analyze_wings([], breed_score_mode=score_mode, comb_age=eff_comb_age)
-        if reanalyze_wings and hasattr(image_data, "analyze_all_wings"):
+        if caste is _DEFAULT_CASTE:
+            caste = getattr(image_data, "caste", "worker")
+        if hamuli_counts is None:
+            hamuli_counts = getattr(image_data, "hamuli_counts", None)
+        if extra_venation_flags is None:
+            extra_venation_flags = getattr(image_data, "extra_venation_flags", None)
+        wings = image_data.wings if image_data else []
+        if not wings:
+            # Сохраняем прежнее поведение пустого скана при расчёте базовых полей.
+            target_breed = None
+            mating_mode = "purebred"
+        elif reanalyze_wings and hasattr(image_data, "analyze_all_wings"):
             if eff_dpi is None:
                 image_data.analyze_all_wings()
             else:
                 image_data.analyze_all_wings(image_dpi=eff_dpi)
         result = ColonyAnalysisService.analyze_wings(
-            image_data.wings,
+            wings,
             target_breed=target_breed,
             mating_mode=mating_mode,
             breed_score_mode=score_mode,
             comb_age=eff_comb_age,
             image_dpi=eff_dpi,
+            caste=caste,
+            science_mode=science_mode,
+            hamuli_counts=hamuli_counts,
+            extra_venation_flags=extra_venation_flags,
+            points_y_origin="top" if getattr(image_data, "height", 0) else "bottom",
         )
-        if hasattr(image_data, "analysis_results") and isinstance(image_data.analysis_results, dict):
+        if wings and isinstance(getattr(image_data, "analysis_results", None), dict):
+            for key in ("drone_verdict", "mahalanobis_breed", "cva_cv1", "cva_cv2", "cva_breed",
+                        "cva_explained_variance"):
+                image_data.analysis_results.pop(key, None)
             image_data.analysis_results.update(result.to_summary_dict())
         return result
 
@@ -644,6 +740,10 @@ def analyze_colony(
     reanalyze_wings: bool = True,
     mating_mode: str = "purebred",
     breed_score_mode: str = BREED_SCORE_MODE_EXCEL,
+    caste: str = _DEFAULT_CASTE,
+    science_mode: bool = False,
+    hamuli_counts: Optional[List[int]] = None,
+    extra_venation_flags: Optional[List[bool]] = None,
 ) -> ColonyAnalysisResult:
     """Удобная функция-фасад для расчёта статистики семьи по ImageData или списку Wing."""
     if isinstance(wings_or_image, list):
@@ -652,6 +752,10 @@ def analyze_colony(
             target_breed=target_breed,
             mating_mode=mating_mode,
             breed_score_mode=breed_score_mode,
+            caste=caste,
+            science_mode=science_mode,
+            hamuli_counts=hamuli_counts,
+            extra_venation_flags=extra_venation_flags,
         )
     return ColonyAnalysisService.analyze_image(
         wings_or_image,
@@ -659,6 +763,10 @@ def analyze_colony(
         reanalyze_wings=reanalyze_wings,
         mating_mode=mating_mode,
         breed_score_mode=breed_score_mode,
+        caste=caste,
+        science_mode=science_mode,
+        hamuli_counts=hamuli_counts,
+        extra_venation_flags=extra_venation_flags,
     )
 
 

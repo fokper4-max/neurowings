@@ -62,6 +62,8 @@ jobs:
           root = Path(".").resolve()
           manifest_path = root / "neurowings" / "core" / "model_manifest.json"
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          # optional_v3 contains metadata, not required model weights.
+          manifest.pop("optional_v3", None)
           models_dir = root / "models"
           models_dir.mkdir(parents=True, exist_ok=True)
           tmp_dir = root / "_tmp_models"
@@ -163,6 +165,10 @@ jobs:
           YOLO_AUTOINSTALL: 'false'
         run: |
           $ErrorActionPreference = 'Continue'
+          python -m pip install --only-binary=:all: PyMuPDF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import fitz; from matplotlib import font_manager; font_manager.findfont('DejaVu Sans'); print('PDF test dependency and matplotlib font cache ready')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X faulthandler -u -m unittest discover -s tests -p "test_*.py" -v
           $code = $LASTEXITCODE
           Write-Host "UNITTEST_EXIT_CODE=$code (0x$($code.ToString('X8')))"
@@ -256,6 +262,8 @@ jobs:
 
           exe_path = sys.argv[1]
           manifest = json.loads(Path("neurowings/core/model_manifest.json").read_text(encoding="utf-8"))
+          # optional_v3 contains metadata, not required model weights.
+          manifest.pop("optional_v3", None)
           reader = CArchiveReader(exe_path)
           toc_keys = list(reader.toc.keys())
           names = {Path(str(k).replace("\\", "/")).name for k in toc_keys}

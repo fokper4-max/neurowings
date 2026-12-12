@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import math
 import os
 import sys
 import tempfile
@@ -255,6 +256,7 @@ def _publish_files(paths, output):
 def _write_recognition_result(photo, output, wings, opts):
     from PIL import Image, ImageDraw, ImageFont
 
+    from .core.colony_analysis import analyze_colony
     from .core.data_models import ImageData
     from .core.image_io import read_image_dpi, read_rgb
     from .core.tps_io import save_tps_from_image
@@ -265,7 +267,10 @@ def _write_recognition_result(photo, output, wings, opts):
     wings.sort(key=lambda wing: (round(wing.get_center()[1] / 400), wing.get_center()[0]))
     normalized_name = f"{photo.stem}-normalized.jpg"
     overlay_name = f"{photo.stem}-points.jpg"
-    data = ImageData(output / normalized_name, wings=wings, width=rgb.shape[1], height=rgb.shape[0], dpi=dpi)
+    data = ImageData(
+        output / normalized_name, wings=wings, width=rgb.shape[1], height=rgb.shape[0],
+        dpi=dpi, caste=opts.caste,
+    )
     for wing in wings:
         if opts.p4_style != "balanced" and wing.apply_p4_style(opts.p4_style):
             # Без модели уточнения активные координаты читаются из points_yolo.
@@ -274,8 +279,21 @@ def _write_recognition_result(photo, output, wings, opts):
                 wing.points_yolo[3].y = wing.points[3].y
         wing.analyze(image_height=data.height, image_width=data.width, image_dpi=dpi)
     rows = [wing.get_active_points() for wing in wings]
-    result = None
+    result = analyze_colony(
+        data, reanalyze_wings=False, breed_score_mode=opts.score_mode,
+        mating_mode=opts.mating_mode, caste=opts.caste, science_mode=opts.science_cva,
+    )
+    if (opts.pdf or opts.xlsx) and not result.valid_count:
+        raise ValueError("Для отчёта нужны крылья с готовыми измерениями.")
     report_paths = {}
+    passport_fields = dict(
+        caste=opts.caste, drone_summary=result.drone_result,
+        multivariate_summary=result.multivariate_result,
+    )
+    scutum_width_mm = getattr(opts, "scutum_width_mm", None)
+    if scutum_width_mm is not None:
+        data.scutum_width_mm = scutum_width_mm
+        passport_fields["scutum_width_mm"] = scutum_width_mm
 
     with tempfile.TemporaryDirectory(dir=output) as staging:
         staging = Path(staging)
@@ -303,36 +321,32 @@ def _write_recognition_result(photo, output, wings, opts):
             draw.text((cx, cy - 120), f"[{i}]", fill="blue", font=wing_font, stroke_width=1, stroke_fill="white")
         overlay.save(staging / overlay_name, quality=95)
 
-        if opts.pdf or opts.xlsx:
-            from .core.colony_analysis import analyze_colony
-            result = analyze_colony(data, reanalyze_wings=False, breed_score_mode=opts.score_mode,
-                                    mating_mode=opts.mating_mode)
-            if not result.valid_count:
-                raise ValueError("Для отчёта нужны крылья с готовыми измерениями.")
-            if opts.pdf:
-                from .core.pdf_passport import generate_pdf_passport
-                pdf = staging / "passport.pdf"
-                generate_pdf_passport(data, pdf, sample_name=photo.stem, analysis_result=result,
-                                      p4_style=opts.p4_style)
-                report_paths["pdf"] = str(output / pdf.name)
-            if opts.xlsx:
-                xlsx = staging / "analysis.xlsx"
-                _write_analysis_excel(xlsx, photo.stem, data, result, opts)
-                report_paths["xlsx"] = str(output / xlsx.name)
+        if opts.pdf:
+            from .core.pdf_passport import generate_pdf_passport
+            pdf = staging / "passport.pdf"
+            generate_pdf_passport(data, pdf, sample_name=photo.stem, analysis_result=result,
+                                  p4_style=opts.p4_style, **passport_fields)
+            report_paths["pdf"] = str(output / pdf.name)
+        if opts.xlsx:
+            xlsx = staging / "analysis.xlsx"
+            _write_analysis_excel(xlsx, photo.stem, data, result, opts)
+            report_paths["xlsx"] = str(output / xlsx.name)
         _publish_files(staging.iterdir(), output)
 
     report = {"source": str(photo), "output": str(output), "wings": len(wings),
-              "points": sum(map(len, rows)), **report_paths}
-    entry = {"name": photo.stem, "data": data, "result": result}
+              "points": sum(map(len, rows)), "summary": result.to_summary_dict(), **report_paths}
+    entry = {"name": photo.stem, "data": data, "result": result, **passport_fields}
     return report, entry
 
 
 def main(args=None):
     parser = argparse.ArgumentParser(description="Распознавание крыльев на одном скане или в папке.")
-    parser.add_argument("--recognize", required=True, type=Path, metavar="СКАН_ИЛИ_ПАПКА")
-    parser.add_argument("--output", required=True, type=Path, metavar="ПАПКА_РЕЗУЛЬТАТОВ")
+    parser.add_argument("--recognize", type=Path, metavar="СКАН_ИЛИ_ПАПКА")
+    parser.add_argument("--output", type=Path, metavar="ПАПКА_РЕЗУЛЬТАТОВ")
     parser.add_argument("--power-mode", default="auto", choices=["auto", "ultra_quality", "turbo_speed", "eco"])
     parser.add_argument("--pdf", action="store_true", help="Сохранить паспорт каждой семьи и сборник для нескольких сканов.")
+    parser.add_argument("--scutum-width-mm", type=float, default=None, metavar="ММ",
+                        help="Ширина скутума матки в мм для PDF-паспорта.")
     parser.add_argument("--xlsx", action="store_true", help="Сохранить таблицу измерений каждой семьи в Excel.")
     parser.add_argument("--p4-style", default="balanced", choices=["balanced", "kartashov_axes", "cbeewing_inner"],
                         help="Способ постановки точки 4 на крыле.")
@@ -340,7 +354,37 @@ def main(args=None):
                         help="Режим оценки семьи по типу спаривания матки.")
     parser.add_argument("--score-mode", default="excel_strict", choices=["excel_strict", "threshold_90"],
                         help="Шкала оценки соответствия породе.")
+    parser.add_argument("--caste", choices=["worker", "drone"], default="worker",
+                        help="Анализ рабочих пчёл или трутней.")
+    parser.add_argument("--science-cva", action="store_true", default=False,
+                        help="Добавить научную оценку по расстоянию Махаланобиса.")
+    parser.add_argument("--license-status", action="store_true", default=False,
+                        help="Вывести статус тарифа и лимита ИИ в JSON.")
     opts = parser.parse_args(args)
+    if opts.scutum_width_mm is not None and (
+        not math.isfinite(opts.scutum_width_mm) or not (0.01 <= opts.scutum_width_mm <= 20.0)
+    ):
+        parser.error("Параметр --scutum-width-mm должен быть числом от 0.01 до 20 мм.")
+
+    from .core.licensing import LicenseManager
+
+    license_manager = LicenseManager()
+    if opts.license_status:
+        print(json.dumps(license_manager.get_status(), ensure_ascii=False), flush=True)
+        return 0
+    for requested, feature in (
+        (opts.caste == "drone", "drone_mode"),
+        (opts.science_cva, "mahalanobis_cva"),
+        (opts.scutum_width_mm is not None, "scutum_caliper"),
+    ):
+        if requested:
+            allowed, message = license_manager.check_feature(feature)
+            if not allowed:
+                parser.error(message)
+    missing = [flag for flag, value in (("--recognize", opts.recognize), ("--output", opts.output))
+               if value is None]
+    if missing:
+        parser.error(f"Укажите обязательные параметры: {', '.join(missing)}")
 
     from .core.constants import ALLOWED_IMAGE_EXTENSIONS, APP_VERSION
 
@@ -361,6 +405,10 @@ def main(args=None):
     if not photos:
         parser.error(f"Не найдено снимков для обработки: {source}")
     make_book = opts.pdf and is_batch and len(photos) > 1
+    if make_book:
+        allowed, message = license_manager.check_feature("batch_pdf_book")
+        if not allowed:
+            parser.error(message)
     book_path = output / "apiary_passports.pdf"
     if make_book and book_path.exists():
         parser.error(f"Сборник уже существует. Выберите другую папку результатов: {book_path}")
@@ -442,7 +490,7 @@ def main(args=None):
                 return 1
     elif report:
         payload = {"wings": report[0]["wings"], "points": report[0]["points"], "version": APP_VERSION}
-        for key in ("pdf", "xlsx"):
+        for key in ("pdf", "xlsx", "summary"):
             if key in report[0]:
                 payload[key] = report[0][key]
     else:

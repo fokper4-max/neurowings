@@ -157,7 +157,8 @@ def main():
             from neurowings.batch_cli import run_smoke_export
             sys.exit(run_smoke_export(_out_dir))
 
-    if any(arg in ("--recognize", "--help", "-h") or arg.startswith("--recognize=") for arg in sys.argv[1:]):
+    if any(arg in ("--recognize", "--license-status", "--help", "-h")
+           or arg.startswith("--recognize=") for arg in sys.argv[1:]):
         from neurowings.batch_cli import main as batch_main
         return batch_main(sys.argv[1:])
 

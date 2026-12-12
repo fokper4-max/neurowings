@@ -1,8 +1,10 @@
 """Поворот и отражение скана вместе с разметкой."""
 
+import io
 import math
 import os
 import shutil
+import stat
 
 from PIL import Image, ImageOps
 
@@ -27,23 +29,29 @@ def unused_copy_path(source, suffix):
     return candidate
 
 
-def backup_once(path):
-    if not path.exists():
+def backup_once(path, *, check_access=None, raw=None):
+    """Сохранить первую копию из прочитанных байтов или из файла по пути."""
+    if raw is None and not path.exists():
         return
+    if check_access is not None:
+        check_access()
     backup = path.with_name(path.name + ".bak")
     try:
-        with path.open("rb") as source, backup.open("xb") as target:
+        with (path.open("rb") if raw is None else io.BytesIO(raw)) as source, backup.open("xb") as target:
             try:
                 shutil.copyfileobj(source, target)
                 target.flush()
                 os.fsync(target.fileno())
+                if check_access is not None:
+                    check_access()
             except OSError:
                 target.close()
                 backup.unlink(missing_ok=True)
                 raise
     except FileExistsError:
-        if not backup.is_file() or backup.is_symlink():
+        if not stat.S_ISREG(backup.lstat().st_mode):
             raise OSError(f"Нельзя создать резервную копию «{backup.name}»")
+    return backup
 
 
 def stage_orientation(image, source, destination, mode):
@@ -85,7 +93,7 @@ def stage_orientation(image, source, destination, mode):
     if mode == "fliph":
         image.is_mirrored = not image.is_mirrored
     for wing in image.wings:
-        for name in ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt"):
+        for name in ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt", "points_19"):
             for point in getattr(wing, name):
                 point.x, point.y = map_point(point.x, point.y)
         if wing.p4_balanced_anchor is not None:
@@ -98,7 +106,7 @@ def stage_orientation(image, source, destination, mode):
     image.analyze_all_wings()
 
 
-def install_orientation(files, staging, *, preserve_originals):
+def install_orientation(files, staging, *, preserve_originals, check_access=None):
     """Подготовить восстановление всех файлов перед заменой любого из них."""
     restore = {}
     for index, (_, target) in enumerate(files):
@@ -111,6 +119,8 @@ def install_orientation(files, staging, *, preserve_originals):
     installed = []
     try:
         for staged, target in files:
+            if check_access is not None:
+                check_access()
             if preserve_originals:
                 os.replace(staged, target)
             else:

@@ -8,6 +8,8 @@ NeuroWings - Нейросетевые модели
 import logging
 import hashlib, json
 from pathlib import Path
+import re
+from typing import Any, Dict, Tuple
 
 logger = logging.getLogger("NeuroWings")
 
@@ -222,7 +224,7 @@ def get_device():
 # -----------------------------------------------------------------------------
 class Stage2PortableModel(nn.Module if TORCH_AVAILABLE else object):
     """
-    Stage2 из версии 1.6: выход — нормализованное смещение, умножается на STAGE2_CROP_HALF.
+    Stage2 из версии 1.6: выход - нормализованное смещение, умножается на STAGE2_CROP_HALF.
     """
     def __init__(self):
         if not TORCH_AVAILABLE:
@@ -270,3 +272,93 @@ def load_stage2_portable_model(model_path: str, device):
     except Exception as e:
         logger.error(f"Ошибка загрузки Stage2 portable: {e}", exc_info=True)
         return None
+
+
+# Имена стабильны, метаданные и хеши выпуска хранятся только в манифесте.
+OPTIONAL_V3_MODEL_SPECS = (
+    "yolo_pose_19pt.pt",
+    "hindwing_hamuli_det.pt",
+    "wing_caste_quality.pt",
+)
+
+
+def get_optional_model_manifest() -> Dict[str, Dict[str, Any]]:
+    """Прочитать описания будущих моделей без изменения базового манифеста."""
+    try:
+        manifest = json.loads((Path(__file__).parent / "model_manifest.json").read_text(encoding="utf-8"))
+        specs = manifest.get("optional_v3", {})
+        if not isinstance(specs, dict):
+            return {}
+        return {name: dict(specs[name]) for name in OPTIONAL_V3_MODEL_SPECS
+                if isinstance(specs.get(name), dict)}
+    except (OSError, ValueError, AttributeError):
+        logger.warning("Не удалось прочитать манифест дополнительных моделей.")
+        return {}
+
+
+def verify_optional_model(path, spec_name=None) -> Tuple[bool, str]:
+    """Не загружать веса без заранее опубликованного SHA-256."""
+    try:
+        path = Path(path)
+        name = path.name if spec_name is None else spec_name
+        spec = get_optional_model_manifest().get(name)
+        if spec is None:
+            return False, "Модель не найдена в дополнительном манифесте"
+        if not path.is_file():
+            return False, "Файл модели не найден"
+        expected = spec.get("sha256", "")
+        if expected == "":
+            return False, "Веса модели ещё не выпущены в релизном манифесте"
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+            return False, "Неверный SHA-256 в манифесте модели"
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected.lower():
+            return False, "SHA-256 модели не совпадает с манифестом"
+        return True, "Модель проверена"
+    except (OSError, TypeError, ValueError):
+        return False, "Не удалось проверить файл модели"
+
+
+def get_optional_model_status(models_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """Наличие файла не означает готовность модели к работе."""
+    specs = get_optional_model_manifest()
+    result = {}
+    for name in OPTIONAL_V3_MODEL_SPECS:
+        path = Path(models_dir) / name
+        verified, message = verify_optional_model(path, name)
+        result[name] = {"installed": path.is_file(), "verified": verified,
+                        "status": message, "path": str(path),
+                        "description": specs.get(name, {}).get("description", "")}
+    return result
+
+
+def _load_optional_stub(models_dir, name, device=None):
+    """Точка расширения: загрузчик появится вместе с проверенными весами.
+
+    Даже файл с корректным хешем пока не исполняется. Архитектуру и формат
+    результата следует зафиксировать при выпуске конкретной модели.
+    """
+    verified, message = verify_optional_model(Path(models_dir) / name, name)
+    if not verified:
+        logger.info("Дополнительная модель %s отключена: %s", name, message)
+        return None
+    logger.warning("Модель %s проверена, но загрузчик ещё не выпущен.", name)
+    return None
+
+
+def load_pose19_model(models_dir, device=None):
+    """Будущий детектор 19 точек переднего крыла."""
+    return _load_optional_stub(models_dir, "yolo_pose_19pt.pt", device)
+
+
+def load_hamuli_model(models_dir, device=None):
+    """Будущий подсчёт зацепок и поиск добавочной жилки."""
+    return _load_optional_stub(models_dir, "hindwing_hamuli_det.pt", device)
+
+
+def load_caste_quality_model(models_dir, device=None):
+    """Будущий классификатор касты, стороны и повреждений."""
+    return _load_optional_stub(models_dir, "wing_caste_quality.pt", device)

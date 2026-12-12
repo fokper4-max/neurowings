@@ -66,6 +66,15 @@ def _measure_wing(analysis: WingAnalysis, points: List[Point], image_dpi: Option
     analysis.wing_span_mm = wing_span_to_mm(analysis.wing_span_px, image_dpi)
 
 
+def rounded_scan_points(points: List[Point], height: int,
+                        rounding_offsets: Optional[Tuple[int, int]] = None) -> List[Point]:
+    """Округлить до пикселей с учётом исходной ориентации скана."""
+    ox, oy = rounding_offsets or (0, height % 2)
+    if not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+        raise ValueError("Координаты точек должны быть конечными числами")
+    return [(float(round(x + ox) - ox), float(round(y + oy) - oy)) for x, y in points]
+
+
 @dataclass
 class WingPoint:
     """Точка крыла"""
@@ -103,6 +112,9 @@ class Wing:
     template_points_pending: List[int] = field(default_factory=list)
     external_tps_row: Optional[int] = None
     is_mirrored: bool = False
+    points_19: List[WingPoint] = field(default_factory=list)
+    tps19_block: Optional[int] = None
+    y_origin: Optional[str] = None
 
     def can_apply_p4_style(self) -> bool:
         """Проверить, была ли точка 4 (P4) поставлена автоматически (не вручную и не из эталонного .tps)."""
@@ -195,17 +207,26 @@ class Wing:
                          в систему WingsDig (Y снизу). Если None, используются координаты как есть
                          (или инвертируется Y, если invert_y=True).
             image_width: Ширина изображения для проверки границ.
-            round_coords: Округлять ли координаты до целых пикселей (True для сканов/TPS, False для .aek).
+            round_coords: Округлять ли 8-точечную разметку скана до пикселей. Для 19 точек сохраняются дроби.
             invert_y: Принудительно инвертировать Y -> -Y при image_height=None (для .aek без картинки).
             image_dpi: Число точек на дюйм для расчёта размера крыла в миллиметрах.
         """
         points = self.get_active_points()
+        # У таблицы без растра отражённые координаты X могут отсчитываться от нуля влево.
+        signed_x = not image_width and len(self.points_19) == 19
+        bottom_origin = self.y_origin == "bottom"
+        if bottom_origin and image_height:
+            # В TPS экранным строкам [0, height) соответствуют значения (0, height].
+            outside_y = any(not 0 < y <= image_height for _, y in points)
+        else:
+            outside_y = any(y < 0 or (image_height and y >= image_height) for _, y in points)
         reason = ""
         if self.template_points_pending:
             reason = "Шаблон: поставьте все 8 точек на пересечения жилок"
         elif len(points) != 8 or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
             reason = "Не все 8 точек расставлены на крыле"
-        elif any(x < 0 or y < 0 or (image_width and x >= image_width) or (image_height and y >= image_height) for x, y in points):
+        elif outside_y or any((x < 0 and not signed_x) or (image_width and x >= image_width)
+                              for x, _ in points):
             reason = "Точка вышла за пределы изображения"
         elif any(math.hypot(x - u, y - v) < 1e-6 for i, (x, y) in enumerate(points) for u, v in points[i + 1:]):
             reason = "Совпавшие точки (проверьте разметку 8 точек)"
@@ -218,16 +239,12 @@ class Wing:
             return
         
         # Преобразование координат из экранной системы в WingsDig формат для правильных расчетов
-        # В WingsDig/tpsDig2/Excel: Y отсчитывается снизу, а координаты на холсте привязаны к целым пикселям
-        if image_height is not None and image_height > 0:
-            if round_coords:
-                # При повороте сохраняем исходное округление ровно половинных координат.
-                ox, oy = rounding_offsets or (0, image_height % 2)
-                points = [(float(round(px + ox) - ox), float(image_height - round(py + oy) + oy))
-                          for px, py in points]
-            else:
-                points = [(float(px), float(image_height) - float(py)) for px, py in points]
-        elif invert_y:
+        # В WingsDig/tpsDig2/Excel ось Y направлена вверх.
+        if not bottom_origin and image_height is not None and image_height > 0:
+            if round_coords and len(self.points_19) != 19:
+                points = rounded_scan_points(points, image_height, rounding_offsets)
+            points = [(float(px), float(image_height) - float(py)) for px, py in points]
+        elif not bottom_origin and invert_y:
             points = [(float(px), -float(py)) for px, py in points]
         
         indices = calculate_indices(points)
@@ -282,6 +299,13 @@ class ImageData:
     rounding_offsets: Optional[Tuple[int, int]] = None
     comb_age: str = ""
     dpi: Optional[float] = None
+    caste: str = "worker"
+    landmark_mode: int = 8
+    hamuli_counts: List[int] = field(default_factory=list)
+    extra_venation_flags: List[bool] = field(default_factory=list)
+    scutum_width_mm: Optional[float] = None
+    tps19_format: Dict = field(default_factory=dict)
+    measurement_source: Optional[Tuple[Path, str]] = None
 
     def apply_p4_style_all_wings(self, style: str) -> int:
         """Применить стиль точки 4 ко всем автоматическим крыльям изображения и пересчитать индексы."""

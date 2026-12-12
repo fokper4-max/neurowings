@@ -52,8 +52,10 @@ from ..core.colony_analysis import (
 )
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.data_models import ImageData
+from ..core.drone_analysis import analyze_drone_colony
 from ..core.pdf_passport import generate_pdf_passport
 from .dialogs import install_russian_dialog_buttons
+from .sample_analysis import prepare_passport_sample
 
 
 def _plural_ru(n: int, form1: str, form2: str, form5: str) -> str:
@@ -160,6 +162,15 @@ def _call_generate_pdf_passport(
     except (TypeError, ValueError):
         params = {}
         has_var_kw = True
+    extensions = {
+        "caste": getattr(analysis_result, "caste", getattr(data, "caste", "worker")),
+        "scutum_width_mm": getattr(data, "scutum_width_mm", None),
+    }
+    if getattr(analysis_result, "drone_result", None) is not None:
+        extensions["drone_summary"] = analysis_result.drone_result
+    if getattr(analysis_result, "multivariate_result", None) is not None:
+        extensions["multivariate_summary"] = analysis_result.multivariate_result
+    kwargs.update({k: v for k, v in extensions.items() if has_var_kw or k in params})
     if subtitle and (has_var_kw or "subtitle" in params):
         kwargs["subtitle"] = subtitle
     if queen_number and (has_var_kw or "queen_number" in params):
@@ -263,6 +274,9 @@ class InterpretationRequest(QThread):
         if self._cancelled:
             return
         try:
+            params = inspect.signature(request_ai_interpretation).parameters
+            supports_quota = "enforce_quota" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             res = request_ai_interpretation(
                 self.payload,
                 kind=self.kind,
@@ -272,6 +286,7 @@ class InterpretationRequest(QThread):
                 fallback_model=self.fallback_model,
                 custom_client=self.custom_client,
                 force_refresh=self.force_refresh,
+                **({"enforce_quota": True} if supports_quota else {}),
             )
             if not isinstance(res, dict):
                 res = {"ok": True, "text": str(res or "")}
@@ -1071,13 +1086,21 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         }
         if isinstance(image_data, list):
             self._current_wings = image_data
-            res = ColonyAnalysisService.analyze_wings(image_data, **kwargs)
+            modes = self.aggregate_meta or {}
+            analyze = ColonyAnalysisService.analyze_wings
         else:
-            res = ColonyAnalysisService.analyze_image(image_data, **kwargs)
             self._current_wings = image_data.wings
+            modes = vars(image_data)
+            analyze = ColonyAnalysisService.analyze_image
+        params = inspect.signature(analyze).parameters
+        kwargs.update({k: modes[k] for k in ("caste", "science_mode", "hamuli_counts", "extra_venation_flags")
+                       if k in modes and k in params})
+        res = analyze(image_data, **kwargs)
+        if modes.get("caste") == "drone":
+            res.caste = "drone"
         self._last_result = res
 
-        if not res.ci.values:
+        if not res.ci.values and getattr(res, "caste", "worker") != "drone":
             self.set_message("Недостаточно данных для анализа")
             return
 
@@ -1087,6 +1110,11 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         if isinstance(self.aggregate_meta, dict):
             return str(self.aggregate_meta.get("comb_age") or "").strip()
         return str(getattr(self._current_data, "comb_age", "") or "").strip()
+
+    def update_hindwing(self, image, drone_result):
+        if image is self._current_data and getattr(self._last_result, "caste", None) == "drone":
+            self._last_result.drone_result = drone_result
+            self._render_result(self._last_result)
 
     def _get_current_sample_name(self) -> str:
         if isinstance(self._current_data, ImageData):
@@ -1105,6 +1133,45 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             if self._ai_status_state in ("offline", "error", "loading"):
                 self._ai_status_state = "auto" if self.auto_ai_enabled else "manual"
 
+        if getattr(res, "caste", "worker") == "drone":
+            self._render_drone_result(res)
+        else:
+            self._render_worker_result(res)
+        self._apply_html(preserve_scroll=preserve_llm)
+        self._sync_ai_controls()
+
+        if not preserve_llm:
+            self._schedule_auto_ai()
+
+    def _render_drone_result(self, res):
+        drone = getattr(res, "drone_result", None)
+        if drone is None:
+            modes = self.aggregate_meta or getattr(self._current_data, "__dict__", {})
+            drone = analyze_drone_colony(
+                [w for w in self._current_wings or [] if not w.template_points_pending],
+                target_breed=res.eval_breed, hamuli_counts=modes.get("hamuli_counts"),
+                extra_venation_flags=modes.get("extra_venation_flags"), image_dpi=modes.get("dpi"),
+            )
+            res.drone_result = drone
+        ci = "нет промеров"
+        if drone.valid_count:
+            relation = "ниже" if drone.mean_ci_below_170 else "достигает"
+            ci = f"{drone.ci.mean:.3f} ({relation} порога 1.70)"
+        hamuli = getattr(drone.hindwing, "mean_hamuli", None)
+        hooks = "нет промеров" if hamuli is None else f"в среднем {hamuli:.1f}"
+        self._base_html = (
+            '<table width="100%" bgcolor="#e7f5ff" cellpadding="8"><tr><td>'
+            '<h3>Режим: Трутни (отцовская семья)</h3>'
+            f'<p><b>{html.escape(drone.verdict_title)}</b></p>'
+            f'<p>Средний кубитальный индекс (CI): {ci}.<br>'
+            f'Крыльев ниже 11 класса (CI &lt; 1.40): {drone.below_class_11_count} из {drone.valid_count}.<br>'
+            f'Зацепки на заднем крыле: {hooks}.</p></td></tr></table>'
+        )
+        self._rendered_sample_name = self._get_current_sample_name()
+        self._last_payload = {"kind": "colony", "sample_name": self._rendered_sample_name, "caste": "drone",
+                              "drone_result": drone.to_summary_dict()}
+
+    def _render_worker_result(self, res):
         eval_breed_ru = format_breed_ru(res.eval_breed) if res.eval_breed else (
             f"Помесь / Бакфаст (ближайший профиль: {format_breed_ru(res.closest_breed, short=True)})"
             if res.closest_breed else "Помесь / Бакфаст (вне стандарта)"
@@ -1269,12 +1336,6 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             comb_age=res.comb_age,
         )
 
-        self._apply_html(preserve_scroll=preserve_llm)
-        self._sync_ai_controls()
-
-        if not preserve_llm:
-            self._schedule_auto_ai()
-
     def _export_pdf(self):
         wings = (
             self._current_data
@@ -1343,12 +1404,19 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
                 tergite_val = str(self.aggregate_meta.get("tergite_color") or "").strip()
                 apiary = str(self.aggregate_meta.get("apiary") or "")
                 notes = str(self.aggregate_meta.get("notes") or "")
+            modes = self.aggregate_meta or getattr(self._current_data, "__dict__", {})
+            data, analysis_res = prepare_passport_sample(
+                self._current_data, self.aggregate_meta, self._last_result,
+                caste=modes.get("caste", "worker"), science_mode=modes.get("science_mode", False),
+                mating_mode=self.mating_mode, target_breed=self.target_breed,
+                breed_score_mode=self.breed_score_mode, comb_age=self._get_comb_age(),
+            )
             _call_generate_pdf_passport(
-                self._current_data,
+                data,
                 path,
                 sample_name=sample_name,
                 target_breed=self.target_breed,
-                analysis_result=self._last_result,
+                analysis_result=analysis_res,
                 subtitle=subtitle,
                 queen_number=queen_num,
                 tergite_color=tergite_val,
@@ -1520,16 +1588,17 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                     )
                 issues += [f"DsA: {p}" for p in self._detect_shape(res.dsa.values, min_gap=2.0)]
                 issues += [f"HI: {p}" for p in self._detect_shape(res.hi.values, min_gap=0.06)]
+            drone = getattr(res, "drone_result", None) if getattr(res, "caste", "worker") == "drone" else None
             summaries.append(
                 {
                     "name": Path(path_str).name if hasattr(Path(path_str), "name") else str(path_str),
                     "breed": res.eval_breed or "-",
                     "breed_ru": res.eval_breed_ru,
-                    "score": res.total_score,
+                    "score": None if drone is not None else res.total_score,
                     "max_score": getattr(res, "max_possible_score", 18),
-                    "verdict": res.verdict_title,
-                    "verdict_level": getattr(res, "verdict_level", "neutral"),
-                    "wings": res.total,
+                    "verdict": drone.verdict_title if drone is not None else res.verdict_title,
+                    "verdict_level": drone.verdict_status if drone is not None else getattr(res, "verdict_level", "neutral"),
+                    "wings": drone.valid_count if drone is not None else res.total,
                     "ci": res.ci.mean,
                     "ci_cv": res.ci.cv,
                     "dsa": res.dsa.mean,
@@ -1554,11 +1623,12 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             self._ai_status_state = "auto" if self.auto_ai_enabled else "manual"
 
         # Сортируем семьи от лучших к худшим по итоговому баллу и соответствию своей породе
-        summaries.sort(key=lambda x: (x["score"], x["match_pct"], x["id_pct"]), reverse=True)
+        summaries.sort(key=lambda x: (x["score"] is not None, x["score"], x["match_pct"], x["id_pct"]), reverse=True)
         evaluated = [s for s in summaries if s["wings"] >= MIN_FAMILY_WINGS]
         incomplete = [s for s in summaries if s["wings"] < MIN_FAMILY_WINGS]
-        best = [s for s in evaluated if s["score"] >= 12 and s["verdict_level"] != "bad"][:3]
-        weak = [s for s in evaluated if s["score"] < 10]
+        workers = [s for s in evaluated if s["score"] is not None]
+        best = [s for s in workers if s["score"] >= 12 and s["verdict_level"] != "bad"][:3]
+        weak = [s for s in workers if s["score"] < 10]
         incomplete_hint = (
             "Соберите 24-30 крыльев (минимум 24 по Н. И. Кривцову)"
         )
@@ -1575,11 +1645,16 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 )
 
         total_wings = sum(int(s.get("wings", 0)) for s in summaries)
-        elite_cnt = sum(1 for s in evaluated if s["score"] >= 15)
-        mid_cnt = sum(1 for s in evaluated if 10 <= s["score"] < 15)
+        elite_cnt = sum(1 for s in workers if s["score"] >= 15)
+        mid_cnt = sum(1 for s in workers if 10 <= s["score"] < 15)
         admix_cnt = len(weak)
 
         def fmt_item(s):
+            if s["score"] is None:
+                return (
+                    f"<b>{html.escape(s['name'])}</b> - трутни, порода: {html.escape(s['breed_ru'])}. "
+                    f"<b>{html.escape(s['verdict'])}</b>. Крыльев: {s['wings']}, CI {s['ci']:.3f}."
+                )
             probs = "; ".join(s["issues"]) if s["issues"] else "крылья ложатся ровно, без расслоения"
             return (
                 f"<b>{html.escape(s['name'])}</b> - порода: <b>{html.escape(s['breed_ru'])}</b>, "
@@ -1677,7 +1752,13 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             if s["issues"]
         ]
         self._base_html = "\n".join(lines)
-        self._last_payload = build_apiary_ai_payload(summaries, shape_issues)
+        self._last_payload = build_apiary_ai_payload([s for s in summaries if s["score"] is not None], shape_issues)
+        drones = [s for s in summaries if s["score"] is None]
+        if drones:
+            self._last_payload["drone_families"] = [
+                {field: s[field] for field in ("name", "breed_ru", "wings", "ci", "verdict")} for s in drones
+            ]
+            self._last_payload.update(colonies_count=len(summaries), total_wings=total_wings)
 
         self._apply_html(preserve_scroll=False)
         self._sync_ai_controls()

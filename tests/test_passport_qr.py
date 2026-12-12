@@ -200,6 +200,16 @@ class PassportPdfTests(unittest.TestCase):
                 self.assertIn(expected["passport_id"], page.get_text())
                 self.assertIn("pchelovodam.ru/verify", page.get_text())
                 self.assertNotIn(expected["passport_id"], document[1].get_text())
+                # В готовом PDF всё заключение должно поместиться внутри рамки с отступом.
+                words = page.get_text("words")
+                start = next(i for i, word in enumerate(words) if word[4] == "Заключение:")
+                expected_words = f"Заключение: {result.verdict_title}. {result.verdict_recommendation}".split()
+                conclusion = words[start:start + len(expected_words)]
+                self.assertEqual([word[4] for word in conclusion], expected_words)
+                frame_bottom = page.rect.height - header_bounds.y0 * 72 / figure.dpi
+                self.assertLessEqual(max(word[3] for word in conclusion), frame_bottom - 2)
+                table_heading, = page.search_for(table.get_title(loc="left"))
+                self.assertLess(frame_bottom + 2, table_heading.y0)
                 position = qr_axes.get_position()
                 clip = fitz.Rect(
                     position.x0 * page.rect.width, (1 - position.y1) * page.rect.height,

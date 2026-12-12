@@ -51,6 +51,8 @@ def build_passport_payload(
     p4_style: str | None = None,
     mating_mode: str | None = None,
     apiary: str = "",
+    caste: str | None = None,
+    drone_verdict: str | None = None,
 ) -> dict:
     """Собрать данные v1. ID зависит от канонического JSON без самого поля id."""
     if passport_date is None:
@@ -60,6 +62,9 @@ def build_passport_payload(
     elif isinstance(passport_date, datetime):
         passport_date = passport_date.date()
     day = passport_date.isoformat()
+    caste = caste or getattr(res, "caste", None)
+    drone_result = getattr(res, "drone_result", None)
+    is_drone = caste == "drone" or bool(drone_verdict) or drone_result is not None
 
     payload = {
         "v": 1,
@@ -67,13 +72,16 @@ def build_passport_payload(
         "dt": day,
         "fam": _compact_text(sample_name, 64),
         "br": res.eval_breed or "Hybrid",
-        "sc": int(res.total_score),
-        "mx": int(res.max_possible_score),
+        "sc": 0 if is_drone else int(res.total_score),
+        "mx": 0 if is_drone else int(res.max_possible_score),
         "n": int(res.total),
         "ci": [round(float(res.ci.mean), 3), round(float(res.ci.std), 3)],
         "dsa": [round(float(res.dsa.mean), 2), round(float(res.dsa.std), 2)],
         "hi": [round(float(res.hi.mean), 3), round(float(res.hi.std), 3)],
     }
+    if is_drone:
+        verdict_title = drone_verdict or getattr(drone_result, "verdict_title", None) or "Нет данных"
+        payload["cat"] = _compact_text(f"Трутни: {verdict_title}", 64)
     for field, value in (("qn", _compact_text(queen_number, 24)),
                          ("tg", _tergite_code(tergite_color)),
                          ("ap", _compact_text(apiary, 32))):
@@ -135,6 +143,9 @@ def decode_and_verify_passport_token(token: str, signing_key: str = "") -> dict:
     return payload
 
 
+decode_passport_token = decode_and_verify_passport_token
+
+
 def build_passport_verify_url(token: str, base_url: str = "https://pchelovodam.ru/verify") -> str:
     return f"{base_url.rstrip('/')}?t={token}"
 
@@ -146,9 +157,13 @@ def create_passport_qr_bundle(
     *,
     signing_key: str | None = None,
     base_url: str = "https://pchelovodam.ru/verify",
+    caste: str | None = None,
+    drone_verdict: str | None = None,
     **payload_options,
 ) -> dict:
-    payload = build_passport_payload(res, sample_name, passport_date, **payload_options)
+    payload = build_passport_payload(
+        res, sample_name, passport_date, caste=caste, drone_verdict=drone_verdict, **payload_options
+    )
     if signing_key is None:
         signing_key = os.getenv("NEUROWINGS_PASSPORT_SIGNING_KEY", "")
     token = encode_passport_token(payload, signing_key)
