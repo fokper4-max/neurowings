@@ -50,6 +50,22 @@ class SampleExplanationTests(unittest.TestCase):
                 self.assertNotIn("чистопородная семья", text)
                 self.assertNotIn("без следов чужой крови", text)
 
+    def test_other_standards_do_not_imply_matches_with_selected_standard(self):
+        self.result.identified = 24
+        self.result.breed_counts.update(Carnica=4, Mellifera=24)
+        self.result.total_score = 2
+        text = self.text()
+        self.assertIn("Вне всех учитываемых эталонов 0 из 24", text)
+        self.assertIn("выбранного эталона «Карника»", text)
+        self.assertIn("4 из 24 (16.7%)", text)
+        self.assertNotIn("уложились в породные рамки", text)
+        self.result.identified, self.result.not_identified = 21, 3
+        self.result.not_id_pct, self.result.penalty_not_id = 12.5, -3
+        self.result.breed_counts["Mellifera"] = 21
+        text = self.text()
+        self.assertIn("Вне всех учитываемых эталонов 3 из 24 (12.5%)", text)
+        self.assertIn("-3 б.", text)
+
     def test_zero_matches_survive_prompt_compaction(self):
         self.result.breed_counts["Carnica"] = 0
         payload = ai.build_colony_ai_payload(self.result)
