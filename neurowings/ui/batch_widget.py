@@ -27,6 +27,7 @@ from ..core.constants import (
     BREEDS, BREED_COLORS_HEX, format_breed_ru, format_comb_age_ru,
 )
 from ..core.data_models import ImageData
+from ..core.sample_stats import OVERLAP_NOTE, SAMPLING_NOTE, sample_match
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
@@ -40,6 +41,15 @@ _INCOMPLETE_SAMPLE = "Мало крыльев"
 _PRELIMINARY_SAMPLE = "Предварительно"
 _NO_DATA = "Нет данных"
 _DRONE_SAMPLE = "Трутни"
+_IDENTIFIED_NOTE = (
+    "Крылья, которые подошли хотя бы под один из учитываемых эталонов. "
+    "Для выбранного эталона число может отличаться."
+)
+_MATCH_NOTE = (
+    "Учитываем крылья с тремя промерами (CI, DsA и HI). "
+    "Все три должны попасть в границы одного эталона без расширения."
+)
+_SAMPLE_SHEET = "Крылья в эталоне"
 
 SUITABILITY_CATEGORIES: Tuple[str, ...] = (
     "Элита",
@@ -101,6 +111,27 @@ def _worker_scores(rows):
     return [r for r in rows if r.get("total") and not r.get("drone")]
 
 
+def _has_overlap(row):
+    # В старых сохранённых сводках есть перекрытие, но нет данных для подсчёта доли.
+    return (row.get("breed_match_pct") is not None
+            and ("sample" not in row or row["sample"] is not None))
+
+
+def _overlaps(worker_rows):
+    return [float(r["breed_match_pct"]) for r in worker_rows if _has_overlap(r)]
+
+
+def _sample_text(row):
+    m = row.get("sample")
+    if not m:
+        return ""
+    return (
+        f"Эталон {row['eval_breed_ru']} | Без расширения границ подходят {m.matched} из {m.n} "
+        f"({m.pct:.1f}%) | Интервал Уилсона 95% {m.low:.1f}-{m.high:.1f}% | "
+        f"Перекрытие {m.overlap:.1f}%"
+    )
+
+
 def _truncate_text(text: str, max_len: int) -> str:
     """Аккуратно сократить длинную строку с многоточием."""
     s = str(text or "")
@@ -149,6 +180,7 @@ class BatchResultsWidget(QWidget):
         header.addWidget(self.btn_refresh)
 
         self.btn_export_all = QPushButton("💾 Экспорт в Excel")
+        self.btn_export_all.setToolTip(f"Доли и интервалы по семьям на листе «{_SAMPLE_SHEET}».")
         self.btn_export_all.clicked.connect(self._export_batch_excel)
         header.addWidget(self.btn_export_all)
 
@@ -237,18 +269,19 @@ class BatchResultsWidget(QWidget):
 
         # 3. Таблица семей (setSortingEnabled строго False - ручная сортировка в _render_batch_table)
         self.batch_table = QTableWidget()
+        self.batch_table.setStyleSheet("QTableWidget, QHeaderView { font-size: 13px; }")
         self.batch_table.setSortingEnabled(False)
         self.batch_table.setColumnCount(10)
         self.batch_table.setHorizontalHeaderLabels([
-            "Файл", "Кр.", "Ид.", "% соотв.",
+            "Файл", "Кр.", "Ид.", "Перекрытие",
             "CI", "% Алп.", "DsA", "HI",
             "Порода", "Баллы (из 18)"
         ])
         col_tips = [
             "Название файла или пчелосемьи",
             "Сколько крыльев учтено в расчёте",
-            "Сколько крыльев попало в стандарт чистых пород",
-            "Насколько семья попадает в стандарт породы (%)",
+            _IDENTIFIED_NOTE,
+            OVERLAP_NOTE + "\nВыберите строку, чтобы увидеть долю крыльев в эталоне.",
             "Кубитальный индекс (CI) - средний по семье (главный промер жилок крыла)",
             "Кубитальный индекс по Алпатову (в %)",
             "Дискоидальное смещение (DsA) - угол смещения жилки в градусах",
@@ -271,6 +304,17 @@ class BatchResultsWidget(QWidget):
         table_header.sectionClicked.connect(self._on_header_clicked)
         self.batch_table.setAlternatingRowColors(True)
         layout.addWidget(self.batch_table)
+
+        self.sample_label = QLabel()
+        self.sample_label.setTextFormat(Qt.PlainText)
+        self.sample_label.setWordWrap(True)
+        self.sample_label.setStyleSheet(
+            "background: #f0f6fc; color: #1a3a5c; padding: 6px; font-size: 12px;"
+        )
+        self.sample_label.setToolTip(_MATCH_NOTE + "\n" + SAMPLING_NOTE + "\n" + OVERLAP_NOTE)
+        self.sample_label.hide()
+        layout.addWidget(self.sample_label)
+        self.batch_table.currentCellChanged.connect(self._update_sample_label)
 
         self.info_label = QLabel("Откройте папку со сканами или перетащите файлы крыльев в окно")
         self.info_label.setStyleSheet("color: #444444; font-style: italic;")
@@ -459,7 +503,7 @@ class BatchResultsWidget(QWidget):
 
         total_wings = sum(int(r.get("total", 0)) for r in rows)
         scored = _worker_scores(rows)
-        match_vals = [float(r.get("breed_match_pct", 0.0)) for r in scored] or [0.0]
+        match_vals = _overlaps(scored)
         score_vals = [int(r.get("score", 0)) for r in scored] or [0]
 
         breed_counter: Counter = Counter()
@@ -487,9 +531,9 @@ class BatchResultsWidget(QWidget):
             "count": n,
             "total_wings": total_wings,
             "breed_counts": breed_counts,
-            "match_mean": float(np.mean(match_vals)),
-            "match_min": float(np.min(match_vals)),
-            "match_max": float(np.max(match_vals)),
+            "match_mean": float(np.mean(match_vals)) if match_vals else None,
+            "match_min": min(match_vals, default=None),
+            "match_max": max(match_vals, default=None),
             "score_mean": float(np.mean(score_vals)),
             "score_min": int(np.min(score_vals)),
             "score_max": int(np.max(score_vals)),
@@ -523,9 +567,13 @@ class BatchResultsWidget(QWidget):
         self.apiary_kpi_label.setText(
             f"📊 Пасека - {families_part} | Крыльев: {stats['total_wings']} | Породы: {breeds_str}"
         )
+        overlap_text = (
+            f"Перекрытие диапазонов в ср. {stats['match_mean']:.1f}% "
+            f"(мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%)"
+            if stats["match_mean"] is not None else "Перекрытие не рассчитано"
+        )
         self.apiary_metrics_label.setText(
-            f"% соответствия: ср. {stats['match_mean']:.1f}% "
-            f"(мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%) | "
+            f"{overlap_text} | "
             f"Баллы (из 18): ср. {stats['score_mean']:.1f} "
             f"(мин {stats['score_min']} .. макс {stats['score_max']})"
         )
@@ -565,7 +613,7 @@ class BatchResultsWidget(QWidget):
             str(data["filename"]),
             str(int(data["total"])),
             str(int(data["identified"])),
-            f"{float(data['breed_match_pct']):.1f}%",
+            f"{float(data['breed_match_pct']):.1f}%" if _has_overlap(data) else "-",
             f"{float(data['mean_ci']):.3f}",
             f"{float(data['alpatov_pct']):.1f}%",
             f"{float(data['mean_dsa']):.2f}",
@@ -595,7 +643,14 @@ class BatchResultsWidget(QWidget):
 
         for col, text in enumerate(values):
             item = QTableWidgetItem(text)
-            if col == 8 and data.get("suitability") == _INCOMPLETE_SAMPLE:
+            if col == 0:
+                item.setData(Qt.UserRole, data.get("path"))
+                item.setToolTip(text)
+            elif col == 3:
+                sample_text = _sample_text(data)
+                item.setData(Qt.UserRole, sample_text)
+                item.setToolTip(sample_text)
+            elif col == 8 and data.get("suitability") == _INCOMPLETE_SAMPLE:
                 item.setToolTip(f"Мало крыльев для оценки семьи ({data['total']} шт.). Соберите 24-30 крыльев.")
             elif col == 8 and data.get("verdict"):
                 item.setToolTip(data["verdict"])
@@ -609,6 +664,16 @@ class BatchResultsWidget(QWidget):
                 item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
             self.batch_table.setItem(table_row, col, item)
 
+    def _update_sample_label(self):
+        row = self.batch_table.currentRow()
+        cell = self.batch_table.item(row, 3) if row >= 0 else None
+        text = cell.data(Qt.UserRole) if cell else ""
+        if text:
+            name = self.batch_table.item(row, 0).text()
+            text = f"{_truncate_text(name, 50)} | {text}\n{SAMPLING_NOTE}"
+        self.sample_label.setText(text)
+        self.sample_label.setVisible(bool(text))
+
     def _render_batch_table(self, *_args):
         """Единый рендер таблицы: фильтры, сортировка, закрепление __merged__ в строке 0, KPI-шапка."""
         has_merged = self._merged_row is not None
@@ -616,10 +681,14 @@ class BatchResultsWidget(QWidget):
 
         if not self._raw_rows and not has_merged:
             self.batch_table.setRowCount(0)
+            self._update_sample_label()
             self._update_apiary_summary(0)
             self.info_label.setText("Нет данных")
             return
 
+        old_item = self.batch_table.item(self.batch_table.currentRow(), 0)
+        selected_path = old_item.data(Qt.UserRole) if old_item else None
+        selected_row = 0
         total_rows = (1 if has_merged else 0) + len(filtered_rows)
         self.batch_table.setRowCount(total_rows)
 
@@ -630,7 +699,12 @@ class BatchResultsWidget(QWidget):
 
         for idx, row_data in enumerate(filtered_rows):
             self._write_table_row(row_offset + idx, row_data, is_merged=False)
+            if selected_path is not None and row_data.get("path") == selected_path:
+                selected_row = row_offset + idx
 
+        if total_rows and self.batch_table.currentRow() != selected_row:
+            self.batch_table.setCurrentCell(selected_row, max(0, self.batch_table.currentColumn()))
+        self._update_sample_label()
         self._update_apiary_summary(len(filtered_rows))
 
         filter_active = self._is_filter_active()
@@ -690,56 +764,8 @@ class BatchResultsWidget(QWidget):
             self._render_batch_table()
             return
 
-        if has_merged:
-            m_wings = list(merged_entry.get("wings") or [])
-            for w in m_wings:
-                if getattr(w, "analysis", None) is None and hasattr(w, "analyze"):
-                    w.analyze()
-            m_target_breed = merged_entry.get("target_breed", self.target_breed)
-            m_res = ColonyAnalysisService.analyze_wings(
-                m_wings,
-                target_breed=m_target_breed,
-                caste=merged_entry.get("caste", "worker"),
-                mating_mode=self.mating_mode,
-                breed_score_mode=score_mode,
-            )
-
-            m_name = (merged_entry.get("name") or "Сводная проба").strip()
-            m_files = int(merged_entry.get("files_count") or len(with_wings) or 0)
-            merged_title = f"🔗 ИТОГО: {m_name} ({m_files} ф.)"
-            if m_res.dominant_breed:
-                m_breed_display = format_breed_ru(m_res.dominant_breed)
-                m_breed_short = format_breed_ru(m_res.dominant_breed, short=True)
-            else:
-                m_breed_display = _HYBRID_BREED_LABEL
-                m_breed_short = _HYBRID_BREED_LABEL
-
-            merged_data = {
-                "path": "__merged__",
-                "filename": merged_title,
-                "files_count": m_files,
-                "total": m_res.assessment_count,
-                "identified": int(m_res.identified),
-                "breed_match_pct": float(m_res.breed_match_pct),
-                "mean_ci": float(m_res.ci.mean),
-                "alpatov_pct": float(m_res.alpatov_pct),
-                "mean_dsa": float(m_res.dsa.mean),
-                "mean_hi": float(m_res.hi.mean),
-                "breed": m_breed_display,
-                "breed_short": m_breed_short,
-                "breed_key": m_res.dominant_breed_str,
-                "score": int(m_res.total_score),
-                "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.assessment_count),
-                "verdict": m_res.verdict_title,
-                "queen_number": merged_entry.get("queen_number", ""),
-                "tergite_color": merged_entry.get("tergite_color", ""),
-                "comb_age": merged_entry.get("comb_age", ""),
-                "kausche_count": len(getattr(m_res, "kausche_outliers", []) or []),
-            }
-            _set_drone_result(merged_data, m_res)
-            self._merged_row = merged_data
-            self.batch_results["__merged__"] = merged_data
-
+        # Сначала считаем каждый скан с его размерами и направлением оси Y.
+        # В объединённой пробе используем уже готовые промеры этих же крыльев.
         for path, img_data in with_wings:
             res = ColonyAnalysisService.analyze_image(
                 img_data,
@@ -775,6 +801,8 @@ class BatchResultsWidget(QWidget):
                 "total": total,
                 "identified": identified,
                 "breed_match_pct": breed_match_pct,
+                "eval_breed_ru": res.eval_breed_ru,
+                "sample": sample_match(res),
                 "mean_ci": mean_ci,
                 "alpatov_pct": alpatov_pct,
                 "mean_dsa": mean_dsa,
@@ -793,6 +821,58 @@ class BatchResultsWidget(QWidget):
             _set_drone_result(row_data, res)
             self._raw_rows.append(row_data)
             self.batch_results[path] = row_data
+
+        if has_merged:
+            m_wings = list(merged_entry.get("wings") or [])
+            for w in m_wings:
+                if getattr(w, "analysis", None) is None and hasattr(w, "analyze"):
+                    w.analyze()
+            m_target_breed = merged_entry.get("target_breed", self.target_breed)
+            m_res = ColonyAnalysisService.analyze_wings(
+                m_wings,
+                target_breed=m_target_breed,
+                caste=merged_entry.get("caste", "worker"),
+                mating_mode=self.mating_mode,
+                breed_score_mode=score_mode,
+            )
+
+            m_name = (merged_entry.get("name") or "Сводная проба").strip()
+            m_files = int(merged_entry.get("files_count") or len(with_wings) or 0)
+            merged_title = f"🔗 ИТОГО: {m_name} ({m_files} ф.)"
+            if m_res.dominant_breed:
+                m_breed_display = format_breed_ru(m_res.dominant_breed)
+                m_breed_short = format_breed_ru(m_res.dominant_breed, short=True)
+            else:
+                m_breed_display = _HYBRID_BREED_LABEL
+                m_breed_short = _HYBRID_BREED_LABEL
+
+            merged_data = {
+                "path": "__merged__",
+                "filename": merged_title,
+                "files_count": m_files,
+                "total": m_res.assessment_count,
+                "identified": int(m_res.identified),
+                "breed_match_pct": float(m_res.breed_match_pct),
+                "eval_breed_ru": m_res.eval_breed_ru,
+                "sample": sample_match(m_res),
+                "mean_ci": float(m_res.ci.mean),
+                "alpatov_pct": float(m_res.alpatov_pct),
+                "mean_dsa": float(m_res.dsa.mean),
+                "mean_hi": float(m_res.hi.mean),
+                "breed": m_breed_display,
+                "breed_short": m_breed_short,
+                "breed_key": m_res.dominant_breed_str,
+                "score": int(m_res.total_score),
+                "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.assessment_count),
+                "verdict": m_res.verdict_title,
+                "queen_number": merged_entry.get("queen_number", ""),
+                "tergite_color": merged_entry.get("tergite_color", ""),
+                "comb_age": merged_entry.get("comb_age", ""),
+                "kausche_count": len(getattr(m_res, "kausche_outliers", []) or []),
+            }
+            _set_drone_result(merged_data, m_res)
+            self._merged_row = merged_data
+            self.batch_results = {"__merged__": merged_data, **self.batch_results}
 
         self._populate_breed_filter_options()
         self._render_batch_table()
@@ -853,6 +933,7 @@ class BatchResultsWidget(QWidget):
             raise ValueError("Нет данных для экспорта")
 
         import openpyxl
+        from openpyxl.comments import Comment
         from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
         def _write_excel_cell(sheet, row: int, column: int, value: Any):
@@ -872,7 +953,7 @@ class BatchResultsWidget(QWidget):
             "Файл",
             "Крыльев",
             "Идент.",
-            "% соответствия",
+            "Перекрытие, %",
             "Кубитальный индекс",
             "% Алпатова",
             "Дискоид. смещение",
@@ -899,6 +980,14 @@ class BatchResultsWidget(QWidget):
             cell.border = cell_border
         ws.row_dimensions[1].height = 24
         ws.freeze_panes = "A2"
+        detail_rows = ([merged_row] if merged_row is not None else []) + indiv_rows
+        has_samples = any(r.get("sample") for r in detail_rows)
+        note = OVERLAP_NOTE
+        if has_samples:
+            note += f" Доля крыльев и её интервал на листе «{_SAMPLE_SHEET}»."
+        ws["C1"].comment = Comment(_IDENTIFIED_NOTE, APP_NAME)
+        for key in ("D1", "K1"):
+            ws[key].comment = Comment(note, APP_NAME, width=320, height=136)
 
         num_formats = {
             2: "0",
@@ -960,6 +1049,10 @@ class BatchResultsWidget(QWidget):
                 if col_idx in num_formats:
                     c.number_format = num_formats[col_idx]
                     c.alignment = Alignment(horizontal="right", vertical="center")
+                    if col_idx in (4, 11) and val is not None and not _has_overlap(data):
+                        # Для старых обработчиков оставляем числовой ноль, в Excel показываем пропуск.
+                        c.number_format = '0.0;-0.0;"-"'
+                        c.comment = Comment("Эталон не определён. Перекрытие не рассчитано.", APP_NAME)
                 elif col_idx == 13:
                     c.alignment = Alignment(horizontal="center", vertical="center")
                 else:
@@ -988,16 +1081,17 @@ class BatchResultsWidget(QWidget):
             summary_fill = PatternFill(start_color="e7f5ff", end_color="e7f5ff", fill_type="solid")
             summary_font = Font(bold=True, color="1a1a1a")
 
+            overlaps = _overlaps(stats_rows)
             cols_data = {
                 2: [int(r.get("total", 0)) for r in stats_rows],
                 3: [int(r.get("identified", 0)) for r in stats_rows],
-                4: [float(r.get("breed_match_pct", 0.0)) for r in stats_rows],
+                4: overlaps,
                 5: [float(r.get("mean_ci", 0.0)) for r in stats_rows],
                 6: [float(r.get("alpatov_pct", 0.0)) for r in stats_rows],
                 7: [float(r.get("mean_dsa", 0.0)) for r in stats_rows],
                 8: [float(r.get("mean_hi", 0.0)) for r in stats_rows],
                 10: [int(r.get("score", 0)) for r in stats_rows],
-                11: [float(r.get("breed_match_pct", 0.0)) for r in stats_rows],
+                11: overlaps,
                 12: [int(r.get("score", 0)) for r in stats_rows],
             }
             summary_specs = [
@@ -1012,7 +1106,7 @@ class BatchResultsWidget(QWidget):
                 for c_idx in range(1, len(headers) + 1):
                     if c_idx == 1:
                         val: Any = label
-                    elif c_idx in cols_data:
+                    elif cols_data.get(c_idx):
                         val = agg_fn(cols_data[c_idx], c_idx)
                     else:
                         val = ""
@@ -1047,7 +1141,6 @@ class BatchResultsWidget(QWidget):
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             cell.border = cell_border
 
-        detail_rows = ([merged_row] if merged_row is not None else []) + indiv_rows
         for row_idx, data in enumerate(detail_rows, 2):
             detail_values = [
                 str(data.get("queen_number", "") or ""),
@@ -1071,6 +1164,46 @@ class BatchResultsWidget(QWidget):
             col_cells = list(details_ws.iter_cols(min_col=col_idx, max_col=col_idx))[0]
             max_length = max(len(str(cell.value if cell.value is not None else "")) for cell in col_cells)
             details_ws.column_dimensions[col_cells[0].column_letter].width = min(max(max_length + 3, 10), 42)
+
+        # Первые два листа остаются на своих местах с прежними 13 и 17 колонками.
+        # Не выводим доли по числу «Ид.» и не усредняем интервалы разных семей.
+        if has_samples:
+            samples = wb.create_sheet(_SAMPLE_SHEET)
+            samples.freeze_panes = "B2"
+            samples.row_dimensions[1].height = 32
+            sample_headers = (
+                ("Файл", 35), ("Эталон для расчёта", 33), ("В эталоне, шт.", 15),
+                ("С тремя промерами, шт.", 16), ("Доля в эталоне, %", 16),
+                ("Уилсон 95%\nНиз, %", 16), ("Уилсон 95%\nВерх, %", 16), ("Перекрытие, %", 18),
+            )
+            for col_idx, (title, width) in enumerate(sample_headers, 1):
+                cell = _write_excel_cell(samples, 1, col_idx, title)
+                samples.column_dimensions[cell.column_letter].width = width
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = cell_border
+
+            for row_idx, data in enumerate(detail_rows, 2):
+                m = data.get("sample")
+                vals = [str(data.get("filename", ""))]
+                if m:
+                    vals.extend([data["eval_breed_ru"], m.matched, m.n, m.pct, m.low, m.high, m.overlap])
+                else:
+                    vals.extend([_DRONE_SAMPLE if data.get("drone") else _NO_DATA] + [None] * 6)
+                for col_idx, value in enumerate(vals, 1):
+                    cell = _write_excel_cell(samples, row_idx, col_idx, value)
+                    cell.border = cell_border
+                    if col_idx >= 5:
+                        cell.number_format = "0.0"
+                    if data is merged_row:
+                        cell.fill = copy(ws.cell(row_idx, 1).fill)
+                        cell.font = copy(ws.cell(row_idx, 1).font)
+            for row_idx, note in enumerate((_MATCH_NOTE, SAMPLING_NOTE, OVERLAP_NOTE), len(detail_rows) + 3):
+                samples.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=8)
+                cell = _write_excel_cell(samples, row_idx, 1, note)
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
+                samples.row_dimensions[row_idx].height = 34
 
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1135,7 +1268,7 @@ class BatchResultsWidget(QWidget):
         stats = self._compute_apiary_stats(rows)
         n_all = len(rows)
 
-        # Защитный лимит: если семей > 60, выводим топ-60 по баллу и % соответствия
+        # Защитный лимит: если семей > 60, выводим топ-60 по баллу и перекрытию.
         if n_all > _MAX_PNG_ROWS:
             display_rows = sorted(
                 rows,
@@ -1260,9 +1393,10 @@ class BatchResultsWidget(QWidget):
                         "#1a5276",
                     ),
                     (
-                        "% соответствия породе",
-                        f"ср. {stats['match_mean']:.1f}%",
-                        f"мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%",
+                        "Перекрытие диапазонов",
+                        f"ср. {stats['match_mean']:.1f}%" if stats["match_mean"] is not None else "-",
+                        (f"мин {stats['match_min']:.1f}% .. макс {stats['match_max']:.1f}%"
+                         if stats["match_mean"] is not None else "Нет данных по эталону"),
                         "#1971c2",
                     ),
                     (
@@ -1454,7 +1588,7 @@ class BatchResultsWidget(QWidget):
                     "Семья / Файл",
                     "Кр.",
                     "Ид.",
-                    "Соотв.%",
+                    "Перекр.%",
                     "CI",
                     "Алп.%",
                     "DsA",
@@ -1497,7 +1631,7 @@ class BatchResultsWidget(QWidget):
                         _truncate_text(str(r.get("filename", "")), 34),
                         str(total_i),
                         str(ident_i),
-                        f"{float(r.get('breed_match_pct', 0.0)):.1f}%",
+                        f"{float(r['breed_match_pct']):.1f}%" if _has_overlap(r) else "-",
                         f"{float(r.get('mean_ci', 0.0)):.3f}",
                         f"{float(r.get('alpatov_pct', 0.0)):.1f}%",
                         f"{float(r.get('mean_dsa', 0.0)):.2f}",
@@ -1520,7 +1654,7 @@ class BatchResultsWidget(QWidget):
                 if scored:
                     v_tot = [int(r.get("total", 0)) for r in scored]
                     v_id = [int(r.get("identified", 0)) for r in scored]
-                    v_mp = [float(r.get("breed_match_pct", 0.0)) for r in scored]
+                    v_mp = _overlaps(scored)
                     v_ci = [float(r.get("mean_ci", 0.0)) for r in scored]
                     v_al = [float(r.get("alpatov_pct", 0.0)) for r in scored]
                     v_ds = [float(r.get("mean_dsa", 0.0)) for r in scored]
@@ -1533,7 +1667,7 @@ class BatchResultsWidget(QWidget):
                             "Ср.",
                             f"{np.mean(v_tot):.1f}",
                             f"{np.mean(v_id):.1f}",
-                            f"{np.mean(v_mp):.1f}%",
+                            f"{np.mean(v_mp):.1f}%" if v_mp else "-",
                             f"{np.mean(v_ci):.3f}",
                             f"{np.mean(v_al):.1f}%",
                             f"{np.mean(v_ds):.2f}",
@@ -1547,7 +1681,7 @@ class BatchResultsWidget(QWidget):
                             "Мин.",
                             f"{int(np.min(v_tot))}",
                             f"{int(np.min(v_id))}",
-                            f"{np.min(v_mp):.1f}%",
+                            f"{np.min(v_mp):.1f}%" if v_mp else "-",
                             f"{np.min(v_ci):.3f}",
                             f"{np.min(v_al):.1f}%",
                             f"{np.min(v_ds):.2f}",
@@ -1561,7 +1695,7 @@ class BatchResultsWidget(QWidget):
                             "Макс.",
                             f"{int(np.max(v_tot))}",
                             f"{int(np.max(v_id))}",
-                            f"{np.max(v_mp):.1f}%",
+                            f"{np.max(v_mp):.1f}%" if v_mp else "-",
                             f"{np.max(v_ci):.3f}",
                             f"{np.max(v_al):.1f}%",
                             f"{np.max(v_ds):.2f}",

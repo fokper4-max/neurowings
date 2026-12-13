@@ -1251,6 +1251,7 @@ class MainWindow(QMainWindow):
         view_menu.addAction("🤖 ИИ-расшифровка (настройки)...", self._show_gpt_settings)
 
         tools_menu = menubar.addMenu("Инструменты")
+        tools_menu.addAction("Сравнить пробы одной семьи...", self._compare_family_samples)
         tools_menu.addAction("Сравнить с авторазметкой...", self._compare_automatic_points)
         tools_menu.addAction("Сохранить проверенные точки...", self._save_reviewed_points)
         tools_menu.addAction("Скутум-калибр матки...", lambda: self._open_scutum_caliper_dialog())
@@ -2307,6 +2308,11 @@ class MainWindow(QMainWindow):
         from .correction_dialog import save_reviewed_points
 
         save_reviewed_points(self)
+
+    def _compare_family_samples(self):
+        from .family_samples import compare_family_samples
+
+        compare_family_samples(self)
 
     def _compare_automatic_points(self):
         from .point_review import PointReviewDialog, compare_points
@@ -7019,8 +7025,10 @@ class MainWindow(QMainWindow):
             "<li>✂ <b>Инструмент «Ножницы», поворот «↺ -90°» и управление списком файлов:</b> "
             "нарезка общих многосемейных сканов (5-10 семей на одном листе) с автопоиском и сеткой, "
             "поворот скана на 90° влево/вправо, 180° и отражение, а также быстрое удаление лишних файлов из левой панели (кнопка 🗑 / Ctrl+W) без удаления с диска.</li>"
-            "<li>📊 <b>3 варианта визуала графиков:</b> включая точный вид 1:1 как в Excel «Порода по крыльям» v.2.5 "
-            "(сводная матрица 2×2 и вариационные кривые по шкалам v.2.5).</li>"
+            "<li>📊 <b>Графики по эталонам.</b> Видно, сколько крыльев подошло по трём промерам "
+            "и как перекрываются диапазоны по методике «Порода по крыльям» v.2.5.</li>"
+            "<li><b>Сравнение проб.</b> Отметьте слева два или больше сканов рабочих пчёл одной семьи. "
+            "В меню «Инструменты» выберите «Сравнить пробы одной семьи».</li>"
             "<li>🏆 <b>Поиск лучших пчёл семьи:</b> трёхэтапная фильтрация ядра породы (CI → DsA → HI) по алгоритму «Лучшая пчела».</li>"
             "<li>🐝 <b>Режимы спаривания матки:</b> переключатель «Чистопородная / Свободноспаренная (±15%)».</li>"
             "<li>🎯 <b>Точный прицел и навигация:</b> контрастный курсор с открытым центром 25×25 px, постановка точек по Пробелу/Enter и миникарта скана <code>[M]</code>.</li>"

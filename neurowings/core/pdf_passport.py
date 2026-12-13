@@ -33,10 +33,11 @@ from .colony_analysis import MIN_ADVICE_WINGS, MIN_FAMILY_WINGS, ColonyAnalysisR
 from .drone_analysis import DRONE_BREED_STANDARDS, DroneColonyResult, normalize_caste
 from .multivariate import ColonyMultivariateResult
 from .passport_verify import create_passport_qr_bundle, make_qr_matrix
+from .sample_stats import sample_match
 
 
-def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="Область 95% семьи"):
-    """Нарисовать 95% доверительный эллипс двумерного распределения (x_vals, y_vals)."""
+def _draw_confidence_ellipse(ax, x_vals, y_vals, color="#d9480f", label="Расчётный разброс промеров"):
+    """Показать разброс промеров в двумерной нормальной модели, не интервал среднего."""
     from matplotlib.patches import Ellipse
 
     x = np.asarray(x_vals, dtype=float)
@@ -431,13 +432,13 @@ def _render_apiary_summary(pdf, families, title):
             drone = family.drone
             rows.append([_plain_text(family.name, 22), _plain_text(family.queen_number, 13) or "-",
                          _plain_text(BREED_SHORT_NAMES_RU.get(res.eval_breed, res.eval_breed_ru), 17),
-                         "-" if drone is not None else f"{res.breed_match_pct:.1f}",
+                         "-" if drone is not None or not res.eval_breed else f"{res.breed_match_pct:.1f}",
                          "-" if drone is not None else str(res.total_score),
                          _plain_text(_category(res, drone), 26)])
         height = (len(rows) + 1) * 0.025
         table = ax.table(cellText=rows,
-                         colLabels=["Семья", "№ матки", "Ориентир" if any(f.drone for f in page_families) else "Порода",
-                                    "Совпадение, %", "Балл", "Категория"],
+                         colLabels=["Семья", "№ матки", "Ориентир" if any(f.drone for f in page_families) else "Эталон",
+                                    "Перекрытие, %", "Балл", "Категория"],
                          colWidths=[0.205, 0.135, 0.185, 0.16, 0.075, 0.24],
                          cellLoc="left", colLoc="left", bbox=[0, 0.835 - height, 1, height])
         table.auto_set_font_size(False)
@@ -674,13 +675,8 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         stats_y -= 0.10
         verdict_y -= 0.10
 
-    in_target_count = len(res.wings_in_eval_breed)
-    in_target_pct = (100.0 * in_target_count / res.assessment_count) if res.assessment_count > 0 else 0.0
-
     drone = family.drone
-    breed_line = f"Порода: {res.eval_breed_ru}"
-    if res.assessment_count < MIN_ADVICE_WINGS:
-        breed_line = (f"Сравнение: {res.eval_breed_ru}" if res.eval_breed else "Промеры вне стандартов пород")
+    breed_line = f"Эталон: {res.eval_breed_ru}" if res.eval_breed else "Эталон не выбран"
     if drone is not None:
         breed_line = _drone_reference(res, drone)
     else:
@@ -745,22 +741,14 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             transform=ax_header.transAxes, zorder=3,
         )
 
-    prob_parts = getattr(res, "breed_prob_parts", None) or {}
-    if prob_parts and res.eval_breed:
-        parts_txt = (
-            f" | Совпадение 95%: {res.breed_match_pct:.1f}% "
-            f"(CI {prob_parts.get('ci', 0.0) * 100.0:.0f}% × "
-            f"DsA {prob_parts.get('dsa', 0.0) * 100.0:.0f}% × "
-            f"HI {prob_parts.get('hi', 0.0) * 100.0:.0f}%)"
+    match = sample_match(res) if family.caste == "worker" else None
+    if match is not None:
+        stats_line = (
+            f"В пределах эталона: {match.matched} из {match.n} ({match.pct:.1f}%) | "
+            f"Интервал Уилсона 95%: {match.low:.1f}-{match.high:.1f}% | Перекрытие: {match.overlap:.1f}%"
         )
     else:
-        parts_txt = ""
-    stats_line = (
-        f"Крыльев: {res.assessment_count} | "
-        f"В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%) | "
-        f"В породе: {in_target_count} ({in_target_pct:.1f}%)"
-        f"{parts_txt}"
-    )
+        stats_line = f"Крыльев: {res.assessment_count} | В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%)"
     drone_stats = res.drone_result or res
     if drone is not None:
         stats_line = f"Трутней: {res.assessment_count} | Средний кубитальный индекс: {drone_stats.ci.mean:.3f}"
@@ -881,12 +869,12 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
 
     col_labels = [
         "Промер крыла",
-        "Среднее ±\nточность",
+        "Среднее ±\nточность" if drone is not None else "Среднее ±\nошибка среднего",
         "Отклон.\n(СКО)",
         "Ровность семьи\n(разброс Kvar)",
         "От .. До\n(мин..макс)",
         "Ориентир" if drone is not None else "Стандарт\nпороды",
-        "Баллы\n(ровн. / чист.)",
+        "Баллы\n(разброс /\nотклонения)",
     ]
     col_widths = [0.200, 0.140, 0.086, 0.232, 0.116, 0.118, 0.108]
 
@@ -916,7 +904,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             f"- / +{res.dsa_hyb_score}",
         ],
         [
-            "Гантельный (HI)\nконтроль примесей",
+            "Гантельный (HI)\nконтроль примесей" if drone is not None else "Гантельный (HI)\nпропорция жилок",
             f"{res.hi.mean:.3f} ± {res.hi.sem:.3f}",
             f"{res.hi.std:.3f}",
             _fmt_cv_integrity(res.hi.cv, res.hi_integrity),
@@ -1318,11 +1306,10 @@ def _build_plain_language_page(
 
     score = int(res.total_score)
     max_score = int(res.max_possible_score or 18)
-    total = valid = res.assessment_count
+    valid = res.assessment_count
     breed_ru = res.eval_breed_ru or "Помесь / вне стандарта"
     breed_short = BREED_SHORT_NAMES_RU.get(res.eval_breed or "", breed_ru)
-    in_target = len(res.wings_in_eval_breed)
-    in_target_pct = (100.0 * in_target / total) if total > 0 else 0.0
+    match = sample_match(res) if caste == "worker" else None
     wings_out = list(res.wings_out_of_eval_breed or [])
     prob_parts = getattr(res, "breed_prob_parts", None) or {}
     eval_ranges = BREEDS.get(res.eval_breed or "", {})
@@ -1338,80 +1325,49 @@ def _build_plain_language_page(
             f"Простыми словами: {res.verdict_title}. Балл {score} из {max_score} относится только "
             "к измеренным крыльям. Для решения о разведении нужна более полная проба."
         )
-    elif res.identified == 0 and score < 5:
-        lead_text = (
-            f"Простыми словами: это пёстрая помесь или Бакфаст ({score} из {max_score} баллов). "
-            "Крылья не укладываются в рамки классических чистых пород. Для Бакфаста это абсолютно нормально; "
-            "если же вы держите чистую породу - такую семью оставляют на мёд, а в племя не берут."
-        )
-    elif score >= 17:
-        lead_text = (
-            f"Простыми словами: редкая эталонная семья породы {breed_ru} ({score} из {max_score} баллов). "
-            "Пчёлы ровные, как на подбор, без заметных следов чужой крови. Если семья хорошо зимует, "
-            "здорова и носит мёд - это золото для вывода племенных маток и трутней."
-        )
-    elif score >= 15:
-        lead_text = (
-            f"Простыми словами: очень крепкая чистопородная семья породы {breed_ru} ({score} из {max_score} баллов). "
-            "Пчёлы дружные и уверенно держат стандарт породы. При хорошей зимовке и характере "
-            "семья отлично подойдёт для вывода маток."
-        )
-    elif score >= 10:
-        lead_text = (
-            f"Простыми словами: хорошая рабочая и племенная семья породы {breed_ru} ({score} из {max_score} баллов). "
-            "Основная порода читается уверенно, но есть небольшой разброс или лёгкий след других трутней. "
-            "Подойдёт для медосбора, отбора и сохранения хорошей местной линии."
-        )
-    elif score >= 5:
-        lead_text = (
-            f"Простыми словами: рабочая семья на мёд (основа - {breed_ru}, но есть заметная примесь, "
-            f"{score} из {max_score} баллов). Такие семьи (помеси F1) нередко носят много мёда, но выводить "
-            "от них дочек на племя не стоит - в следующем поколении пчёлы могут стать злее и пестрее."
-        )
+    elif not res.eval_breed:
+        lead_text = "Эталон не выбран. Проверьте разметку и сравните промеры с подходящим эталоном."
     else:
         lead_text = (
-            f"Простыми словами: сильная помесь или Бакфаст ({score} из {max_score} баллов). "
-            "Разброс крыльев слишком большой для чистой породы. В племя такую семью не пускают, "
-            "а решение о замене матки принимают по её работе в улье (зимовке, мёду и характеру)."
+            f"Сравнение с эталоном «{breed_ru}» по шкале «Порода по крыльям» v.2.5. "
+            f"Результат пробы - {score} из {max_score} баллов."
         )
 
     # --- Блок 1: Из чего сложился балл ---
     b1_bullets: List[str] = []
-    if valid < MIN_ADVICE_WINGS:
+    if match is not None:
         b1_bullets.append(
-            f"• Проверили {_plural_ru_wings(valid)}. Результат предварительный. Ориентир для пробы - "
-            "около 30 крыльев (минимум 24 по Н. И. Кривцову, 1995)."
+            f"• В пробе подходят {match.matched} из {match.n} ({match.pct:.1f}%). "
+            f"Проверяем сразу три промера каждого крыла по эталону «{breed_short}»."
         )
-    elif valid < 30:
+        accepted = len(res.wings_in_eval_breed)
+        if accepted > match.matched:
+            b1_bullets.append(
+                f"• С учётом допуска режима подходят {accepted} из {match.n}. "
+                "На картах зелёным показаны крылья с учётом допуска. Интервал рассчитан без него."
+            )
         b1_bullets.append(
-            f"• Проверили {_plural_ru_wings(valid)}. Проба уже достаточна (минимум 24 по Н. И. Кривцову, 1995). "
-            "При желании можно добрать до 30 крыльев."
+            f"• 95%-й интервал Уилсона для доли пчёл в пределах эталона - от {match.low:.1f}% до {match.high:.1f}%. "
+            "Он применим, если эталон задан заранее, а разных рабочих пчёл отбирали случайно и независимо, "
+            "по одному крылу от каждой."
         )
-    else:
-        b1_bullets.append(f"• Проверили {_plural_ru_wings(valid)}. Объём пробы достаточен.")
-
-    if prob_parts and res.eval_breed:
-        ci_p = prob_parts.get("ci", 0.0) * 100.0
-        dsa_p = prob_parts.get("dsa", 0.0) * 100.0
-        hi_p = prob_parts.get("hi", 0.0) * 100.0
-        weakest_name, weakest_val = min(
-            [("пропорция жилок CI", ci_p), ("компас DsA", dsa_p), ("замок чистоты HI", hi_p)],
-            key=lambda kv: kv[1],
-        )
-        weak_hint = (
-            f" Сильнее всего процент снижает {weakest_name} ({weakest_val:.0f}%)."
-            if weakest_val < 95.0
-            else " Все три промера уверенно попадают в стандарт."
-        )
+        parts = ""
+        if all(key in prob_parts for key in ("ci", "dsa", "hi")):
+            parts = (
+                f" (CI {prob_parts['ci'] * 100:.1f}% × DsA {prob_parts['dsa'] * 100:.1f}% × "
+                f"HI {prob_parts['hi'] * 100:.1f}%)"
+            )
         mode_hint = ""
-        if getattr(res, "breed_score_mode", "excel_strict") == "excel_strict" and 90.0 <= res.breed_match_pct < 100.0:
-            mode_hint = " (По строгой шкале «Порода по крыльям» v.2.5 5 баллов дают только за 100.0%, поэтому 90-99.9% честно получает 4 балла - это отличный результат.)"
+        if res.breed_score == 4 and res.breed_score_mode == "excel_strict":
+            mode_hint = " По исходной шкале 5 баллов дают при 100.0% после округления."
         b1_bullets.append(
-            f"• Совпадение с породой {breed_short}: в рамки попало {in_target} из {total} крыльев ({in_target_pct:.1f}%). "
-            f"Общее совпадение по трём промерам сразу - {res.breed_match_pct:.1f}% "
-            f"(CI {ci_p:.0f}% × DsA {dsa_p:.0f}% × HI {hi_p:.0f}%, за это дано {res.breed_score} из 5 б.)."
-            f"{weak_hint}{mode_hint}"
+            f"• Перекрытие диапазонов по методике А. Б. Карташёва - {match.overlap:.1f}%{parts}. "
+            f"Это мера сходства диапазонов пробы и эталона. За пункт 6 начислено {res.breed_score} из 5 б.{mode_hint}"
         )
+    b1_bullets.append(
+        f"• Проверили {_plural_ru_wings(valid)}. Хотя бы одному эталону соответствуют {res.identified} ({res.id_wings_pct:.1f}%). "
+        "Промеры крыльев не доказывают чистопородность семьи."
+    )
 
     if res.not_identified > 0:
         all_out = res.wings_out_of_all_breeds
@@ -1422,7 +1378,7 @@ def _build_plain_language_page(
         )
     else:
         b1_bullets.append(
-            "• Выбросов нет (0 штрафов): все проверенные крылья попали в рамки классических пород."
+            "• Все крылья попали в границы хотя бы одного из учитываемых эталонов. Штрафа нет."
         )
     outside_all = set(res.wings_out_of_all_breeds)
     additional_out = [n for n in wings_out if n not in outside_all]
@@ -1435,18 +1391,16 @@ def _build_plain_language_page(
         b1_bullets.append("• Пока нельзя судить об однородности всей семьи по разбросу промеров.")
     elif res.ci_score == 2 and res.hi_score == 2:
         b1_bullets.append(
-            f"• Ровность пчёл-сестёр (4 из 4 б.): пчёлы в семье очень похожи друг на друга "
-            f"(разброс CI {res.ci.cv:.1f}%, HI {res.hi.cv:.1f}%) - облёт прошёл дружно, без пестроты."
+            f"• Небольшой разброс промеров в пробе (4 из 4 б.). CI {res.ci.cv:.1f}%, HI {res.hi.cv:.1f}%."
         )
     else:
         bad_spread = []
         if res.ci_score < 2:
             bad_spread.append(f"пропорции CI ({res.ci.cv:.1f}%, {res.ci_score}/2 б.)")
         if res.hi_score < 2:
-            bad_spread.append(f"замку HI ({res.hi.cv:.1f}%, {res.hi_score}/2 б.)")
+            bad_spread.append(f"индексу HI ({res.hi.cv:.1f}%, {res.hi_score}/2 б.)")
         b1_bullets.append(
-            f"• Ровность пчёл-сестёр: есть разброс по {' и '.join(bad_spread)}. "
-            "Простыми словами - пчёлы в одном улье заметно отличаются друг от друга, обычно из-за разных трутней при облёте."
+            f"• Есть разброс по {' и '.join(bad_spread)}. Проверьте точки на крыльях с крайними значениями."
         )
 
     if tergite_clean:
@@ -1457,7 +1411,7 @@ def _build_plain_language_page(
             if res.eval_breed == "Ligustica":
                 t_meaning = "жёлтые кольца на брюшке - норма для Итальянки, совпадает с крыльями."
             else:
-                t_meaning = "жёлтые кольца на брюшке говорят о примеси южных пчёл (Итальянки или Бакфаста) - обязательно учитывайте это при отборе в племя."
+                t_meaning = "сравните окраску с другими пчёлами из этой семьи."
         else:
             t_meaning = "небольшие жёлтые уголки или пятна встречаются у части линий Карники/Карпатки и помесей."
         b1_bullets.append(f"• Окрас брюшка (тергиты): указано «{tergite_clean}» - {t_meaning}")
@@ -1472,21 +1426,12 @@ def _build_plain_language_page(
         ci_m = res.ci.mean
         ci_rng = eval_ranges.get("CI")
         rng_txt = f"норма породы {ci_rng[0]:.2f}..{ci_rng[1]:.2f}" if ci_rng else ""
-        if ci_m < 1.95:
-            zone = "низкий показатель - типичен для Среднерусской пчелы"
-        elif ci_m <= 2.16:
-            zone = "верхняя граница Среднерусской или зона Кавказской"
-        elif ci_m <= 2.55:
-            zone = "средне-высокий - типичен для Карники, Карпатки, Итальянки или Кавказской"
-        else:
-            zone = "высокий - характерен для южных Карники, Карпатки и Итальянки"
         tot_s = res.ci_score + res.ci_hyb_score
         lvl = "good" if tot_s >= 4 else ("warn" if tot_s >= 2 else "bad")
         body = (
-            "Что измеряет: длину двух соседних кусочков жилки на крыле (у северной пчелы цифра маленькая 1.3-1.9, "
-            "у южных Карники и Карпатки - большая 2.3-3.5). "
-            f"У вашей семьи: {ci_m:.2f} (по Алпатову {res.alpatov_pct:.1f}%"
-            f"{(', ' + rng_txt) if rng_txt else ''}) - {zone}; разброс {res.ci.cv:.1f}% ({res.ci_integrity})."
+            "Длину отрезка 5-6 делим на длину 6-7. "
+            f"Среднее {ci_m:.2f} (по Алпатову {res.alpatov_pct:.1f}%"
+            f"{(', ' + rng_txt) if rng_txt else ''}). Разброс {res.ci.cv:.1f}% ({res.ci_integrity})."
         )
         return "1. Пропорция жилок (CI, кубитальный индекс)", body, lvl
 
@@ -1513,41 +1458,25 @@ def _build_plain_language_page(
         hi_m = res.hi.mean
         hi_rng = eval_ranges.get("HI")
         rng_txt = f"норма {hi_rng[0]:.3f}..{hi_rng[1]:.3f}" if hi_rng else ""
-        if hi_m < 0.900:
-            zone = "ниже порога 0.923 - подходит для северной Среднерусской или Кавказской"
-        elif hi_m < 0.923:
-            zone = "у самой границы 0.923 - пограничная зона, возможен след соседних пород"
-        else:
-            zone = "выше порога 0.923 - подтверждает южную группу (Карника / Итальянка)"
         tot_s = res.hi_score + res.hi_hyb_score
         lvl = "good" if tot_s >= 4 else ("warn" if tot_s >= 2 else "bad")
         body = (
-            "Что измеряет: самый строгий «замок» скрытых примесей. Главная граница - 0.923: у северной и кавказской "
-            "пчелы значение ниже 0.923, у южных (Карника, Итальянка) - выше 0.923. "
-            f"У вашей семьи: {hi_m:.3f} (от {res.hi.min_val:.3f} до {res.hi.max_val:.3f}"
-            f"{(', ' + rng_txt) if rng_txt else ''}) - {zone}; разброс {res.hi.cv:.1f}% ({res.hi_integrity})."
+            "Отношение длины отрезка 5-7 к длине отрезка 3-4. "
+            f"Среднее {hi_m:.3f} (от {res.hi.min_val:.3f} до {res.hi.max_val:.3f}"
+            f"{(', ' + rng_txt) if rng_txt else ''}). Разброс {res.hi.cv:.1f}% ({res.hi_integrity})."
         )
-        return "3. «Замок чистоты» (HI, гантельный индекс)", body, lvl
+        return "3. Гантельный индекс (HI)", body, lvl
 
     index_cards = [_ci_plain_status(), _dsa_plain_status(), _hi_plain_status()]
 
     # --- Блок 3: Как читать графики на 1-й странице ---
-    graph_bullets = [
-        "• Цветные прямоугольники на 3 картах - это «домики» (границы стандартов) чистых пород пчёл.",
-        "• Зелёные точки - крылья, попавшие в свою породу; красные точки с цифрами - выбросы (цифра = номер крыла в таблице программы).",
-        "• Оранжевый крест (×) - центр всей семьи; оранжевый овал - где лежат 95% её пчёл. Чем плотнее кучка в своём «домике», тем чище семья.",
-        "• Столбики показывают, сколько крыльев попало в каждый класс. Сравните положение пиков с границами выбранной породы.",
-    ]
-
     quality = _quality_notes(res)
-    graph_title = "3. Как читать цветные графики на 1-й странице за 30 секунд"
-    if quality:
-        graph_title = "3. Графики и качество пробы"
-        graph_bullets = [
-            "• На картах точка - одно крыло, рамка - диапазон породы. Красные точки лежат за его пределами.",
-            "• Крест показывает средние промеры семьи, овал - область 95%. На гистограммах видны частые значения.",
-            *("• " + line for line in quality),
-        ]
+    graph_title = "3. Графики и качество пробы"
+    graph_bullets = [
+        "• Каждая точка обозначает одно крыло. Красные точки требуют проверки. Рамки эталонов могут пересекаться.",
+        "• Крест отмечает средние промеры, овал показывает разброс. Столбики показывают число крыльев в каждом классе.",
+        *("• " + line for line in quality),
+    ]
 
     # --- Блок 4: Практические советы пчеловоду ---
     action_bullets: List[str] = []
@@ -1558,40 +1487,23 @@ def _build_plain_language_page(
         )
     if wings_out and len(wings_out) <= 8:
         nums_str = ", ".join(f"№{n}" for n in wings_out[:6])
-        w_out_lbl = "выпадающее крыло" if len(wings_out) == 1 else "выпадающие крылья"
         action_bullets.append(
-            f"• Проверьте глазами {w_out_lbl} ({nums_str}): если крыло порвано, точка чуть съехала с жилки или попалась залётная пчела - поправьте точку или снимите галочку."
+            f"• Проверьте разметку ({nums_str}). Исправьте точку, если она съехала с жилки. "
+            "Не исключайте крылья только из-за отличия от эталона."
         )
     if valid < MIN_ADVICE_WINGS:
         action_bullets.append("• Повторите расчёт после пополнения пробы.")
-    elif score >= 15:
-        action_bullets.append(
-            f"• Если семья хорошо зимует, здорова, не болеет и радует медосбором - смело берите от неё личинку на вывод маток и ставьте трутневые рамки для улучшения фона пасеки."
-        )
-    elif score >= 10:
-        action_bullets.append(
-            "• Хорошая семья для работы на мёд, отбора и сохранения местной линии. При выводе молодых маток постарайтесь насытить облёт трутнями от ваших лучших семей."
-        )
-    elif score >= 5:
-        action_bullets.append(
-            "• Держите семью как рабочий медовик (помеси F1 часто отлично собирают мёд), но на вывод маток лучше взять личинку из более ровной семьи, чтобы не получить злобливость в F2."
-        )
     else:
         action_bullets.append(
-            "• Если вы держите Бакфаст - просто оценивайте семью по мёду, миролюбию и зимовке. Если же нужна чистая порода - в племя семью не берите, решение по матке принимайте по её работе в улье."
+            "• Проверьте вывод по второй пробе от той же семьи без смены матки. Сравните обе пробы по одному эталону."
         )
     action_bullets.append(
-        "• Обязательно сверяйте этот паспорт с живой работой семьи: зимовкой, чистотой расплода (отсутствием аскосфероза), спокойствием на сотах и количеством товарного мёда."
+        "• До решения об отборе сравните зимовку, здоровье, поведение на сотах и медосбор с другими семьями пасеки."
     )
 
-    # --- Блок 5: Честная памятка на пасеке ---
     wisdom_text = (
-        "По 24-30 пчёлам (оптимум 30 крыльев) оценивают облик всей семьи - пару «матка + все трутни облёта» "
-        "(в отличие от анализа ДНК по 1-3 пчёлам, который легко может случайно попасть на одного удачного или "
-        "неудачного трутня). При этом крылья оценивают только внешний облик (экстерьер), а не хозяйственные качества. "
-        "Не торопитесь менять матку и губить хорошую местную зимостойкую, здоровую и медовую семью с 75-90% "
-        "совпадения ради «идеальных 100% на бумаге» - потеря зимостойкости и разнокровия обходится пасеке намного "
-        "дороже. Всегда принимайте решение в комплексе: крылья + окрас брюшка + зимовка, здоровье и мёд."
+        "Берите по одному крылу от каждой рабочей пчелы. Ориентир для пробы - 30 пчёл. "
+        "Не исключайте крыло из расчёта только из-за того, что его промеры выходят за пределы эталона."
     )
 
     biology = _biology_notes(res)

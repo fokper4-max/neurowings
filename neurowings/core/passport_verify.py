@@ -182,8 +182,31 @@ def make_qr_matrix(url: str) -> Optional[np.ndarray]:
         import qrcode
     except ImportError:
         return None
-    qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M,
-                       box_size=1, border=4)
-    qr.add_data(url)
-    qr.make(fit=True)
-    return np.where(qr.get_matrix(), np.uint8(0), np.uint8(255))
+
+    def render(mask):
+        qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M,
+                           box_size=1, border=4, mask_pattern=mask)
+        qr.add_data(url)
+        qr.make(fit=True)
+        return np.where(qr.get_matrix(), np.uint8(0), np.uint8(255))
+
+    # Дата и подпись меняют рисунок. Некоторые корректные QR не распознаются
+    # декодером. При смене маски сохраняем URL и уровень коррекции.
+    original = render(None)
+    try:
+        import cv2
+    except ImportError:
+        return original
+    try:
+        reader = cv2.QRCodeDetector()
+        for mask in (None, *range(8)):
+            matrix = original if mask is None else render(mask)
+            if mask is not None and np.array_equal(matrix, original):
+                continue
+            pixels = matrix.repeat(8, axis=0).repeat(8, axis=1)
+            if reader.detectAndDecode(pixels)[0] == url:
+                return matrix
+    except (cv2.error, UnicodeDecodeError):
+        pass
+    # Отказ локального декодера не должен блокировать экспорт паспорта.
+    return original

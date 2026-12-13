@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QSignalBlocker, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
+from ..core.sample_stats import OVERLAP_NOTE, SAMPLING_NOTE, sample_match
 from ..core.constants import (
     BREEDS, BREED_NAMES_RU, COMB_AGE_OPTIONS, TERGITE_COLOR_OPTIONS,
     format_breed_ru, format_comb_age_ru,
@@ -77,7 +78,7 @@ def _verdict_tier_info(total_score: int, identified: int, result=None) -> dict:
             "title_fg": "#a61e1e",
             "badge_bg": "#ffe3e3",
             "badge_fg": "#a61e1e",
-            "title": "🔴 НЕ ПРИГОДНА для вывода маток",
+            "title": "🔴 НЕ ПРИГОДНА по шкале промеров",
         }
     if total_score >= 17:
         return {
@@ -88,7 +89,7 @@ def _verdict_tier_info(total_score: int, identified: int, result=None) -> dict:
             "title_fg": "#1b5e20",
             "badge_bg": "#b2f2bb",
             "badge_fg": "#1b5e20",
-            "title": "🏆 ЭЛИТА (родоначальница линии)",
+            "title": "🏆 ЭЛИТА по шкале промеров",
         }
     if total_score >= 15:
         return {
@@ -99,7 +100,7 @@ def _verdict_tier_info(total_score: int, identified: int, result=None) -> dict:
             "title_fg": "#2b8a3e",
             "badge_bg": "#d3f9d8",
             "badge_fg": "#1b5e20",
-            "title": "✅ РЕПРОДУКТОР (вывод племенных маток)",
+            "title": "✅ РЕПРОДУКТОР по шкале промеров",
         }
     if total_score >= 10:
         return {
@@ -136,7 +137,7 @@ def _penalty_status_color(penalty: int, total: int) -> str:
 
 
 def _breed_score_status_color(breed_score: int) -> str:
-    """Цвет светофора для баллов вероятностного соответствия породе."""
+    """Цвет светофора для баллов за перекрытие диапазонов."""
     if breed_score >= 4:
         return "green"
     if breed_score in (2, 3):
@@ -686,21 +687,21 @@ class AnalysisWidget(QWidget):
         stats_layout.setContentsMargins(8, 6, 8, 6)
         stats_layout.setSpacing(4)
 
-        self.lbl_results_stats_title = QLabel("📐 Сводка по измеренным крыльям (обычный коридор для 95% пчёл семьи)")
+        self.lbl_results_stats_title = QLabel("📐 Сводка по измеренным крыльям (среднее ± 1.96 стандартного отклонения)")
         self.lbl_results_stats_title.setStyleSheet("font-size: 12px; font-weight: bold; color: #2c5aa0;")
         stats_layout.addWidget(self.lbl_results_stats_title)
 
         self.results_stats_table = QTableWidget(4, 6)
         self.results_stats_table.setHorizontalHeaderLabels([
-            "Показатель", "Среднее", "Отклонение (СКО)", "Разброс % (Kvar)", "Коридор 95% (от)", "Коридор 95% (до)"
+            "Показатель", "Среднее", "Отклонение (СКО)", "Разброс % (Kvar)", "Диапазон от", "Диапазон до"
         ])
         stats_col_tips = [
             "Название промера крыла",
             "Среднее значение по всем измеренным крыльям семьи",
             "Насколько сильно отдельные крылья отличаются от среднего (СКО)",
             "Разброс в процентах от среднего (Kvar): чем меньше, тем ровнее семья",
-            "Нижняя граница обычного коридора для 95% пчёл семьи",
-            "Верхняя граница обычного коридора для 95% пчёл семьи",
+            "Нижняя граница расчётного диапазона",
+            "Верхняя граница расчётного диапазона",
         ]
         for col_idx, tip_txt in enumerate(stats_col_tips):
             hdr_item = self.results_stats_table.horizontalHeaderItem(col_idx)
@@ -855,23 +856,18 @@ class AnalysisWidget(QWidget):
             f"border-radius: 6px; padding: 4px 10px;"
         )
 
-        if res.dominant_breed:
-            if res.eval_breed and res.eval_breed != res.dominant_breed:
-                dom_pct = res.breed_probabilities.get(res.dominant_breed, 0.0) * 100.0
-                breed_line = (
-                    f"Основная порода: {res.dominant_breed_ru} ({dom_pct:.1f}%) | "
-                    f"Оценка по выбранной: {res.eval_breed_ru} ({res.breed_match_pct:.1f}%)"
-                )
-            else:
-                breed_line = f"Основная порода: {res.dominant_breed_ru} ({res.breed_match_pct:.1f}%)"
+        match = sample_match(res)
+        if match:
+            breed_line = (
+                f"{res.eval_breed_ru}   ·   В эталоне {match.matched} из {match.n} ({match.pct:.1f}%)"
+                f"   ·   Интервал Уилсона 95%   {match.low:.1f}-{match.high:.1f}%"
+                f"   ·   Перекрытие {match.overlap:.1f}%"
+            )
         else:
-            breed_line = "Основная порода: Помесь / Бакфаст (вне стандарта) (0.0%)"
-
-        if not res.assessment_count:
-            breed_line = "Порода не определена"
-        elif res.assessment_count < MIN_ADVICE_WINGS:
-            breed_line = (f"Промеры похожи на {res.dominant_breed_ru}" if res.dominant_breed
-                          else "Промеры вне стандартов пород")
+            breed_line = ("Выберите эталон во вкладке «Интерпретация»." if res.assessment_count
+                          else "Нет полных промеров.")
+        self.lbl_verdict_breed.setTextFormat(Qt.PlainText)
+        self.lbl_verdict_breed.setToolTip(SAMPLING_NOTE + "\n" + OVERLAP_NOTE if match else "")
         self.lbl_verdict_breed.setText(breed_line)
         self.lbl_verdict_breed.setStyleSheet(
             "font-size: 12px; font-weight: bold; color: #212529; background: transparent;"
@@ -893,7 +889,7 @@ class AnalysisWidget(QWidget):
             return
 
         self.lbl_results_stats_title.setText(
-            f"📐 Сводка по измеренным крыльям: N = {res.assessment_count} (обычный коридор для 95% пчёл семьи)"
+            f"📐 Сводка по измеренным крыльям: N = {res.assessment_count} (среднее ± 1.96 стандартного отклонения)"
         )
 
         stats = res.drone_result or res
@@ -938,7 +934,7 @@ class AnalysisWidget(QWidget):
                 tooltip = (
                     f"{label} (измерено крыльев: {len(values)})\n"
                     f"Самое маленькое и самое большое крыло в пробе: {actual_range}\n"
-                    f"Обычный коридор для 95% пчёл семьи (среднее ± 1.96 * СКО): {lo_txt} .. {hi_txt}"
+                    f"Расчётный диапазон (среднее ± 1.96 * СКО): {lo_txt} .. {hi_txt}"
                 )
                 if kind == "dsa" and abs(stat.mean) < 0.5:
                     tooltip += f"\nРазброс % (Kvar) не показывается, когда среднее близко к 0° (расчётное: {stat.cv:.1f}%)"
@@ -1583,7 +1579,7 @@ class AnalysisWidget(QWidget):
     def _add_worker_rows(self, res, is_free_mated, effective_score_mode):
         self._add_row(
             2,
-            "Крылья вне стандарта чистых пород",
+            "Крылья вне учитываемых эталонов",
             f"{res.not_identified} ({res.not_id_pct:.1f}%)",
             res.penalty_not_id,
             rule="-1 балл за каждые 5% (округление)",
@@ -1642,21 +1638,24 @@ class AnalysisWidget(QWidget):
             4,
             "Распределение крыльев по породам:",
             "",
-            rule="Число крыльев в стандарте каждой породы",
+            rule="Эталоны могут пересекаться. Одно крыло может подходить нескольким.",
         )
         for breed_name in BREEDS:
             br = BREEDS[breed_name]
-            prob_pct = res.breed_probabilities.get(breed_name, 0.0) * 100.0
+            observed = sample_match(res, breed_name)
+            rule = (f"Доля {observed.pct:.1f}%   ·   Перекрытие {observed.overlap:.1f}%"
+                    if observed else "Нет полных промеров")
             self._add_subrow(
                 format_breed_ru(breed_name),
                 res.breed_counts.get(breed_name, 0),
-                rule=f"Вероятность (коридор 95%): {prob_pct:.1f}%",
+                rule=rule,
                 tooltip=(
                     f"Эталон {format_breed_ru(breed_name)}: "
                     f"CI {br['CI'][0]:.2f}..{br['CI'][1]:.2f}, "
                     f"DsA {br['DsA'][0]:+.2f}°..{br['DsA'][1]:+.2f}°, "
                     f"HI {br['HI'][0]:.3f}..{br['HI'][1]:.3f}.\n"
-                    f"Вероятностное совпадение (коридор 95%): {prob_pct:.1f}%."
+                    + (f"Интервал Уилсона 95% от {observed.low:.1f}% до {observed.high:.1f}%.\n"
+                       + SAMPLING_NOTE if observed else rule)
                 ),
             )
 
@@ -1666,7 +1665,7 @@ class AnalysisWidget(QWidget):
         self._add_row(
             5,
             "Основная порода",
-            res.dominant_breed_ru if res.dominant_breed else "Помесь / Бакфаст (вне стандарта)",
+            res.dominant_breed_ru if res.dominant_breed else "Нет совпадений",
             rule=dominant_rule,
         )
 
@@ -1682,7 +1681,7 @@ class AnalysisWidget(QWidget):
             p_hi = prob_parts.get("hi", 0.0) * 100.0
             parts_inline = f"CI {p_ci:.0f}% × DsA {p_dsa:.0f}% × HI {p_hi:.0f}%"
             parts_tip_line = (
-                f"\nРазбивка 95%-го коридора по промерам: "
+                f"\nПерекрытие по промерам: "
                 f"CI {p_ci:.1f}% × DsA {p_dsa:.1f}% × HI {p_hi:.1f}% = {id_pct_display:.1f}%."
             )
 
@@ -1693,9 +1692,7 @@ class AnalysisWidget(QWidget):
                 else "+5 от 90%, +4 от 80%, -1 за каждые 10% вниз (испр. порог)"
             )
             breed_match_tooltip = (
-                "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
-                "попадает внутрь стандарта оцениваемой породы."
-                f"{parts_tip_line}\n"
+                f"{OVERLAP_NOTE}{parts_tip_line}\n"
                 "Включён исправленный порог п.6: 90.0-100.0% = +5 б., 80.0-89.9% = +4 б., "
                 "70.0-79.9% = +3 б., 60.0-69.9% = +2 б., 50.0-59.9% = +1 б., 40.0-49.9% = 0 б., 0% = -5 б."
             )
@@ -1717,9 +1714,7 @@ class AnalysisWidget(QWidget):
             if has_90_pct_hint:
                 breed_match_rule = f"{breed_match_rule} ({hint_90_text})"
             breed_match_tooltip = (
-                "Показывает, какая часть обычного коридора 95% пчёл семьи (по CI, DsA и HI) "
-                "попадает внутрь стандарта оцениваемой породы."
-                f"{parts_tip_line}\n"
+                f"{OVERLAP_NOTE}{parts_tip_line}\n"
                 "Формула «Порода по крыльям» v.2.5: 100% = +5 б., 90-99.9% = +4 б., 80-89.9% = +3 б., "
                 "70-79.9% = +2 б., 60-69.9% = +1 б., 50-59.9% = 0 б., <50% = отрицательный балл."
             )
@@ -1727,13 +1722,31 @@ class AnalysisWidget(QWidget):
                 breed_match_tooltip += f"\n\n{hint_90_text}."
         self._add_row(
             6,
-            "Совпадение с породой (вероятность)",
-            f"{id_pct_display:.1f}%",
+            "Перекрытие диапазонов",
+            f"{id_pct_display:.1f}%" if res.eval_breed else "-",
             res.breed_score,
-            rule=breed_match_rule,
+            rule=breed_match_rule if res.eval_breed else "Нет выбранного эталона",
             status_color=_breed_score_status_color(res.breed_score),
             tooltip=breed_match_tooltip,
         )
+
+        match = sample_match(res)
+        if match:
+            self._add_subrow(
+                "В эталоне по трём промерам", f"{match.matched} из {match.n}",
+                rule=f"Доля {match.pct:.1f}% без дополнительных допусков",
+                tooltip="В знаменателе только активные крылья с тремя промерами.",
+            )
+            self._add_subrow(
+                "Интервал Уилсона 95%", f"{match.low:.1f}-{match.high:.1f}%",
+                rule="Для доли при случайном отборе разных пчёл",
+                tooltip=SAMPLING_NOTE,
+            )
+            if is_free_mated and len(res.wings_in_eval_breed) != match.matched:
+                self._add_subrow(
+                    "С допуском режима", f"{len(res.wings_in_eval_breed)} из {match.n}",
+                    rule="Допуск не меняет долю по исходному эталону",
+                )
 
         self._add_row(
             7,
@@ -1804,27 +1817,27 @@ class AnalysisWidget(QWidget):
         )
         self._add_row(
             8,
-            "Чистота породы (признаки помеси) по:",
+            "Отклонения от эталона по:",
             "",
-            rule="Вылет крыльев за границы породы (1-й и 2-й ранг, 0-3 б.)",
+            rule="Выход за границы эталона (1-й и 2-й ранг, 0-3 б.)",
             tooltip=(
                 "Показывает, есть ли в семье крылья, вышедшие за границы стандарта породы.\n"
                 "1-й ранг = крылья чуть вышли за границу на 1-3 шага; "
-                "2-й ранг = сильный вылет далеко за границу, явная примесь."
+                "2-й ранг = выход более чем на 3 шага. Проверьте разметку."
             ),
         )
-        hyb_rule = "Отсутств.=3, Несущ.=2, Допуст.=1, Гибрид=0"
+        hyb_rule = "3 балла без отклонений, 0 при превышении порога"
 
         def _hyb_tooltip(idx_name: str) -> str:
             return (
-                f"Проверка признаков помеси по {idx_name} (методика «Порода по крыльям» v.2.5){hyb_mode_note}:\n"
+                f"Проверка отклонений по {idx_name} (методика «Порода по крыльям» v.2.5){hyb_mode_note}:\n"
                 "1-й ранг = крылья чуть вышли за границу на 1-3 шага;\n"
-                "2-й ранг = сильный вылет далеко за границу, явная примесь.\n\n"
+                "2-й ранг = выход более чем на 3 шага. Проверьте разметку.\n\n"
                 "Как ставятся баллы:\n"
-                "• Отсутствует (3 б.): 1-й ранг = 0% и 2-й ранг = 0%\n"
-                "• Несущественная (2 б.): 1-й ранг <= 7.5% и 2-й ранг <= 1%\n"
-                "• Допустимая (1 б.): 1-й ранг <= 15% и 2-й ранг <= 2%\n"
-                "• ГИБРИД (0 б.): вылетов больше нормы (1-й ранг > 15% или 2-й ранг > 2%)."
+                "• Нет отклонений (3 б.): 1-й ранг = 0% и 2-й ранг = 0%\n"
+                "• Незначительные (2 б.): 1-й ранг <= 7.5% и 2-й ранг <= 1%\n"
+                "• В допуске (1 б.): 1-й ранг <= 15% и 2-й ранг <= 2%\n"
+                "• Порог превышен (0 б.) (1-й ранг > 15% или 2-й ранг > 2%)."
             )
 
         self._add_subrow(
@@ -1857,8 +1870,8 @@ class AnalysisWidget(QWidget):
         total_tooltip = (
             f"Итоговый балл = штраф ({res.penalty_not_id}) + порода ({res.breed_score}) + "
             f"однородность CI ({res.ci_score}) + однородность HI ({res.hi_score}) + "
-            f"чистота CI ({res.ci_hyb_score}) + чистота DsA ({res.dsa_hyb_score}) + "
-            f"чистота HI ({res.hi_hyb_score}) = {res.total_score} из {max_score}."
+            f"отклонения CI ({res.ci_hyb_score}) + отклонения DsA ({res.dsa_hyb_score}) + "
+            f"отклонения HI ({res.hi_hyb_score}) = {res.total_score} из {max_score}."
         )
         row = self._add_row(
             9,
@@ -2313,6 +2326,9 @@ class AnalysisWidget(QWidget):
                 if item:
                     write_cell(ws2, row + 2, col + 1, item.text(), metric=col < 5)
 
+        if self.last_result is not None:
+            from .sample_excel import add_reference_sheet
+            add_reference_sheet(wb, self.last_result)
         target = Path(path)
         fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=target.name, suffix='.xlsx')
         os.close(fd)

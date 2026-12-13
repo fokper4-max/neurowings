@@ -219,22 +219,22 @@ class TestBeeBookExports(SandboxTest):
                  'queen_number': str(i), 'comb_age': 'dark'}
                 for i, name in enumerate(('Улей/28', 'Улей:28', 'Улей/28'), 1)]
 
-    def test_pie_overlap_preserves_total_weight_and_renders_png(self):
+    def test_breed_overlap_preserves_each_count_and_renders_png(self):
         widget = GraphsWidget()
         self.addCleanup(widget.close)
         active = ['Carnica', 'Ligustica', 'Carpatica']
         found, _ = identify_breed(2.25, 1.0, 0.95)
         self.assertGreaterEqual(len(set(active) & set(found)), 2)
-        observed = []
-        original_pie = Axes.pie
+        labels = []
+        original_text = Axes.text
 
-        def capture(ax, values, *args, **kwargs):
-            observed.append(list(values))
-            return original_pie(ax, values, *args, **kwargs)
+        def capture(ax, x, y, value, *args, **kwargs):
+            labels.append(value)
+            return original_text(ax, x, y, value, *args, **kwargs)
 
         # Меняем только набор активных пород; расчёт и рендер остаются настоящими.
         with patch('neurowings.ui.graphs_widget.get_active_primary_breeds', return_value=active), \
-                patch.object(Axes, 'pie', capture):
+                patch.object(Axes, 'text', capture):
             png = widget._render_poroda_pchel_pies(
                 [2.25] * 8 + [8.0] * 2, [1.0] * 10, [0.95] * 10,
                 None, dpi=72, apply_to_widget=False)
@@ -242,16 +242,11 @@ class TestBeeBookExports(SandboxTest):
         with Image.open(io.BytesIO(png)) as image:
             image.load()
             self.assertGreater(image.width, 100)
-        self.assertEqual(len(observed), 2)
-        # Axes получает проценты; переводим их обратно в число крыльев.
-        weights = [value * 10 / 100 for value in observed[0]]
-        self.assertAlmostEqual(sum(weights), 10.0, places=7)
+        # Восемь крыльев подходят сразу нескольким эталонам. Каждое учитывается целиком.
         hits = len(set(active) & set(found))
-        self.assertEqual(len(weights), hits + 1)
-        self.assertAlmostEqual(weights[-1], 2.0)
-        for weight in weights[:-1]:
-            self.assertAlmostEqual(weight, 8 / hits)
-        self.assertAlmostEqual(sum(observed[1]), 100.0, places=2)
+        self.assertEqual(labels.count("8 из 10"), hits)
+        self.assertEqual(labels.count("80,0%"), hits)
+        self.assertIn("Вне этих эталонов: 2 из 10.", labels)
 
     def test_passport_two_pages_and_apiary_book_five_pages(self):
         families = self.families()[:2]

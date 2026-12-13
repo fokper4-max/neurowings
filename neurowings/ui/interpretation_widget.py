@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..core.sample_stats import OVERLAP_NOTE, SAMPLING_NOTE, sample_match
 from ..core.ai_interpreter import (
     DEFAULT_AI_BASE_URL,
     DEFAULT_AI_FALLBACK_MODEL,
@@ -1177,8 +1178,8 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 
     def _render_worker_result(self, res):
         eval_breed_ru = format_breed_ru(res.eval_breed) if res.eval_breed else (
-            f"Помесь / Бакфаст (ближайший профиль: {format_breed_ru(res.closest_breed, short=True)})"
-            if res.closest_breed else "Помесь / Бакфаст (вне стандарта)"
+            f"Вне эталонов (ближайший профиль: {format_breed_ru(res.closest_breed, short=True)})"
+            if res.closest_breed else "Вне эталонов"
         )
 
         ci_txt, ci_state = self._evaluate_index_for_breed(res.ci.mean, res.eval_breed, "CI")
@@ -1200,7 +1201,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         )
 
         in_cnt = len(res.wings_in_eval_breed)
-        in_pct = 100.0 * in_cnt / res.assessment_count if res.assessment_count else 0.0
+
         out_wings = res.wings_out_of_eval_breed
         if out_wings:
             out_str = ", ".join(f"№{n}" for n in out_wings[:15])
@@ -1220,7 +1221,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         for b_key, cnt in sorted(res.breed_counts.items(), key=lambda kv: -kv[1]):
             if cnt > 0:
                 other_breeds_list.append(
-                    f"{format_breed_ru(b_key, short=True)}: <b>{cnt}</b> кр."
+                    f"{html.escape(format_breed_ru(b_key, short=True))}: <b>{cnt}</b> кр."
                 )
         breeds_breakdown_html = (
             ", ".join(other_breeds_list)
@@ -1301,6 +1302,21 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             else ""
         )
 
+        match = sample_match(res)
+        match_html = "<li>Для сравнения выберите эталон и проверьте наличие полных промеров.</li>"
+        if match:
+            match_html = (
+                f"<li><b>В эталоне по трём промерам</b> {match.matched} из {match.n} ({match.pct:.1f}%).</li>"
+                f"<li><b>Интервал Уилсона 95%</b> {match.low:.1f}-{match.high:.1f}%. {SAMPLING_NOTE}</li>"
+                f"<li><b>Перекрытие диапазонов</b> {match.overlap:.1f}%{parts_txt} "
+                f"({res.breed_score:+d} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''}). "
+                f"{OVERLAP_NOTE}</li>"
+            )
+            scope = "с допуском режима" if self.mating_mode == "free_mated" else "по эталону"
+            if self.mating_mode == "free_mated":
+                match_html += f"<li>С допуском режима подходят {in_cnt} из {match.n}.</li>"
+            match_html += f"<li>Крылья с отклонениями {scope} - {out_str}</li>"
+
         self._base_html = f"""
 <table width="100%" cellspacing="0" cellpadding="0" style="background-color:{bg_hex}; border:2px solid {border_hex}; margin-bottom:10px;">
   <tr><td style="padding:10px 12px;">
@@ -1314,18 +1330,16 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 <h4>📋 Насколько семья попадает в стандарт породы:</h4>
 <ul>
   <li><b>Проверено крыльев в расчёте:</b> {res.assessment_count}{disabled_note}</li>
-  <li><b>В стандарте породы ({html.escape(format_breed_ru(res.eval_breed, short=True))}):</b> {in_cnt} из {res.assessment_count} ({in_pct:.1f}%)</li>
-  <li><b>Крылья с отклонением от стандарта:</b> {out_str}</li>
-  <li><b>На какие породы похожи крылья пробы:</b> {breeds_breakdown_html}</li>
-  <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}%{parts_txt} ({res.breed_score:+d} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''})</li>
+  {match_html}
+  <li><b>Совпадения по эталонам</b> {breeds_breakdown_html}. Крыло может подходить нескольким эталонам.</li>
 {tergite_row_html}</ul>
 
 <h4>🔬 Разбор трёх главных промеров крыла:</h4>
 <ul>
-  <li><b>Кубитальный индекс (CI, соотношение двух отрезков жилки):</b> <b>{res.ci.mean:.3f} ± {res.ci.sem:.3f}</b> ({res.alpatov_pct:.1f}% по Алпатову, разброс {res.ci.cv:.1f}%) - {icon(ci_state)} {ci_txt} <i>(ровность семьи: +{res.ci_score}, чистота без примесей: +{res.ci_hyb_score})</i></li>
-  <li><b>Дискоидальное смещение (DsA, угол сдвига жилки):</b> <b>{res.dsa.mean:+.2f}° ± {res.dsa.sem:.2f}°</b> - {icon(dsa_state)} {dsa_txt} <i>(чистота без примесей: +{res.dsa_hyb_score})</i><br>
+  <li><b>Кубитальный индекс (CI, соотношение двух отрезков жилки):</b> <b>{res.ci.mean:.3f} ± {res.ci.sem:.3f}</b> ({res.alpatov_pct:.1f}% по Алпатову, разброс {res.ci.cv:.1f}%) - {icon(ci_state)} {ci_txt} <i>(ровность семьи: +{res.ci_score}, балл за отклонения: +{res.ci_hyb_score})</i></li>
+  <li><b>Дискоидальное смещение (DsA, угол сдвига жилки):</b> <b>{res.dsa.mean:+.2f}° ± {res.dsa.sem:.2f}°</b> - {icon(dsa_state)} {dsa_txt} <i>(балл за отклонения: +{res.dsa_hyb_score})</i><br>
       <span style="color:#444444;">Сдвиг жилки: {rutt_html}</span></li>
-  <li><b>Гантельный индекс (HI, форма ячейки крыла):</b> <b>{res.hi.mean:.3f} ± {res.hi.sem:.3f}</b> (разброс {res.hi.cv:.1f}%) - {icon(hi_state)} {hi_txt} <i>(ровность семьи: +{res.hi_score}, чистота без примесей: +{res.hi_hyb_score})</i></li>
+  <li><b>Гантельный индекс (HI, форма ячейки крыла):</b> <b>{res.hi.mean:.3f} ± {res.hi.sem:.3f}</b> (разброс {res.hi.cv:.1f}%) - {icon(hi_state)} {hi_txt} <i>(ровность семьи: +{res.hi_score}, балл за отклонения: +{res.hi_hyb_score})</i></li>
 </ul>
 """
 

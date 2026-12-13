@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 NeuroWings - Виджет графиков (2D-карта породности + 4 варианта визуала графиков CI, DsA, HI,
-включая точный вид 1:1 как в Excel «Порода по крыльям» v.2.5,
-стиль программы «Порода пчел» с круговыми диаграммами и экспорт видимых графиков в PNG 200 DPI).
+включая графики по методике Excel «Порода по крыльям» v.2.5,
+стиль программы «Порода пчел» со сравнением эталонов и экспорт видимых графиков в PNG 200 DPI).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from PyQt5.QtCore import QSignalBlocker, Qt, pyqtSignal
 from PyQt5.QtGui import QPixmap
 
 from ..core.constants import (
-    BREEDS, CLASSIC_BREEDS, BREED_NAMES_RU, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
+    BREEDS, BREED_NAMES_RU, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
 )
 from ..core.breed_standards import get_active_primary_breeds
 from ..core.calculations import (
@@ -61,15 +61,6 @@ KARTASHOV_BREED_COLORS = {
     "Carnica":   "#008000",   # Зелёный
     "Carpatica": "#008000",   # Зелёный (для регионального экотипа)
     "Macedonica": "#0ca678",
-}
-
-# Яркая различимая палитра для круговых диаграмм в стиле «Порода пчел»
-PIE_BREED_COLORS = {
-    "Mellifera": "#1971c2",   # Синий (Среднерусская)
-    "Caucasica": "#d9480f",   # Терракотово-оранжевый (Кавказская)
-    "Ligustica": "#fab005",   # Насыщенный жёлтый (Итальянская)
-    "Carnica":   "#2b8a3e",   # Сочный зелёный (Карника)
-    "Other":     "#868e96",   # Нейтральный серый (Вне стандарта / помесь)
 }
 
 # Шкалы классов CI (1..26), DsA (6..35) и HI (6..37)
@@ -119,7 +110,7 @@ class ScalableGraphLabel(QLabel):
 
 
 class GraphsWidget(QWidget):
-    """Виджет с 2D-картой породности семьи, 4 стилями графиков CI/DsA/HI, круговыми и PNG-экспортом."""
+    """Виджет с 2D-картой породности семьи, 4 стилями графиков CI/DsA/HI, сравнением эталонов и PNG-экспортом."""
 
     wing_clicked = pyqtSignal(int)
 
@@ -169,7 +160,7 @@ class GraphsWidget(QWidget):
             "📊 Классические гистограммы",
             "📉 Гистограммы с плавной линией",
             "📊 Как в Excel «Порода по крыльям» v.2.5",
-            "🥧 Как в программе «Порода пчел»",
+            "📈 Как в программе «Порода пчел»",
         ])
         self.combo_chart_style.setCurrentIndex(2)
         self.combo_chart_style.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -180,10 +171,10 @@ class GraphsWidget(QWidget):
             "Выберите вариант отображения графиков:\n"
             "1) Классические столбчатые гистограммы\n"
             "2) Столбики + плавная линия распределения\n"
-            "3) Точный вид как в Excel-программе «Порода по крыльям» v.2.5 "
+            "3) Графики по методике Excel-программы «Порода по крыльям» v.2.5 "
             "(матрица 2x2 + частотные графики по классам с зелёными и красными границами)\n"
             "4) Стиль программы «Порода пчел»: 3 линейных графика по классам "
-            "и 2 круговые диаграммы породного состава"
+            "и сравнение доли крыльев с перекрытием диапазонов по каждому эталону"
         )
         self.combo_chart_style.currentIndexChanged.connect(self._on_chart_options_changed)
         row1.addWidget(self.combo_chart_style, 3)
@@ -277,7 +268,7 @@ class GraphsWidget(QWidget):
         layout.addWidget(self.graph_hi)
 
         self.graph_pies = ScalableGraphLabel(
-            "ПОРОДНЫЙ СОСТАВ (КРУГОВЫЕ ДИАГРАММЫ)\n\nДанные не загружены",
+            "СРАВНЕНИЕ С ЭТАЛОНАМИ\n\nДанные не загружены",
             min_height=420,
         )
         self.graph_pies.setAlignment(Qt.AlignCenter)
@@ -358,12 +349,19 @@ class GraphsWidget(QWidget):
 
     def schedule_update(self, ci_values, dsa_values, hi_values, wing_numbers=None, force: bool = False):
         """Отложенное (ленивое) обновление графиков: рендерит сразу только если вкладка открыта или force=True."""
-        data = (
-            list(ci_values or []),
-            list(dsa_values or []),
-            list(hi_values or []),
-            list(wing_numbers) if wing_numbers else None,
-        )
+        # Вся строка относится к одному крылу. Нельзя удалять пропуски в столбцах по отдельности.
+        ci, dsa, hi = [], [], []
+        numbers = list(wing_numbers) if wing_numbers is not None else []
+        selected = [] if numbers else None
+        for i, row in enumerate(zip(ci_values or [], dsa_values or [], hi_values or [])):
+            if not all(v is not None and math.isfinite(v) for v in row) or row[0] <= 0 or row[2] <= 0:
+                continue
+            ci.append(row[0])
+            dsa.append(row[1])
+            hi.append(row[2])
+            if selected is not None:
+                selected.append(numbers[i] if i < len(numbers) else i + 1)
+        data = ci, dsa, hi, selected
         if data != self._pending_data:
             self._pending_data = data
             self._invalidate_graph_cache()
@@ -464,7 +462,7 @@ class GraphsWidget(QWidget):
             alpha=0.14,
             linewidth=2.0,
             linestyle="--",
-            label="Область семьи (95% крыльев)",
+            label="Эллипс разброса промеров",
             zorder=4,
         )
         ax.add_patch(ell)
@@ -479,7 +477,7 @@ class GraphsWidget(QWidget):
     ) -> Optional[bytes]:
         """
         Отрисовать сводную матрицу 2x2 (Графики 1, 2, 3, 4 с листа «Графики»)
-        1:1 как в Excel-программе «Порода по крыльям» v.2.5.
+        По методике «Порода по крыльям» v.2.5 с независимыми долями по эталонам.
         """
         import numpy as np
 
@@ -501,83 +499,9 @@ class GraphsWidget(QWidget):
             fontsize=14.0, color='#1a1a1a', fontweight='bold', y=0.97
         )
 
-        # --- График 1 (0, 0): 1. Фактическое и прогнозное распределение пчел по породам ---
-        ax_g1.set_facecolor('#ffffff')
         active_primary = get_active_primary_breeds()
-        actual_counts: Dict[str, float] = {b: 0.0 for b in active_primary}
-        other_count = 0
-        for i in range(n_pts):
-            found, _ = identify_breed(float(ci_arr[i]), float(dsa_arr[i]), float(hi_arr[i]))
-            classic_hits = [b for b in active_primary if b in found]
-            if classic_hits:
-                weight = 1.0 / len(classic_hits)
-                for b in classic_hits:
-                    actual_counts[b] += weight
-            else:
-                other_count += 1
-
-        actual_shares = {b: 100.0 * actual_counts[b] / float(n_pts) for b in active_primary}
-
-        probs_raw = {
-            b: calculate_breed_probability(list(ci_arr), list(dsa_arr), list(hi_arr), b)
-            for b in active_primary
-        }
-        sum_probs = sum(probs_raw.values())
-        if sum_probs > 1e-9:
-            pred_shares = {b: 100.0 * probs_raw[b] / sum_probs for b in active_primary}
-        else:
-            pred_shares = dict(actual_shares)
-
-        x_bars = [0, 1]
-        bottom_act = 0.0
-        bottom_pred = 0.0
-        for b in active_primary:
-            val_act = actual_shares[b]
-            val_pred = pred_shares[b]
-            b_col = KARTASHOV_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, '#6c757d'))
-            b_label = f"{BREED_SHORT_NAMES_RU.get(b, b)}\n({b})"
-            ax_g1.bar(
-                0, val_act, bottom=bottom_act, width=0.42,
-                color=b_col, edgecolor='#000000', linewidth=0.9, label=b_label, zorder=3
-            )
-            ax_g1.bar(
-                1, val_pred, bottom=bottom_pred, width=0.42,
-                color=b_col, edgecolor='#000000', linewidth=0.9, zorder=3
-            )
-            if val_act >= 7.0:
-                txt_col = '#000000' if b == 'Ligustica' else '#ffffff'
-                ax_g1.text(
-                    0, bottom_act + val_act * 0.5, f"{val_act:.0f}%",
-                    ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5
-                )
-            if val_pred >= 7.0:
-                txt_col = '#000000' if b == 'Ligustica' else '#ffffff'
-                ax_g1.text(
-                    1, bottom_pred + val_pred * 0.5, f"{val_pred:.0f}%",
-                    ha='center', va='center', fontsize=8.5, fontweight='bold', color=txt_col, zorder=5
-                )
-            bottom_act += val_act
-            bottom_pred += val_pred
-
-        if other_count:
-            ax_g1.bar(
-                0, 100.0 * other_count / float(n_pts), bottom=bottom_act, width=0.42,
-                color=PIE_BREED_COLORS['Other'], edgecolor='#000000', linewidth=0.9,
-                label='Вне стандарта / помесь', zorder=3,
-            )
-
-        ax_g1.set_title("1. Фактическое и прогнозное распределение пчел по породам", fontsize=10.5, fontweight='bold')
-        ax_g1.set_xticks(x_bars)
-        ax_g1.set_xticklabels(["Исследованная\nпроба пчел", "Прогноз\nпо всей семье"], fontsize=9.0, fontweight='bold')
-        ax_g1.set_ylim(0, 100)
-        ax_g1.set_yticks(range(0, 101, 10))
-        ax_g1.set_yticklabels([f"{y}%" for y in range(0, 101, 10)], fontsize=8.5)
-        ax_g1.grid(True, axis='y', color='#888888', linestyle='-', linewidth=0.6, alpha=0.6, zorder=0)
-        ax_g1.legend(
-            fontsize=7.6, loc='center left', bbox_to_anchor=(1.015, 0.5),
-            frameon=True, facecolor='#ffffff', edgecolor='#888888', framealpha=0.92,
-            labelspacing=0.6, handlelength=1.4, borderpad=0.4
-        )
+        fig.subplots_adjust(left=0.06, right=0.98, top=0.90, bottom=0.09, hspace=0.35, wspace=0.36)
+        self._draw_breed_comparison(ax_g1, ci_arr, dsa_arr, hi_arr, active_primary, compact=True)
 
         # Статистика семьи (МО ± 1.96 * СКО) для красного прямоугольника
         ci_mean = float(np.mean(ci_arr))
@@ -610,13 +534,13 @@ class GraphsWidget(QWidget):
                 )
                 ax.add_patch(rect_b)
 
-            # Сплошной красный прямоугольник доверительного интервала семьи (МО ± 1.96*СКО)
+            # Сплошной красный прямоугольник расчётного диапазона (МО ± 1.96*СКО)
             fx0, fx1 = fam_bounds[x_key]
             fy0, fy1 = fam_bounds[y_key]
             rect_fam = Rectangle(
                 (fx0, fy0), max(1e-4, fx1 - fx0), max(1e-4, fy1 - fy0),
                 facecolor='none', edgecolor='#FF0000',
-                linestyle='-', linewidth=2.2, label='Интервал семьи (95%)', zorder=5
+                linestyle='-', linewidth=2.2, label='Диапазон пробы (±1,96 СКО)', zorder=5
             )
             ax.add_patch(rect_fam)
 
@@ -673,7 +597,6 @@ class GraphsWidget(QWidget):
             borderpad=0.4,
         )
 
-        fig.subplots_adjust(left=0.06, right=0.98, top=0.90, bottom=0.09, hspace=0.35, wspace=0.36)
         png_bytes = self._encode_figure(fig, dpi, padding=0.22)
 
         if apply_to_widget:
@@ -728,7 +651,7 @@ class GraphsWidget(QWidget):
 
         fig.patch.set_facecolor('#ffffff')
         fig.suptitle(
-            "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (ГРАНИЦЫ ПОРОД И ОБЛАСТЬ 95% КРЫЛЬЕВ)",
+            "2D-КАРТА ПОРОДНОСТИ СЕМЬИ (ГРАНИЦЫ ПОРОД И РАЗБРОС ПРОМЕРОВ)",
             fontsize=15, color='#222222', fontweight='bold', y=0.97
         )
 
@@ -1282,6 +1205,60 @@ class GraphsWidget(QWidget):
             self._apply_png_to_label(label_widget, png_bytes)
         return png_bytes
 
+    @staticmethod
+    def _draw_breed_comparison(ax, ci, dsa, hi, breeds, *, compact=False):
+        """Одно крыло учитывается целиком в каждом подходящем эталоне."""
+        n = len(ci)
+        counts = dict.fromkeys(breeds, 0)
+        outside = 0
+        for row in zip(ci, dsa, hi):
+            found, _ = identify_breed(*row)
+            hits = counts.keys() & found
+            if not hits:
+                outside += 1
+            for key in hits:
+                counts[key] += 1
+
+        actual = [100.0 * counts[key] / n for key in breeds]
+        overlap = [100.0 * calculate_breed_probability(ci, dsa, hi, key) for key in breeds]
+        rows = range(len(breeds))
+        size = 8.5 if compact else 12
+        if len(breeds) > 7 and compact:
+            size = max(6.0, 60.0 / len(breeds))
+
+        # Две независимые шкалы 0..100. Круговая диаграмма превратила бы доли в части целого.
+        ax.set_axis_off()
+        ax.set_xlim(-205, 365)
+        ax.set_ylim(len(breeds) + .55, -1.25)
+        ax.set_title("1. Сравнение с эталонами" if compact else "Сравнение с эталонами по трём промерам",
+                     fontsize=10.5 if compact else 15, fontweight="bold", pad=8)
+        for x, heading, align in ((-200, "Эталон", "left"), (-16, "Крылья", "right")):
+            ax.text(x, -.74, heading, ha=align, va="center", fontsize=size, color="#475569")
+        for i, key in enumerate(breeds):
+            name = (BREED_SHORT_NAMES_RU if compact else BREED_NAMES_RU).get(key, key)
+            label = ax.text(-200, i, name, va="center", fontsize=size, color="#172b42", parse_math=False)
+            number = ax.text(-16, i, f"{counts[key]} из {n}", ha="right", va="center", fontsize=size)
+            # У длинных названий оставляем оба края, включая номер линии.
+            limit = number.get_window_extent().x0 - ax.figure.dpi * .04
+            keep = len(name)
+            while keep > 2 and label.get_window_extent().x1 > limit:
+                keep = int(keep * .8)
+                label.set_text(name[:keep - keep // 3] + "…" + name[len(name) - keep // 3:])
+        for start, label, values, color in (
+            (0, "Доля в пробе", actual, "#1769a4"),
+            (190, "Перекрытие", overlap, "#087d67"),
+        ):
+            ax.text(start, -.74, label, va="center", fontsize=size, fontweight="bold", color=color)
+            ax.barh(rows, [100] * len(breeds), left=start, height=.33, color="#e9eef3")
+            ax.barh(rows, values, left=start, height=.33, color=color, label=label)
+            for i, pct in enumerate(values):
+                ax.text(start + 170, i, f"{pct:.1f}%".replace(".", ","), ha="right", va="center",
+                        fontsize=size, fontweight="bold", color=color)
+        ax.text(-200, len(breeds) - .13, f"Вне этих эталонов: {outside} из {n}.",
+                fontsize=size, va="center", color="#334155")
+        ax.text(-200, len(breeds) + .32, "Одно крыло может подходить сразу нескольким эталонам.",
+                fontsize=size, va="center", color="#475569")
+
     def _render_poroda_pchel_pies(
         self,
         ci_values: List[float],
@@ -1291,140 +1268,19 @@ class GraphsWidget(QWidget):
         dpi: Optional[int] = None,
         apply_to_widget: bool = True,
     ) -> Optional[bytes]:
-        """
-        Отрисовать 2 круговые диаграммы породного состава как в программе «Порода пчел»:
-        - Слева: «Породный состав исследованного образца» (фактический % по классическим породам + вне стандарта)
-        - Справа: «Породный состав семьи по вероятностной оценке» (calculate_breed_probability, нормированный к 100%)
-        """
-        n_pts = min(len(ci_values), len(dsa_values), len(hi_values))
-        if n_pts == 0:
+        """Сравнение доли крыльев и перекрытия диапазонов в стиле «Порода пчел»."""
+        n = min(len(ci_values), len(dsa_values), len(hi_values))
+        if not n:
             if apply_to_widget and label_widget is not None:
-                label_widget.setText("ПОРОДНЫЙ СОСТАВ (КРУГОВЫЕ ДИАГРАММЫ)\n\nДанные не загружены")
+                label_widget.setText("СРАВНЕНИЕ С ЭТАЛОНАМИ\n\nДанные не загружены")
             return None
 
-        ci_list = [float(v) for v in ci_values[:n_pts]]
-        dsa_list = [float(v) for v in dsa_values[:n_pts]]
-        hi_list = [float(v) for v in hi_values[:n_pts]]
-        render_dpi = int(dpi) if dpi is not None else DEFAULT_UI_DPI
-
-        # 1. Фактический состав образца по основным породам + «Вне стандарта / помесь»
-        active_primary = get_active_primary_breeds()
-        actual_counts: Dict[str, float] = {b: 0.0 for b in active_primary}
-        other_count = 0
-        for i in range(n_pts):
-            found, _ = identify_breed(ci_list[i], dsa_list[i], hi_list[i])
-            classic_hits = [b for b in active_primary if b in found]
-            if classic_hits:
-                weight = 1.0 / len(classic_hits)
-                for b in classic_hits:
-                    actual_counts[b] += weight
-            else:
-                other_count += 1
-
-        total_actual = float(n_pts)
-        left_entries: List[Tuple[str, str, float, str]] = []
-        if total_actual > 0:
-            for b in active_primary:
-                pct = 100.0 * actual_counts[b] / total_actual
-                if pct > 0.01:
-                    left_entries.append((
-                        b,
-                        BREED_NAMES_RU.get(b, b),
-                        pct,
-                        PIE_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, "#6c757d")),
-                    ))
-            if other_count > 0:
-                pct_other = 100.0 * other_count / total_actual
-                left_entries.append((
-                    "Other",
-                    "Вне стандарта / помесь",
-                    pct_other,
-                    PIE_BREED_COLORS["Other"],
-                ))
-        if not left_entries:
-            left_entries.append(("Other", "Вне стандарта / помесь", 100.0, PIE_BREED_COLORS["Other"]))
-
-        # 2. Вероятностный состав семьи по calculate_breed_probability (нормированный к 100%, защита от нулевой суммы)
-        probs_raw: Dict[str, float] = {}
-        for b in active_primary:
-            val = calculate_breed_probability(ci_list, dsa_list, hi_list, b)
-            probs_raw[b] = float(val) if (val is not None and math.isfinite(float(val)) and float(val) > 0.0) else 0.0
-
-        sum_probs = sum(probs_raw.values())
-        right_entries: List[Tuple[str, str, float, str]] = []
-        if sum_probs > 1e-9:
-            for b in active_primary:
-                pct = 100.0 * probs_raw[b] / sum_probs
-                if pct > 0.01:
-                    right_entries.append((
-                        b,
-                        BREED_NAMES_RU.get(b, b),
-                        pct,
-                        PIE_BREED_COLORS.get(b, BREED_COLORS_HEX.get(b, "#6c757d")),
-                    ))
-        if not right_entries:
-            right_entries.append((
-                "Other",
-                "Вне стандарта / нет совпадения",
-                100.0,
-                PIE_BREED_COLORS["Other"],
-            ))
-
-        fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(13.6, 5.2), dpi=render_dpi)
-        fig.patch.set_facecolor('#ffffff')
-        fig.suptitle(
-            f"ПОРОДНЫЙ СОСТАВ СЕМЬИ (ПРОБА ИЗ {n_pts} КРЫЛЬЕВ)",
-            fontsize=13.5, fontweight='bold', color='#1a1a1a', y=0.97
-        )
-
-        def _draw_pie(ax, entries: List[Tuple[str, str, float, str]], subtitle: str):
-            ax.set_facecolor('#ffffff')
-            # Сортируем по убыванию доли, чтобы лидирующая порода всегда была первой
-            ordered = sorted(entries, key=lambda item: item[2], reverse=True)
-            keys = [e[0] for e in ordered]
-            labels = [e[1] for e in ordered]
-            values_pct = [e[2] for e in ordered]
-            colors = [e[3] for e in ordered]
-
-            explode = [0.055 if (i == 0 and len(values_pct) > 1) else 0.0 for i in range(len(values_pct))]
-
-            wedges, _texts, autotexts = ax.pie(
-                values_pct,
-                explode=explode,
-                colors=colors,
-                startangle=90,
-                counterclock=False,
-                pctdistance=0.68,
-                autopct=lambda p: f"{p:.1f}%" if p >= 7.0 else "",
-                wedgeprops=dict(edgecolor='#ffffff', linewidth=2.0),
-                textprops=dict(fontsize=9.2, fontweight='bold'),
-            )
-
-            for key, auto_txt in zip(keys, autotexts):
-                auto_txt.set_color('#1a1a1a' if key == "Ligustica" else '#ffffff')
-
-            ax.set_aspect('equal')
-            ax.set_title(subtitle, fontsize=11.0, fontweight='bold', color='#1a1a1a', pad=10)
-
-            legend_labels = [f"{lbl} - {pct:.1f}%" for lbl, pct in zip(labels, values_pct)]
-            ax.legend(
-                wedges,
-                legend_labels,
-                loc='upper center',
-                bbox_to_anchor=(0.5, -0.04),
-                ncol=1,
-                fontsize=8.9,
-                frameon=True,
-                facecolor='#f8f9fa',
-                edgecolor='#dee2e6',
-            )
-
-        _draw_pie(ax_left, left_entries, "Породный состав исследованного образца")
-        _draw_pie(ax_right, right_entries, "Прогноз по всей семье (породный состав)")
-
-        fig.subplots_adjust(left=0.04, right=0.96, top=0.84, bottom=0.25, wspace=0.18)
+        breeds = get_active_primary_breeds()
+        fig, ax = plt.subplots(figsize=(13.6, max(5.2, .65 * len(breeds) + 1.8)),
+                               dpi=int(dpi) if dpi is not None else DEFAULT_UI_DPI)
+        fig.subplots_adjust(left=.04, right=.96, top=.87, bottom=.06)
+        self._draw_breed_comparison(ax, ci_values[:n], dsa_values[:n], hi_values[:n], breeds)
         png_bytes = self._encode_figure(fig, dpi, padding=0.22)
-
         if apply_to_widget:
             self._apply_png_to_label(label_widget, png_bytes)
         return png_bytes
@@ -1546,7 +1402,7 @@ class GraphsWidget(QWidget):
         dpi: Optional[int] = None,
         apply_to_widget: bool = True,
     ) -> List[bytes]:
-        """Отрисовать графики индексов CI, DsA, HI (и круговые диаграммы в стиле 3)."""
+        """Отрисовать графики индексов CI, DsA, HI (и сравнение эталонов в стиле 3)."""
         style_idx = self.combo_chart_style.currentIndex() if hasattr(self, "combo_chart_style") else 2
         if apply_to_widget:
             self.graph_pies.setVisible(style_idx == 3)
@@ -1780,7 +1636,7 @@ class GraphsWidget(QWidget):
         )
 
     def update_graphs(self, ci_values, dsa_values, hi_values, wing_numbers=None, **kwargs):
-        """Обновить 2D-карту породности, графики индексов и круговые диаграммы по данным крыльев."""
+        """Обновить 2D-карту породности, графики индексов и сравнение эталонов."""
         self.schedule_update(ci_values, dsa_values, hi_values, wing_numbers, force=True)
 
     def _draw_pending_graphs(self):

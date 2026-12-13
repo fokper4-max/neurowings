@@ -71,10 +71,10 @@ def _complete_measurements(wing: Wing) -> bool:
 
 
 HYBRIDIZATION_LABELS = {
-    3: "отсутствует",
-    2: "несущественная",
-    1: "допустимая",
-    0: "ГИБРИД",
+    3: "нет отклонений",
+    2: "незначительные",
+    1: "в допуске",
+    0: "порог превышен",
 }
 
 
@@ -132,11 +132,11 @@ class ColonyAnalysisResult:
     hi_score: int = 0
 
     ci_hyb_score: int = 0
-    ci_hybrid: str = "ГИБРИД"
+    ci_hybrid: str = "нет данных"
     dsa_hyb_score: int = 0
-    dsa_hybrid: str = "ГИБРИД"
+    dsa_hybrid: str = "нет данных"
     hi_hyb_score: int = 0
-    hi_hybrid: str = "ГИБРИД"
+    hi_hybrid: str = "нет данных"
 
     total_score: int = 0
     max_possible_score: int = 18
@@ -266,7 +266,7 @@ def normalize_breed_score_mode(mode: Optional[str]) -> str:
 
 
 def _excel_roundup_score(id_pct: float) -> int:
-    """Баллы за вероятность соответствия породе 1:1 по формуле Excel (Анализ!D15): 5 + ROUNDUP((ROUND(P,3) - 100%)/10%, 0)."""
+    """Баллы за перекрытие диапазонов 1:1 по формуле Excel (Анализ!D15): 5 + ROUNDUP((ROUND(P,3) - 100%)/10%, 0)."""
     # В Excel Анализ!C15: ROUND(P, 3) в долях (т.е. до 0.1% в процентах)
     pct_rounded = round(float(id_pct), 1)
     diff = (pct_rounded - 100.0) / 10.0
@@ -315,43 +315,43 @@ def _build_verdict(
         return title + mode_tag, advice, "neutral"
     if identified == 0 and not (is_free and means_in_expanded_breed):
         return (
-            f"Помесь / вне стандарта чистых пород{mode_tag}",
-            "Ни одно крыло не попало в стандарт чистых пород (похоже на сильную помесь или Бакфаст). Лучше держать семью просто на мёд, а маток от неё не выводить.",
+            f"Промеры вне эталона{mode_tag}",
+            "Нет совпадений по трём промерам. Проверьте разметку и выбор эталона.",
             "bad",
         )
     if score >= 17:
         return (
-            f"Элита породы: {eval_breed_ru}{mode_tag}",
-            "Образцовая чистопородная семья (17-18 баллов). Отлично подходит как основа линии и для вывода племенных маток.",
+            f"Элита по промерам крыльев - {eval_breed_ru}{mode_tag}",
+            "Высокое сходство с эталоном (17-18 баллов). Перед отбором проверьте происхождение и хозяйственные признаки.",
             "elite",
         )
     if score >= 15:
         return (
-            f"Чистопородная семья: {eval_breed_ru}{mode_tag}",
-            "Сильная чистопородная семья (15-16 баллов). Спокойно подходит для разведения и вывода племенных маток.",
+            f"Высокая оценка по крыльям - {eval_breed_ru}{mode_tag}",
+            "15-16 баллов. Для племенного отбора дополнительно оцените происхождение и качество потомства.",
             "good",
         )
     if is_free and score >= 11 and means_in_expanded_breed:
         return (
-            f"Чистопородная свободноспаренная семья: {eval_breed_ru}{mode_tag}",
-            "Хорошая породность для свободноспаренной матки (от 11 баллов, средние промеры в допуске ±15%). Надёжная рабочая чистопородная семья для пасеки.",
+            f"Средние промеры в расширенных границах - {eval_breed_ru}{mode_tag}",
+            "В режиме свободного спаривания применён допуск 15% ширины диапазона с каждой стороны.",
             "good",
         )
     if score >= 10:
         return (
-            f"Хорошая семья ({eval_breed_ru}) - подходит для селекции{mode_tag}",
-            "Неплохая породность (10-14 баллов), но есть небольшой разброс или лёгкие следы примеси. Подойдёт для отбора и контроля трутневого фона.",
+            f"Средняя оценка по крыльям - {eval_breed_ru}{mode_tag}",
+            "10-14 баллов. Проверьте отклонения отдельных крыльев и сравните с повторной пробой.",
             "warn",
         )
     if score >= 5:
         return (
-            f"Рабочая семья на мёд ({eval_breed_ru} с примесью){mode_tag}",
-            "Заметна примесь других пород (5-9 баллов). Подходит для сбора мёда и вывода маток только «для себя», но не для племенного разведения.",
+            f"Низкая оценка по крыльям - {eval_breed_ru}{mode_tag}",
+            "5-9 баллов. Уточните эталон и повторите измерения перед отбором.",
             "warn",
         )
     return (
-        f"Сильная помесь / гибридная семья{mode_tag}",
-        "Низкий балл чистоты породы (< 5 баллов) и сильный разброс признаков. Лучше запланировать замену матки на чистопородную.",
+        f"Слабое сходство с эталоном{mode_tag}",
+        "Меньше 5 баллов. Проверьте точки и повторите отбор пчёл. По одной пробе нельзя устанавливать происхождение.",
         "bad",
     )
 
@@ -555,7 +555,7 @@ class ColonyAnalysisService:
                         breed_counts[b] += 1
         res.breed_counts = breed_counts
 
-        # Вероятность соответствия породе - по ВСЕМ валидным активным крыльям пробы (без selection bias!)
+        # Перекрытие диапазонов - по ВСЕМ валидным активным крыльям пробы (без selection bias!)
         breed_probabilities: Dict[str, float] = {}
         breed_distances: Dict[str, float] = {}
         for breed_name in BREEDS:
@@ -712,9 +712,9 @@ class ColonyAnalysisService:
             res.dsa_hyb_score = 0
             res.hi_hyb_score = 0
 
-        res.ci_hybrid = HYBRIDIZATION_LABELS.get(res.ci_hyb_score, "ГИБРИД")
-        res.dsa_hybrid = HYBRIDIZATION_LABELS.get(res.dsa_hyb_score, "ГИБРИД")
-        res.hi_hybrid = HYBRIDIZATION_LABELS.get(res.hi_hyb_score, "ГИБРИД")
+        res.ci_hybrid = HYBRIDIZATION_LABELS[res.ci_hyb_score] if res.eval_breed else "нет эталона"
+        res.dsa_hybrid = HYBRIDIZATION_LABELS[res.dsa_hyb_score] if res.eval_breed else "нет эталона"
+        res.hi_hybrid = HYBRIDIZATION_LABELS[res.hi_hyb_score] if res.eval_breed else "нет эталона"
 
         # 7. Итого баллов (сумма 7 слагаемых по «Порода по крыльям» v.2.5, максимум 18 баллов)
         res.total_score = (

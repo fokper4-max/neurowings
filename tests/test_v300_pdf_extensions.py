@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -147,6 +148,32 @@ class PassportV300PdfTests(unittest.TestCase):
         self.assertEqual((payload["sc"], payload["mx"], payload["cat"]), (0, 0, "Трутни: Нужен контроль"))
         payload = build_passport_payload(worker_result, "Улей", caste="drone")
         self.assertEqual((payload["sc"], payload["mx"], payload["cat"]), (0, 0, "Трутни: Нет данных"))
+
+    @patch.dict("os.environ", {"NEUROWINGS_PASSPORT_SIGNING_KEY": ""})
+    def test_worker_passport_qr_readback_with_difficult_mask(self):
+        import fitz
+
+        target = self.root / "Сложный QR.pdf"
+        # При такой дате стандартный рисунок v2.8.5 не распознавался даже без печати.
+        with patch.object(pdf_passport, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 14, 0, 10)
+            pdf_passport.generate_pdf_passport(
+                self.image, target, analysis_result=analyze_colony(self.image, reanalyze_wings=False),
+                **self.extensions(),
+            )
+        with fitz.open(target) as doc:
+            page = doc[0]
+            rect, = page.get_image_rects(page.get_images()[0])
+            for dpi in (400, 450, 500):
+                with self.subTest(dpi=dpi):
+                    clip = None if dpi == 450 else rect + (-4, -4, 4, 4)
+                    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, clip=clip)
+                    pixels = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+                    url, _, _ = cv2.QRCodeDetector().detectAndDecode(pixels)
+                    self.assertTrue(url.startswith("https://pchelovodam.ru/verify?t="))
+                    token, = parse_qs(urlsplit(url).query)["t"]
+                    payload = decode_passport_token(token)
+                    self.assertEqual((payload["dt"], payload["fam"]), ("2026-12-14", self.image.path.stem))
 
     def test_optional_fields_keep_two_pages_and_decodable_qr(self):
         try:
