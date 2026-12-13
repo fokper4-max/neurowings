@@ -4,8 +4,8 @@
 При просмотре исходный .tps сохраняется без изменений. Тариф Lab открывает
 импорт и экспорт 19-точечных форматов и научные расчёты CVA и Махаланобиса.
 
-HMAC требует общего секрета в окружении. Это не защита от владельца
-компьютера: для публичного распространения нужен асимметричный ключ.
+В сборку для пользователей включается только открытый ключ Ed25519.
+Старые ключи HMAC работают в локальном режиме без ключа издателя.
 Локальный счётчик не защищает от удаления или ручной правки файла.
 """
 import base64
@@ -14,11 +14,22 @@ import hmac
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Tuple
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+_LOCAL_MODE = not getattr(sys, "frozen", False)
+if not _LOCAL_MODE:
+    # Модуль формирует PyInstaller. Настройки компьютера не меняют издателя.
+    from _nw_license_issuer import PUBLIC_KEY as _ISSUER_PUBLIC_KEY
+else:
+    _ISSUER_PUBLIC_KEY = b""
 
 TIER_FREE = "free"
 TIER_PRO = "pro"
@@ -55,10 +66,10 @@ def _canonical(payload):
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _validate_payload(payload):
+def _validate_payload(payload, version=1):
     if not isinstance(payload, dict) or set(payload) != {"v", "tier", "owner", "issued", "expires", "id"}:
         raise ValueError("Неверные поля ключа")
-    if type(payload["v"]) is not int or payload["v"] != 1 or payload["tier"] not in (TIER_PRO, TIER_LAB):
+    if type(payload["v"]) is not int or payload["v"] != version or payload["tier"] not in (TIER_PRO, TIER_LAB):
         raise ValueError("Неверная версия или тариф")
     for field in ("owner", "id"):
         if not isinstance(payload[field], str) or not payload[field].strip():
@@ -89,22 +100,42 @@ def sign_license_key(payload: Dict[str, Any], secret=None) -> str:
 
 
 def verify_license_key(key: str, secret=None, today=None) -> Dict[str, Any]:
-    """Вернуть статус. Подпись покрывает префикс NWLIC1 и закодированный JSON."""
+    """Проверить версию, подпись и срок без записи на диск или запроса к сети."""
     result = {"valid": False, "active": False, "tier": TIER_FREE,
               "owner": "", "expires": None, "expired": False, "reason": "invalid_key"}
-    signing_secret = _secret(secret)
-    if not signing_secret:
-        return dict(result, reason="missing_signing_secret")
     try:
         prefix, encoded, signature = key.strip().split(".")
-        if prefix != "NWLIC1" or not re.fullmatch(r"[A-Za-z0-9_-]+", encoded) or not re.fullmatch(r"[0-9a-f]{24}", signature):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", encoded):
             return result
-        expected = hmac.new(signing_secret, (prefix + "." + encoded).encode("ascii"), hashlib.sha256).hexdigest()[:24]
-        if not hmac.compare_digest(expected, signature):
-            return dict(result, reason="invalid_signature")
+        message = (prefix + "." + encoded).encode("ascii")
+        if prefix == "NWLIC2":
+            if not _ISSUER_PUBLIC_KEY:
+                return dict(result, reason="missing_public_key")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{86}", signature):
+                return result
+            signed = base64.urlsafe_b64decode(signature + "==")
+            if base64.urlsafe_b64encode(signed).decode("ascii").rstrip("=") != signature:
+                return result
+            Ed25519PublicKey.from_public_bytes(_ISSUER_PUBLIC_KEY).verify(signed, message)
+            version = 2
+        elif prefix == "NWLIC1":
+            # В сборке с ключом издателя нельзя подменить подпись через окружение.
+            if _ISSUER_PUBLIC_KEY or not _LOCAL_MODE:
+                return dict(result, reason="legacy_key")
+            signing_secret = _secret(secret)
+            if not signing_secret:
+                return dict(result, reason="missing_signing_secret")
+            if not re.fullmatch(r"[0-9a-f]{24}", signature):
+                return result
+            expected = hmac.new(signing_secret, message, hashlib.sha256).hexdigest()[:24]
+            if not hmac.compare_digest(expected, signature):
+                return dict(result, reason="invalid_signature")
+            version = 1
+        else:
+            return result
         raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
         payload = json.loads(raw)
-        _validate_payload(payload)
+        _validate_payload(payload, version)
         if _canonical(payload) != raw:
             return result
         result.update(owner=payload["owner"], expires=payload["expires"])
@@ -114,6 +145,8 @@ def verify_license_key(key: str, secret=None, today=None) -> Dict[str, Any]:
         if payload["issued"] > current:
             return dict(result, reason="not_yet_valid")
         return dict(result, valid=True, active=True, tier=payload["tier"], reason="ok")
+    except InvalidSignature:
+        return dict(result, reason="invalid_signature")
     except (ValueError, TypeError, AttributeError, UnicodeError):
         return result
 
@@ -165,6 +198,22 @@ class LicenseManager:
             raise ValueError("Для ключа и квот нужны разные файлы")
         self.secret = secret
 
+    def activation_prefix(self):
+        if _ISSUER_PUBLIC_KEY:
+            return "NWLIC2"
+        return "NWLIC1" if _LOCAL_MODE and _secret(self.secret) else ""
+
+    @staticmethod
+    def activation_error(reason):
+        messages = {
+            "missing_public_key": "Для этого ключа нужна сборка с поддержкой активации. Обратитесь к издателю.",
+            "missing_signing_secret": "Этот ключ для локальной версии. Запросите у издателя ключ NWLIC2 и подходящую сборку.",
+            "legacy_key": "Для этой версии нужен новый ключ NWLIC2. Обратитесь к издателю за заменой.",
+            "expired": "Срок ключа закончился.",
+            "not_yet_valid": "Срок ключа ещё не начался.",
+        }
+        return messages.get(reason, "Не удалось проверить ключ. Скопируйте его целиком и попробуйте снова.")
+
     def _license_status(self, today=None):
         key = _read_json(self.license_path).get("key")
         if not key:
@@ -195,10 +244,7 @@ class LicenseManager:
         with _LOCK:
             status = verify_license_key(key, self.secret, today)
             if not status["valid"]:
-                messages = {"missing_signing_secret": "Не задан секрет проверки ключа.",
-                            "expired": "Срок ключа закончился.",
-                            "not_yet_valid": "Срок ключа ещё не начался."}
-                return False, messages.get(status["reason"], "Ключ повреждён или подпись неверна."), self.get_status(today)
+                return False, self.activation_error(status["reason"]), self.get_status(today)
             try:
                 _atomic_json(self.license_path, {"key": key.strip()})
             except OSError:

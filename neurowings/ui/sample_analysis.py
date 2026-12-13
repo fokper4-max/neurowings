@@ -49,6 +49,7 @@ def analyze_sample(data, aggregate_meta, *, caste, science_mode, target_breed, m
     if need_drone:
         res.drone_result = analyze_drone_colony(
             active, target_breed=res.eval_breed, hamuli_counts=modes["hamuli_counts"],
+            auto_reference=not target_breed or target_breed != res.eval_breed,
             extra_venation_flags=modes["extra_venation_flags"], image_dpi=kwargs["image_dpi"],
         )
     if need_science:

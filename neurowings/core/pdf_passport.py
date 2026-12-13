@@ -29,8 +29,8 @@ from .constants import (
     BREEDS, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
 )
 from .data_models import Wing, ImageData
-from .colony_analysis import MIN_FAMILY_WINGS, ColonyAnalysisResult, analyze_colony
-from .drone_analysis import DroneColonyResult, normalize_caste
+from .colony_analysis import MIN_ADVICE_WINGS, MIN_FAMILY_WINGS, ColonyAnalysisResult, analyze_colony
+from .drone_analysis import DRONE_BREED_STANDARDS, DroneColonyResult, normalize_caste
 from .multivariate import ColonyMultivariateResult
 from .passport_verify import create_passport_qr_bundle, make_qr_matrix
 
@@ -219,10 +219,13 @@ def _passport_extension_lines(drone_summary=None, multivariate_summary=None):
             probabilities = _summary_value(centroid, "posteriors_pct") or {}
             if posterior is None:
                 posterior = probabilities.get(_summary_value(centroid, "best_breed"))
-        if breed:
-            parts.append(f"Многомерная оценка: {_plain_text(breed, 60)}")
-        if posterior is not None:
-            parts.append(f"вероятность {float(posterior):.1f}%")
+        if _summary_value(centroid, "is_outlier") or _summary_value(multivariate_summary, "is_outlier"):
+            parts.append("Многомерная оценка: промеры далеко от всех эталонов. Проверьте точки.")
+        else:
+            if breed:
+                parts.append(f"Многомерная оценка: {_plain_text(breed, 60)}")
+            if posterior is not None:
+                parts.append(f"относительный вес {float(posterior):.1f}%")
         if parts:
             lines.append(" | ".join(parts))
         cva = _summary_value(multivariate_summary, "cva_summary")
@@ -312,6 +315,8 @@ def generate_pdf_passport(
             caste=caste or getattr(data, "caste", "worker"),
             science_mode=getattr(data, "science_mode", False),
         )
+    if not result.assessment_count:
+        raise ValueError("Нет пригодных крыльев для паспорта. Проверьте разметку и галочки.")
     family = _passport(data, result, sample_name, queen_number, tergite_color,
                        comb_age, apiary, notes, subtitle, caste=caste,
                        scutum_width_mm=scutum_width_mm, drone_summary=drone_summary,
@@ -325,6 +330,15 @@ _CATEGORIES = ("Элита", "Репродуктор", "Селекция", "По
 _SMALL_SAMPLE_CATEGORY = "Мало крыльев"
 
 
+def _drone_reference(result, summary):
+    label = _summary_value(summary, "reference_label")
+    if label:
+        return label
+    # В ранних версиях источник ориентира не сохранялся.
+    name = BREED_SHORT_NAMES_RU.get(result.eval_breed)
+    return f"Ориентир - {name}" if name else "Ориентир не выбран"
+
+
 def _drone_conclusion(summary):
     title = _plain_text(_summary_value(summary, "verdict_title") or "Нет данных", 100)
     notes = _summary_value(summary, "recommendations") or []
@@ -334,15 +348,20 @@ def _drone_conclusion(summary):
 def _category(result, drone=None):
     if drone is None and getattr(result, "caste", "worker") == "drone":
         drone = getattr(result, "drone_result", None)
+    count = _summary_value(drone, "valid_count")
+    count = result.assessment_count if count is None else count
+    if not count:
+        return "Нет данных"
+    if count < MIN_FAMILY_WINGS:
+        return _SMALL_SAMPLE_CATEGORY
+    if count < MIN_ADVICE_WINGS:
+        return "Предварительно"
     if drone is not None:
-        count = _summary_value(drone, "valid_count")
-        if (result.valid_count if count is None else count) < MIN_FAMILY_WINGS:
-            return _SMALL_SAMPLE_CATEGORY
+        if _summary_value(drone, "auto_reference"):
+            return "Предварительно"
         return {"fit": "Пригодна", "conditional": "Условно годна", "unfit": "Выбраковка"}.get(
             _summary_value(drone, "verdict_status"), _summary_value(drone, "verdict_title") or "Нет данных"
         )
-    if result.total < MIN_FAMILY_WINGS:
-        return _SMALL_SAMPLE_CATEGORY
     for label, threshold in zip(_CATEGORIES, (17, 15, 10, 5)):
         if result.total_score >= threshold:
             return label
@@ -371,7 +390,7 @@ def _apiary_families(entries, target_breed, breed_score_mode, mating_mode, p4_st
                                     caste=entry.get("caste") or image.caste,
                                     science_mode=getattr(image, "science_mode", False))
             result_mating_mode = mating_mode
-        if not result.total or not result.valid_count:
+        if not result.assessment_count:
             continue
         fields = {key: entry.get(key) for key in
                   ("name", "queen_number", "tergite_color", "comb_age", "apiary", "notes", "subtitle",
@@ -384,12 +403,12 @@ def _render_apiary_summary(pdf, families, title):
     from matplotlib.figure import Figure
 
     count = len(families)
-    worker_scores = [f.result.total_score for f in families if f.drone is None]
+    worker_scores = [f.result.total_score for f in families
+                     if f.drone is None and f.result.assessment_count >= MIN_FAMILY_WINGS]
     mean_text = (f"    Средний балл: {sum(worker_scores) / len(worker_scores):.1f}" if worker_scores else "")
     categories = Counter(_category(f.result, f.drone) for f in families)
-    labels = (*_CATEGORIES, _SMALL_SAMPLE_CATEGORY) if len(worker_scores) == count else categories
-    entries = [f"{label}: {categories[label]}" for label in labels]
-    per_line = len(entries) if len(worker_scores) == count else 4
+    entries = [f"{label}: {n}" for label, n in categories.items()]
+    per_line = 5
     category_text = "\n".join("   |   ".join(entries[i:i + per_line])
                               for i in range(0, len(entries), per_line))
     rows_per_page = 30
@@ -406,16 +425,19 @@ def _render_apiary_summary(pdf, families, title):
                 fontsize=8, va="top", color="#34495e")
         start = page * rows_per_page
         rows = []
-        for family in families[start:start + rows_per_page]:
+        page_families = families[start:start + rows_per_page]
+        for family in page_families:
             res = family.result
             drone = family.drone
             rows.append([_plain_text(family.name, 22), _plain_text(family.queen_number, 13) or "-",
                          _plain_text(BREED_SHORT_NAMES_RU.get(res.eval_breed, res.eval_breed_ru), 17),
-                         f"{res.breed_match_pct:.1f}", "-" if drone is not None else str(res.total_score),
+                         "-" if drone is not None else f"{res.breed_match_pct:.1f}",
+                         "-" if drone is not None else str(res.total_score),
                          _plain_text(_category(res, drone), 26)])
         height = (len(rows) + 1) * 0.025
         table = ax.table(cellText=rows,
-                         colLabels=["Семья", "№ матки", "Порода", "Совпадение, %", "Балл", "Категория"],
+                         colLabels=["Семья", "№ матки", "Ориентир" if any(f.drone for f in page_families) else "Порода",
+                                    "Совпадение, %", "Балл", "Категория"],
                          colWidths=[0.205, 0.135, 0.185, 0.16, 0.075, 0.24],
                          cellLoc="left", colLoc="left", bbox=[0, 0.835 - height, 1, height])
         table.auto_set_font_size(False)
@@ -509,7 +531,9 @@ def _render_passport_pages(pdf, family, p4_style, include_qr=True):
     date = now.strftime("%d.%m.%Y %H:%M")
     style = normalize_p4_style(p4_style)
     level = family.result.verdict_level
-    if family.drone is not None:
+    if _summary_value(family.drone, "auto_reference"):
+        level = "neutral"
+    elif family.drone is not None and family.result.assessment_count >= MIN_ADVICE_WINGS:
         level = {"fit": "good", "conditional": "warn", "unfit": "bad"}.get(
             _summary_value(family.drone_summary, "verdict_status"), "neutral"
         )
@@ -651,11 +675,15 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         verdict_y -= 0.10
 
     in_target_count = len(res.wings_in_eval_breed)
-    in_target_pct = (100.0 * in_target_count / res.total) if res.total > 0 else 0.0
+    in_target_pct = (100.0 * in_target_count / res.assessment_count) if res.assessment_count > 0 else 0.0
 
     drone = family.drone
     breed_line = f"Порода: {res.eval_breed_ru}"
-    if drone is None:
+    if res.assessment_count < MIN_ADVICE_WINGS:
+        breed_line = (f"Сравнение: {res.eval_breed_ru}" if res.eval_breed else "Промеры вне стандартов пород")
+    if drone is not None:
+        breed_line = _drone_reference(res, drone)
+    else:
         breed_line += f"  |  Балл: {res.total_score} из {res.max_possible_score}"
     badge_parts = []
     if queen_clean:
@@ -728,11 +756,16 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
     else:
         parts_txt = ""
     stats_line = (
-        f"Крыльев: {res.total} | "
+        f"Крыльев: {res.assessment_count} | "
         f"В стандартах пород: {res.identified} ({res.id_wings_pct:.1f}%) | "
         f"В породе: {in_target_count} ({in_target_pct:.1f}%)"
         f"{parts_txt}"
     )
+    drone_stats = res.drone_result or res
+    if drone is not None:
+        stats_line = f"Трутней: {res.assessment_count} | Средний кубитальный индекс: {drone_stats.ci.mean:.3f}"
+        if getattr(drone_stats, "breed_fit_pct", None) is not None:
+            stats_line += f" | Прошли индивидуальный порог: {drone_stats.breed_fit_pct:.1f}%"
     stats_fontsize = 8.2 if len(stats_line) <= 78 else (7.3 if len(stats_line) <= 104 else 6.7)
     stats_artist = ax_header.text(
         0.03, stats_y,
@@ -816,7 +849,10 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         qr_x = header_box_pos.x0 + 0.98 * header_box_pos.width - qr_w
         qr_y = header_box_pos.y1 - 0.09 * header_box_pos.height - qr_h
         ax_qr = fig.add_axes([qr_x, qr_y, qr_w, qr_h])
-        ax_qr.imshow(qr_matrix, cmap="gray", vmin=0, vmax=255, interpolation="nearest")
+        # Встраиваем сетку с одинаковым размером каждой клетки. При пересчёте
+        # через dpi листа ширина соседних клеток могла отличаться на пиксель.
+        qr_pixels = qr_matrix.repeat(8, axis=0).repeat(8, axis=1)
+        ax_qr.imshow(qr_pixels, cmap="gray", vmin=0, vmax=255, interpolation="none")
         ax_qr.set_aspect("equal")
         ax_qr.axis("off")
         fig.text(
@@ -849,7 +885,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         "Отклон.\n(СКО)",
         "Ровность семьи\n(разброс Kvar)",
         "От .. До\n(мин..макс)",
-        "Стандарт\nпороды",
+        "Ориентир" if drone is not None else "Стандарт\nпороды",
         "Баллы\n(ровн. / чист.)",
     ]
     col_widths = [0.200, 0.140, 0.086, 0.232, 0.116, 0.118, 0.108]
@@ -891,6 +927,18 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
     ]
 
     if drone is not None:
+        ci = drone_stats.ci
+        standard = DRONE_BREED_STANDARDS.get(res.eval_breed)
+        ci_range = ("%.2f .. %.2f" % standard["target"]) if standard else "-"
+        table_rows[0][1:6] = [
+            f"{ci.mean:.3f} ± {ci.sem:.3f}", f"{ci.std:.3f}", f"{ci.cv:.1f}%",
+            f"{ci.min_val:.2f} .. {ci.max_val:.2f}", ci_range,
+        ]
+        for idx, stat in enumerate((drone_stats.dsa, drone_stats.hi), 1):
+            table_rows[idx][1:6] = [
+                f"{stat.mean:.3f} ± {stat.sem:.3f}", f"{stat.std:.3f}", "Для справки",
+                f"{stat.min_val:.3f} .. {stat.max_val:.3f}", "-",
+            ] if stat.values else ["-"] * 5
         col_labels = col_labels[:-1]
         col_widths = col_widths[:-1]
         width_sum = sum(col_widths)
@@ -964,7 +1012,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
     )
 
     legend_handles = []
-    for b_key, b_ranges in BREEDS.items():
+    for b_key, b_ranges in (BREEDS.items() if drone is None else ()):
         color = BREED_COLORS_HEX.get(b_key, "#888888")
         short_ru = BREED_SHORT_NAMES_RU.get(b_key, b_key)
         dsa_lo, dsa_hi = b_ranges["DsA"]
@@ -1013,7 +1061,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             subset = [p for p in pts_data if p[4] is draw_ok]
             if not subset:
                 continue
-            pt_color = "#2b8a3e" if draw_ok else "#e03131"
+            pt_color = "#1864ab" if drone is not None else ("#2b8a3e" if draw_ok else "#e03131")
             z_pts = 5.0 if draw_ok else 5.5
             ax_2d_dsa.scatter(
                 [p[2] for p in subset],
@@ -1052,7 +1100,7 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
         )
 
         # Компактные подписи номеров проблемных крыльев (выбросов) с чередованием смещения против слипания
-        outliers = sorted([p for p in pts_data if not p[4]], key=lambda p: (p[2], p[1]))
+        outliers = sorted([p for p in pts_data if drone is None and not p[4]], key=lambda p: (p[2], p[1]))
         offsets = [(4.0, 3.0), (4.0, -7.5), (-4.0, 3.0), (-4.0, -7.5)]
         for idx_o, (w_num, ci_v, dsa_v, hi_v, _ok) in enumerate(outliers[:10]):
             ox, oy = offsets[idx_o % len(offsets)]
@@ -1110,9 +1158,9 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
 
     # 4. ТРИ ГИСТОГРАММЫ РАСПРЕДЕЛЕНИЯ (CI, DsA, HI)
     hist_specs = [
-        (gs[3, 0], res.ci.values, "Распределение CI", "CI", "#4dabf7", "CI"),
-        (gs[3, 1], res.dsa.values, "Распределение DsA (°)", "Градусы", "#69db7c", "DsA"),
-        (gs[3, 2], res.hi.values, "Распределение HI", "HI", "#ffa94d", "HI"),
+        (gs[3, 0], drone_stats.ci.values, "Распределение CI", "CI", "#4dabf7", "CI"),
+        (gs[3, 1], drone_stats.dsa.values, "Распределение DsA (°)", "Градусы", "#69db7c", "DsA"),
+        (gs[3, 2], drone_stats.hi.values, "Распределение HI", "HI", "#ffa94d", "HI"),
     ]
     for subplot_spec, vals, h_title, xlabel, bar_color, idx_key in hist_specs:
         ax_h = fig.add_subplot(subplot_spec)
@@ -1121,7 +1169,9 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             ax_h.hist(vals, bins=bins_cnt, color=bar_color, edgecolor="#333333", alpha=0.75)
             mean_v = float(np.mean(vals))
             ax_h.axvline(mean_v, color="#d9480f", linestyle="--", linewidth=1.5, label=f"Ср.={mean_v:.2f}")
-            if res.eval_breed and res.eval_breed in BREEDS:
+            if drone is not None and idx_key == "CI" and standard:
+                ax_h.axvspan(*standard["target"], color="#2b8a3e", alpha=0.15, label="Ориентир")
+            elif drone is None and res.eval_breed and res.eval_breed in BREEDS:
                 lo, hi_b = BREEDS[res.eval_breed][idx_key]
                 ax_h.axvspan(lo, hi_b, color="#2b8a3e", alpha=0.15, label="Норма")
             ax_h.legend(fontsize=7.0, loc="upper right")
@@ -1147,6 +1197,8 @@ def _build_measurement_page(family, date_str, eff_p4_style, bg_hex, border_hex,
             ha="center", va="bottom", fontsize=6.9, color="#1e3a8a", fontweight="semibold",
         )
     scale_caption = (
+        "Для оценки семьи нужна проба от 24 крыльев. Баллы малой пробы относятся только к измеренным крыльям."
+        if res.assessment_count < MIN_ADVICE_WINGS else
         "Оценка отцовской семьи по кубитальному индексу трутней" if drone is not None else
         "Шкала «Порода по крыльям» v.2.5 (до 18): 17-18 Элита | 15-16 Репродуктор | "
         "10-14 Селекция | 5-9 На мёд | <5 Помесь"
@@ -1248,7 +1300,7 @@ def _build_plain_language_page(
 
     if caste == "drone" and drone_summary is not None:
         ax.text(.06, .95, "Оценка отцовской семьи", size=18, weight="bold", color=border_hex)
-        details = [title_str, f"Дата: {date_str}", "Каста: Трутни", f"Порода: {res.eval_breed_ru}"]
+        details = [title_str, f"Дата: {date_str}", "Каста: Трутни", _drone_reference(res, drone_summary)]
         if queen_clean:
             details.append(f"Матка №: {queen_clean}")
         if tergite_clean:
@@ -1256,7 +1308,7 @@ def _build_plain_language_page(
         if scutum_width_mm is not None:
             details.append(f"Скутум матки: {scutum_width_mm:.2f} мм")
         details.extend(family_details)
-        details.extend(("", "Промеры трутней", f"Средний кубитальный индекс: {res.ci.mean:.3f}"))
+        details.extend(("", "Промеры трутней", f"Средний кубитальный индекс: {(res.drone_result or res).ci.mean:.3f}"))
         details.extend(_passport_extension_lines(drone_summary, multivariate_summary))
         details.extend(("", "Заключение", _drone_conclusion(drone_summary)))
         lines = [textwrap.fill(item, width=75) for item in details]
@@ -1266,8 +1318,7 @@ def _build_plain_language_page(
 
     score = int(res.total_score)
     max_score = int(res.max_possible_score or 18)
-    total = int(res.total)
-    valid = int(res.valid_count)
+    total = valid = res.assessment_count
     breed_ru = res.eval_breed_ru or "Помесь / вне стандарта"
     breed_short = BREED_SHORT_NAMES_RU.get(res.eval_breed or "", breed_ru)
     in_target = len(res.wings_in_eval_breed)
@@ -1281,6 +1332,11 @@ def _build_plain_language_page(
         lead_text = (
             "Простыми словами: крыльев в расчёте пока нет. Загрузите скан крыльев в программе "
             "и проверьте, что в таблице стоят галочки напротив размеченных крыльев."
+        )
+    elif valid < MIN_ADVICE_WINGS:
+        lead_text = (
+            f"Простыми словами: {res.verdict_title}. Балл {score} из {max_score} относится только "
+            "к измеренным крыльям. Для решения о разведении нужна более полная проба."
         )
     elif res.identified == 0 and score < 5:
         lead_text = (
@@ -1321,7 +1377,7 @@ def _build_plain_language_page(
 
     # --- Блок 1: Из чего сложился балл ---
     b1_bullets: List[str] = []
-    if valid < 24:
+    if valid < MIN_ADVICE_WINGS:
         b1_bullets.append(
             f"• Проверили {_plural_ru_wings(valid)}. Результат предварительный. Ориентир для пробы - "
             "около 30 крыльев (минимум 24 по Н. И. Кривцову, 1995)."
@@ -1375,7 +1431,9 @@ def _build_plain_language_page(
             f"• Дополнительно за рамками основной породы: {_format_wing_numbers(additional_out)}."
         )
 
-    if res.ci_score == 2 and res.hi_score == 2:
+    if valid < MIN_ADVICE_WINGS:
+        b1_bullets.append("• Пока нельзя судить об однородности всей семьи по разбросу промеров.")
+    elif res.ci_score == 2 and res.hi_score == 2:
         b1_bullets.append(
             f"• Ровность пчёл-сестёр (4 из 4 б.): пчёлы в семье очень похожи друг на друга "
             f"(разброс CI {res.ci.cv:.1f}%, HI {res.hi.cv:.1f}%) - облёт прошёл дружно, без пестроты."
@@ -1493,7 +1551,7 @@ def _build_plain_language_page(
 
     # --- Блок 4: Практические советы пчеловоду ---
     action_bullets: List[str] = []
-    if valid < 24:
+    if valid < MIN_ADVICE_WINGS:
         need = _plural_ru_wings(30 - valid)
         action_bullets.append(
             f"• Доберите ещё {need} из этого улья и объедините сканы галочкой «Объединить в 1 семью». В пробе станет 30 крыльев."
@@ -1504,7 +1562,9 @@ def _build_plain_language_page(
         action_bullets.append(
             f"• Проверьте глазами {w_out_lbl} ({nums_str}): если крыло порвано, точка чуть съехала с жилки или попалась залётная пчела - поправьте точку или снимите галочку."
         )
-    if score >= 15:
+    if valid < MIN_ADVICE_WINGS:
+        action_bullets.append("• Повторите расчёт после пополнения пробы.")
+    elif score >= 15:
         action_bullets.append(
             f"• Если семья хорошо зимует, здорова, не болеет и радует медосбором - смело берите от неё личинку на вывод маток и ставьте трутневые рамки для улучшения фона пасеки."
         )

@@ -293,9 +293,11 @@ class TestBeeBookExports(SandboxTest):
         table = summary['tables'][0]
         self.assertEqual(table[(1, 0)], 'Семья 14')
         self.assertEqual(table[(1, 5)], 'Мало крыльев')
-        self.assertEqual(table[(2, 5)], 'Элита')
+        # 15 крыльев достаточно для сравнения баллов, но не для племенного вывода.
+        self.assertEqual(table[(2, 5)], 'Предварительно')
         summary_text = '\n'.join(summary['texts'])
-        self.assertIn('Элита: 1', summary_text)
+        self.assertNotIn('Элита: 1', summary_text)
+        self.assertIn('Предварительно: 1', summary_text)
         self.assertIn('Мало крыльев: 1', summary_text)
 
     def test_pdf_folder_sanitizes_collisions_without_overwriting(self):

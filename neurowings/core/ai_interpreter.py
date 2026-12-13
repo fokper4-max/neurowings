@@ -28,6 +28,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .colony_analysis import MIN_ADVICE_WINGS, MIN_FAMILY_WINGS
 from .licensing import LicenseManager
 
 try:
@@ -89,7 +90,7 @@ SYSTEM_PROMPT_COLONY = """Ты - опытный пчеловод-селекци�
 3. Три промера простыми словами: CI (пропорция ячейки крыла, обратен "% Алпатова"), DsA (угол смещения жилки: для Среднерусской стандарт допускает значения до 0.00° включительно; учитывай точный диапазон выбранной породы), HI (гантельный индекс - строгий контрольный замок примесей, порог 0.923).
 4. Пересечения пород и желтизна тергитов (поле tergite_color): если в Карнике видны Итальянка, Степная или Карпатка (и наоборот), поясни, что их стандарты крыла пересекаются до 75-88% - смотреть нужно на главный пик и окрас брюшка пчёл. Если в JSON заполнено tergite_color (желтизна тергитов), обязательно учти его в выводе: тёмное брюшко (O) подтверждает СР/Карнику/Карпатку, а жёлтые кольца (1-2R/2-3R) указывают на Итальянку, Бакфаст или южную примесь.
 5. "Ловушка одного крыла": если в пробе около 30 крыльев гибридизация стала "ГИБРИД (0 б.)" при хороших остальных цифрах, напомни, что 1 залётная пчела или съехавшая точка за красной линией (>2%) обнуляет балл - сначала перепроверить проблемные крылья.
-6. Ориентир - около 30 крыльев. Достаточно от 24 рабочих пчёл по Н. И. Кривцову, 1995. Препарировать 50 пчёл нет необходимости. При wings_valid < 24 предложи добрать ровно 30 - wings_valid крыльев из того же улья и объединить сканы. При 24-29 крыльях проба уже достаточна, добор до 30 по желанию.
+6. При wings_valid < 24 не делай выводов о пригодности семьи, не советуй выводить или менять матку. Ориентир - около 30 крыльев. Достаточно от 24 рабочих пчёл по Н. И. Кривцову, 1995. Препарировать 50 пчёл нет необходимости. При wings_valid < 24 предложи добрать ровно 30 - wings_valid крыльев из того же улья и объединить сканы. При 24-29 крыльях проба уже достаточна, добор до 30 по желанию.
 7. Промеры крыльев рабочих пчёл честно показывают пару "матка + трутни облёта" (шире и надёжнее, чем анализ ДНК по 1-3 пчёлам, где легко случайно попасть на одного удачного или неудачного трутня), но оценивают внешний экстерьер, а не хозяйственные качества. Не призывай слепо менять матку и губить хорошую зимостойкую, здоровую и медовую местную семью (с 75-90% совпадения) только ради "идеальных 100% на бумаге" - всегда советуй смотреть в комплексе на зимовку, здоровье, характер, медосбор и разнокровие. Бакфаст в шкале чистых пород выглядит как помесь - это нормально.
 
 Строгие правила:
@@ -117,11 +118,12 @@ SYSTEM_PROMPT_APIARY = """Ты - опытный пчеловод-селекци�
 
 Ориентиры (строго по цифрам из JSON):
 - Шкала «Порода по крыльям» v.2.5 до 18 баллов: 17-18 Элита (родоначальница), 15-16 Репродуктор (вывод маток), 10-14 Селекция, 5-9 Пользовательная (на мёд), <5 Не пригодна (помесь или Бакфаст).
+- Если у семьи меньше 24 пригодных крыльев, баллы только для сравнения. Не советуй выводить или заменять матку по такой пробе.
 - По 24-30 пчёлам (оптимум около 30 крыльев по методике А. Б. Карташёва и Н. И. Кривцова) оценивают семью в целом. Упоминай два пика или расслоение только если в issues этой семьи указано такое наблюдение или is_bimodal=true. Никогда не придумывай «два горба» сам. Учитывай пересечение Карники/Итальянки/Карпатки/Степной (до 75-88%) и малые пробы (менее 24 крыльев). Не советуй слепо выбраковывать крепкие зимостойкие и здоровые местные семьи с 75-90% ради "идеальных 100% на бумаге" - всегда учитывай хозяйственные качества (зимовку, здоровье, медосбор, характер) и сохранение разнокровия на пасеке.
 
 Строгие правила:
 - Только реальные названия семей и цифры из JSON, ничего не выдумывать.
-- Называй лучших для вывода маток только из top_best, кандидатов на замену только из worst_colonies. При пустом списке скажи, что таких семей нет. Пробы с менее 15 активными крыльями не оценивай как семьи и не присваивай им племенных титулов. Две группы на графике сами по себе не доказывают смешение пород.
+- Называй лучших для вывода маток только из top_best, кандидатов на замену только из worst_colonies. При пустом списке скажи, что таких семей нет. Пробы с менее 24 пригодными крыльями не оценивай как семьи и не присваивай им племенных титулов. Две группы на графике сами по себе не доказывают смешение пород.
 - Запрещены длинное и среднее тире - ставь только обычный дефис "-".
 - Не выводи рассуждения, сразу пиши итог на 200-320 слов в ровно 5 блоках:
 
@@ -693,7 +695,7 @@ def build_colony_ai_payload(
 ) -> dict:
     """Сформировать полный и точный JSON-payload морфометрии одной семьи для ИИ."""
     wings_total = _safe_int(getattr(res, "total", 0))
-    wings_valid = _safe_int(getattr(res, "valid_count", 0))
+    wings_valid = _safe_int(getattr(res, "assessment_count", getattr(res, "valid_count", 0)))
     wings_disabled = _safe_int(getattr(res, "disabled_wings_count", 0))
     not_identified = _safe_int(getattr(res, "not_identified", 0))
     not_identified_pct = round(_safe_float(getattr(res, "not_id_pct", 0.0)), 1)
@@ -843,6 +845,7 @@ def build_apiary_ai_payload(
         "commercial_5_9": 0,
         "unsuitable_lt_5": 0,
         "incomplete": 0,
+        "preliminary": 0,
     }
     collected_issues: List[str] = []
     seen_issues = set()
@@ -859,7 +862,7 @@ def build_apiary_ai_payload(
         match_pct = round(_safe_float(raw.get("match_pct", raw.get("breed_match_pct", 0.0))), 1)
         id_pct = round(_safe_float(raw.get("id_pct", raw.get("id_wings_pct", 0.0))), 1)
         wings_cnt = _safe_int(
-            raw.get("wings", raw.get("total", raw.get("wings_total", raw.get("valid_count", 0))))
+            raw.get("assessment_count", raw.get("wings", raw.get("valid_count", raw.get("total", raw.get("wings_total", 0)))))
         )
         issues = [sanitize_ai_text(str(it)) for it in (raw.get("issues") or []) if str(it).strip()]
 
@@ -871,6 +874,7 @@ def build_apiary_ai_payload(
             "match_pct": match_pct,
             "id_pct": id_pct,
             "wings": wings_cnt,
+            "preliminary": wings_cnt < MIN_ADVICE_WINGS,
             "ci": round(_safe_float(raw.get("ci", raw.get("mean_ci", 0.0))), 3),
             "dsa": round(_safe_float(raw.get("dsa", raw.get("mean_dsa", 0.0))), 2),
             "hi": round(_safe_float(raw.get("hi", raw.get("mean_hi", 0.0))), 3),
@@ -881,8 +885,10 @@ def build_apiary_ai_payload(
         }
         clean_items.append(item)
 
-        if wings_cnt < 15:
+        if wings_cnt < MIN_FAMILY_WINGS:
             suitability["incomplete"] += 1
+        elif wings_cnt < MIN_ADVICE_WINGS:
+            suitability["preliminary"] += 1
         elif score >= 17:
             suitability["elite_17_18"] += 1
         elif score >= 15:
@@ -893,7 +899,7 @@ def build_apiary_ai_payload(
             suitability["commercial_5_9"] += 1
         else:
             suitability["unsuitable_lt_5"] += 1
-        if wings_cnt >= 15:
+        if wings_cnt >= MIN_FAMILY_WINGS:
             breeds_distribution[breed_ru] = breeds_distribution.get(breed_ru, 0) + 1
 
         if issues:
@@ -923,7 +929,7 @@ def build_apiary_ai_payload(
         }
 
     sorted_desc = sorted(
-        (it for it in clean_items if it["wings"] >= 15),
+        (it for it in clean_items if it["wings"] >= MIN_FAMILY_WINGS),
         key=lambda x: (x["score"], x["match_pct"], x["id_pct"]),
         reverse=True,
     )
@@ -936,7 +942,7 @@ def build_apiary_ai_payload(
     small_samples = [
         {"name": it["name"], "wings": it["wings"]}
         for it in clean_items
-        if 0 < it["wings"] < 24
+        if it["wings"] < MIN_ADVICE_WINGS
     ]
 
     return {
@@ -1117,8 +1123,15 @@ def _extract_message_text(choice: Any) -> str:
 
 def _compact_payload_for_prompt(payload: dict, kind: str) -> dict:
     """Убрать нулевой шум перед отправкой в ИИ, чтобы флагман отвечал быстрее без потери фактов."""
-    if not isinstance(payload, dict) or kind == "apiary":
-        return payload or {}
+    if not isinstance(payload, dict):
+        return {}
+    if kind == "apiary":
+        # Численный рейтинг доступен с 15 крыльев. Для советов берём только полные пробы.
+        out = dict(payload)
+        for key in ("top_best", "worst_colonies"):
+            if key in out:
+                out[key] = [it for it in out[key] if _safe_int(it.get("wings")) >= MIN_ADVICE_WINGS]
+        return out
     # Копируем в том числе нулевые счётчики DsA и пояснение ruttner.zero_band.
     out = dict(payload)
     if isinstance(out.get("breed_counts"), dict):
@@ -1597,7 +1610,7 @@ def build_offline_human_explanation(
     tergite_color: str = "",
 ) -> str:
     """Собрать понятную офлайн-расшифровку простым разговорным русским языком (HTML без <hr>)."""
-    if res is None or _safe_int(getattr(res, "total", 0)) == 0 or _safe_int(getattr(res, "valid_count", 0)) == 0:
+    if res is None or _safe_int(getattr(res, "total", 0)) == 0 or _safe_int(getattr(res, "assessment_count", getattr(res, "valid_count", 0))) == 0:
         return (
             "<div style='background:#f8f9fa; border:1px solid #dee2e6; border-radius:6px; padding:10px;'>"
             "<p style='margin:0;'><b>Пока недостаточно данных для расшифровки.</b> "
@@ -1606,8 +1619,7 @@ def build_offline_human_explanation(
             "</div>"
         )
 
-    total = _safe_int(getattr(res, "total", 0))
-    valid = _safe_int(getattr(res, "valid_count", 0))
+    total = valid = _safe_int(getattr(res, "assessment_count", getattr(res, "valid_count", 0)))
     identified = _safe_int(getattr(res, "identified", 0))
     not_id = _safe_int(getattr(res, "not_identified", 0))
     not_id_pct = _safe_float(getattr(res, "not_id_pct", 0.0))
@@ -1682,7 +1694,12 @@ def build_offline_human_explanation(
     # -------------------------------------------------------------------------
     # Блок 1: Что получилось простыми словами
     # -------------------------------------------------------------------------
-    if identified == 0 and score < 5:
+    if valid < MIN_ADVICE_WINGS:
+        summary_lead = (
+            f"<b>Пока оценены только крылья ({score} из {max_score} баллов).</b> "
+            "Для вывода о семье и решения о разведении нужно больше измерений."
+        )
+    elif identified == 0 and score < 5:
         summary_lead = (
             f"<b>Помесь или Бакфаст ({score} из {max_score} баллов).</b> "
             "Крылья этой пробы не укладываются ни в один стандарт чистых пород. "
@@ -1734,7 +1751,7 @@ def build_offline_human_explanation(
     )
 
     small_sample_html = ""
-    if valid < 24:
+    if valid < MIN_ADVICE_WINGS:
         small_sample_html = (
             "<p style='margin:6px 0; padding:6px 8px; background:#fff9db; border-left:3px solid #f08c00;'>"
             f"<b>Важно про размер пробы:</b> в расчёте {_plural_ru(valid, 'крыло', 'крыла', 'крыльев')} "
@@ -1810,7 +1827,9 @@ def build_offline_human_explanation(
             "часть крыльев выходит за границы целевой породы."
         )
 
-    if ci_score == 2 and hi_score == 2:
+    if valid < MIN_ADVICE_WINGS:
+        score_reasons.append("Пока нельзя судить об однородности всей семьи по разбросу промеров.")
+    elif ci_score == 2 and hi_score == 2:
         score_reasons.append(
             f"<b>Однородность семьи (CI {ci_score}/2, HI {hi_score}/2):</b> "
             f"разброс между пчёлами минимальный (Kvar CI {ci_cv:.1f}%, Kvar HI {hi_cv:.1f}%) - сёстры очень похожи друг на друга."
@@ -1924,7 +1943,7 @@ def build_offline_human_explanation(
     # Блок 4: Что делать на пасеке дальше
     # -------------------------------------------------------------------------
     actions: List[str] = []
-    if valid < 24:
+    if valid < MIN_ADVICE_WINGS:
         additional = _plural_ru(30 - valid, "крыло", "крыла", "крыльев")
         actions.append(
             f"Добрать ещё {additional} из этого улья и объединить сканы галочкой "
@@ -1937,7 +1956,9 @@ def build_offline_human_explanation(
             "попало от залётной пчелы или точка съехала с перекрестия жилок - поправьте точку или снимите галочку в таблице."
         )
 
-    if score >= 15:
+    if valid < MIN_ADVICE_WINGS:
+        actions.append("Повторить расчёт после пополнения пробы.")
+    elif score >= 15:
         actions.append(
             f"Использовать эту семью ({eval_breed_short_safe}) для вывода племенных маток и закладки трутневого расплода - "
             "она улучшит породный фон всей пасеки."

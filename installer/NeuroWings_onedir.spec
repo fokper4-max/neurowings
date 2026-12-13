@@ -53,8 +53,14 @@ models_dir = resolve_models_dir()
 validate_models_dir(models_dir)
 neurowings_dir = base_dir / 'neurowings'
 
+sys.path.insert(0, SPECPATH)
+from license_build import prepare_issuer
+prepare_issuer(workpath)
+
 # Определение скрытых импортов для PyTorch и других зависимостей
 hiddenimports = [
+    '_nw_license_issuer',
+    'cryptography.hazmat.primitives.asymmetric.ed25519',
     'PyQt5.QtCore',
     'PyQt5.QtGui',
     'PyQt5.QtWidgets',
@@ -168,7 +174,7 @@ if _torch_spec and _torch_spec.submodule_search_locations:
 # Анализ основного скрипта
 a = Analysis(
     [str(base_dir / 'run.py')],
-    pathex=[str(base_dir)],
+    pathex=[workpath, str(base_dir)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

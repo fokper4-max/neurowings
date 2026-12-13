@@ -180,8 +180,24 @@ class LicenseDialog(QDialog):
         )
         self.free_features_label.setWordWrap(True)
         layout.addRow(self.free_features_label)
+        tiers = QLabel(
+            "Pro добавляет журнал пасеки и общую книгу PDF. "
+            "Lab также открывает научный анализ и сохранение файлов с 19 точками."
+        )
+        tiers.setWordWrap(True)
+        layout.addRow(tiers)
+        prefix = self.license_manager.activation_prefix()
+        self.activation_hint = QLabel(
+            f"Вставьте ключ {prefix} целиком. Интернет для активации не нужен."
+            if prefix else
+            "Эта сборка работает в режиме Free. Для активации Pro или Lab "
+            "запросите у издателя сборку с поддержкой ключей."
+        )
+        self.activation_hint.setWordWrap(True)
+        layout.addRow(self.activation_hint)
         self.key_edit = QLineEdit()
-        self.key_edit.setPlaceholderText("NWLIC1...")
+        self.key_edit.setPlaceholderText(f"{prefix}..." if prefix else "Только Free")
+        self.key_edit.setEnabled(bool(prefix))
         layout.addRow("Ключ Pro или Lab", self.key_edit)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
@@ -190,20 +206,29 @@ class LicenseDialog(QDialog):
         self.activate_button = buttons.addButton("Активировать ключ", QDialogButtonBox.ActionRole)
         self.reset_button = buttons.addButton("Сбросить на Free", QDialogButtonBox.ActionRole)
         self.close_button = buttons.addButton("Закрыть", QDialogButtonBox.RejectRole)
-        self.activate_button.setDefault(True)
+        self.activate_button.setEnabled(bool(prefix))
+        self.activate_button.setDefault(bool(prefix))
+        self.close_button.setDefault(not prefix)
         self.activate_button.clicked.connect(self._activate_key)
         self.reset_button.clicked.connect(self._reset_license)
         self.close_button.clicked.connect(self.accept)
         layout.addRow(buttons)
-        self._show_status(self.license_manager.get_status())
+        status = self.license_manager.get_status()
+        self._show_status(status)
+        if status["reason"] not in ("ok", "no_key"):
+            self.status_label.setText(self.license_manager.activation_error(status["reason"]))
 
     def _show_status(self, status):
-        self.tier_label.setText(status["tier_ru"])
+        tier = status["tier_ru"]
+        if status["active"] and status["expires"]:
+            year, month, day = status["expires"].split("-")
+            tier += f" до {day}.{month}.{year} включительно"
+        self.tier_label.setText(tier)
         self.quota_label.setText(f'{status["ai_remaining"]} из {status["ai_quota_limit"]}')
         self.reset_button.setEnabled(status.get("reason") != "no_key" or status["tier"] != TIER_FREE)
 
     def _activate_key(self):
-        key = self.key_edit.text().strip()
+        key = "".join(self.key_edit.text().split())
         if not key:
             self.status_label.setText("Вставьте лицензионный ключ.")
             self.key_edit.setFocus()

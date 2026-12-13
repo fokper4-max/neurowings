@@ -1756,7 +1756,18 @@ class Regression(unittest.TestCase):
     self.assertTrue(mock_run.called)
     run_cmd = mock_run.call_args.args[0]
     cmd_str = " ".join(str(part) for part in run_cmd)
-    self.assertIn(f'-File "{spaced_script}"', cmd_str)
+    # Временный каталог Windows может включать русское имя пользователя.
+    # Проверяем точный путь и для прямой, и для кодированной команды.
+    import base64, re
+    if re.fullmatch(r"[A-Za-z0-9 _.~/:\\-]+", str(spaced_script)):
+     self.assertIn(f'-File "{spaced_script}"', cmd_str)
+    else:
+     match = re.search(r"-EncodedCommand ([a-zA-Z0-9+/=]+)", cmd_str)
+     self.assertIsNotNone(match)
+     decoded = base64.b64decode(match.group(1), validate=True).decode("utf-16-le")
+     path_match = re.search(r"FromBase64String\('([^']+)'\)", decoded)
+     self.assertIsNotNone(path_match)
+     self.assertEqual(base64.b64decode(path_match.group(1), validate=True).decode("utf-8"), str(spaced_script))
 
  def test_temp_add_point_context_menu_and_delete(self):
   """Временные точки режима ADD (temp_add): zValue=210, удаление по индексу, отмена и приоритет _find_context_target."""
@@ -3866,7 +3877,7 @@ class Regression(unittest.TestCase):
      app.processEvents()
      self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
 
-     # 2. Кнопка 'Распознать с нуля' забывает ручной .tps и НЕ портит исходный .tps на диске!
+     # 2. Старые точки остаются до получения новых. Исходный .tps на диске не меняется.
      called_reprocess = []
      def _fake_process(paths, **kw):
       called_reprocess.append((list(paths), kw))
@@ -3874,11 +3885,17 @@ class Regression(unittest.TestCase):
       win1._reprocess_from_scratch()
       app.processEvents()
      self.assertEqual(len(called_reprocess), 1)
+     self.assertFalse(win1.current_image.ignore_external_tps)
+     self.assertEqual(len(win1.current_image.wings), 2)
+     replacement = Wing(points=win1.current_image.wings[0].points.copy())
+     win1._on_finished({str(img_p): [replacement]})
+     self.assertEqual(len(win1.current_image.wings), 1)
      self.assertTrue(win1.current_image.ignore_external_tps)
      self.assertEqual(hashlib.sha256(tps_p.read_bytes()).hexdigest(), orig_sha)
 
-     # Возврат к ручному .tps в 1 клик восстанавливает 2 крыла и снова не меняет SHA-256
-     win1._reload_from_tps()
+     # Возврат к ручному .tps после подтверждения восстанавливает 2 крыла и сохраняет SHA-256
+     with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+      win1._reload_from_tps()
      app.processEvents()
      self.assertFalse(win1.current_image.ignore_external_tps)
      self.assertEqual(len(win1.current_image.wings), 2)

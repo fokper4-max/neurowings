@@ -454,6 +454,8 @@ class ApiaryDB:
             ('honey', self.list_bonitation_history(colony_id), 'season_year', 'honey_kg')):
             by_year = {}
             for r in history:
+                if name == 'morphometry' and r.get('caste') == 'drone':
+                    continue
                 if r[field] is not None:
                     by_year.setdefault(r[year], r[field])
             vals = sorted(by_year.items())

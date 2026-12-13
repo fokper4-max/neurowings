@@ -32,10 +32,13 @@ from ..core.calculations import (
     normalize_p4_style,
 )
 from ..core.data_models import ImageData
-from ..core.drone_analysis import CASTE_DRONE, CASTE_WORKER, analyze_drone_colony, normalize_caste
+from ..core.drone_analysis import (
+    CASTE_DRONE, CASTE_WORKER, DRONE_BREED_STANDARDS, analyze_drone_colony, normalize_caste,
+)
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
+    MIN_ADVICE_WINGS, MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     ColonyAnalysisService,
 )
@@ -54,8 +57,17 @@ TRAFFIC_LIGHT_STYLES = {
 }
 
 
-def _verdict_tier_info(total_score: int, identified: int) -> dict:
+def _verdict_tier_info(total_score: int, identified: int, result=None) -> dict:
     """Определить категорию и визуальное оформление плашки итогового вердикта."""
+    if result is not None and (result.assessment_count < MIN_ADVICE_WINGS or result.drone_result is not None):
+        title = result.verdict_title
+        if 0 < result.assessment_count < MIN_FAMILY_WINGS:
+            title = "Мало крыльев. Проба пока НЕ ПРИГОДНА для оценки семьи"
+        return {
+            "level": "neutral", "status_color": "gray", "bg": "#f8f9fa",
+            "border": "#868e96", "title_fg": "#343a40", "badge_bg": "#e9ecef",
+            "badge_fg": "#343a40", "title": title,
+        }
     if identified <= 0 or total_score < 5:
         return {
             "level": "unfit",
@@ -338,8 +350,8 @@ class AnalysisWidget(QWidget):
         header = QHBoxLayout()
         title = QLabel("📊 Анализ результатов исследований")
         title.setStyleSheet("font-size: 16px; font-weight: bold; color: #2c5aa0;")
-        header.addWidget(title)
-        header.addStretch()
+        title.setWordWrap(True)
+        header.addWidget(title, 1)
 
         self.btn_pdf = QPushButton("📄 PDF-Паспорт")
         self.btn_pdf.setToolTip("Сохранить PDF-паспорт пчелосемьи")
@@ -820,7 +832,7 @@ class AnalysisWidget(QWidget):
             self.verdict_banner.setVisible(False)
             return
 
-        tier = _verdict_tier_info(res.total_score, res.identified)
+        tier = _verdict_tier_info(res.total_score, res.identified, res)
         self.verdict_banner.setStyleSheet(f"""
             QFrame#verdictBanner {{
                 background-color: {tier['bg']};
@@ -834,7 +846,9 @@ class AnalysisWidget(QWidget):
         )
 
         max_score = getattr(res, "max_possible_score", 18)
-        self.lbl_verdict_score.setText(f"Балл: {res.total_score} из {max_score}")
+        self.lbl_verdict_score.setText(
+            f"Балл: {res.total_score} из {max_score}" if res.assessment_count else "Нет оценки"
+        )
         self.lbl_verdict_score.setStyleSheet(
             f"font-size: 13px; font-weight: bold; color: {tier['badge_fg']}; "
             f"background-color: {tier['badge_bg']}; border: 1px solid {tier['border']}; "
@@ -853,6 +867,11 @@ class AnalysisWidget(QWidget):
         else:
             breed_line = "Основная порода: Помесь / Бакфаст (вне стандарта) (0.0%)"
 
+        if not res.assessment_count:
+            breed_line = "Порода не определена"
+        elif res.assessment_count < MIN_ADVICE_WINGS:
+            breed_line = (f"Промеры похожи на {res.dominant_breed_ru}" if res.dominant_breed
+                          else "Промеры вне стандартов пород")
         self.lbl_verdict_breed.setText(breed_line)
         self.lbl_verdict_breed.setStyleSheet(
             "font-size: 12px; font-weight: bold; color: #212529; background: transparent;"
@@ -868,20 +887,21 @@ class AnalysisWidget(QWidget):
 
     def _update_results_stats_footer(self, res):
         """Заполнить или скрыть компактную сводную статистику под таблицей крыльев."""
-        if res is None or getattr(res, "valid_count", 0) <= 0:
+        if res is None or res.assessment_count <= 0:
             self.results_stats_table.clearContents()
             self.results_stats_frame.setVisible(False)
             return
 
         self.lbl_results_stats_title.setText(
-            f"📐 Сводка по измеренным крыльям: N = {res.valid_count} (обычный коридор для 95% пчёл семьи)"
+            f"📐 Сводка по измеренным крыльям: N = {res.assessment_count} (обычный коридор для 95% пчёл семьи)"
         )
 
+        stats = res.drone_result or res
         rows_spec = [
-            ("Кубитальный индекс (CI)", res.ci, "ci"),
+            ("Кубитальный индекс (CI)", stats.ci, "ci"),
             ("% Алпатова", res.alpatov, "alpatov"),
-            ("Дискоидальное смещение (DsA °)", res.dsa, "dsa"),
-            ("Гантельный индекс (HI)", res.hi, "hi"),
+            ("Дискоидальное смещение (DsA °)", stats.dsa, "dsa"),
+            ("Гантельный индекс (HI)", stats.hi, "hi"),
         ]
 
         bold_font = QFont("Arial", 11, QFont.Bold)
@@ -1323,6 +1343,7 @@ class AnalysisWidget(QWidget):
             wings = [wing for wing in self.current_data.wings if not wing.template_points_pending]
             drone_result = analyze_drone_colony(
                 wings, target_breed=self.last_result.eval_breed, hamuli_counts=counts,
+                auto_reference=self.target_breed not in DRONE_BREED_STANDARDS,
                 extra_venation_flags=self.current_data.extra_venation_flags, image_dpi=self.current_data.dpi,
             )
             self.last_result.drone_result = drone_result
@@ -1336,7 +1357,9 @@ class AnalysisWidget(QWidget):
             if drone is None:
                 lines.append("Трутни. Для оценки отцовской семьи нужны промеры крыльев.")
             else:
-                lines.append(f"Трутни. {drone.verdict_title}.")
+                lines.append(f"Трутни. {drone.verdict_title}. {drone.reference_label}.")
+                if drone.valid_count < MIN_ADVICE_WINGS and drone.recommendations:
+                    lines.append(drone.recommendations[0])
                 if drone.valid_count:
                     lines.append(f"Ниже 11 класса (кубитальный индекс < 1.40): {drone.below_class_11_pct:.1f}% "
                                  f"({drone.below_class_11_count} из {drone.valid_count}).")
@@ -1361,6 +1384,8 @@ class AnalysisWidget(QWidget):
                 lines.append("Наука / НИИ. Не удалось сравнить промеры с породными эталонами.")
             elif centroid is None:
                 lines.append("Наука / НИИ. Нет пригодных крыльев для сравнения с эталонами.")
+            elif centroid.is_outlier:
+                lines.append("Наука / НИИ. Промеры сильно отличаются даже от ближайшего эталона. Проверьте точки.")
             else:
                 ranked = []
                 for rank, breed in enumerate((centroid.best_breed, centroid.second_breed), 1):
@@ -1369,8 +1394,6 @@ class AnalysisWidget(QWidget):
                                       f"{centroid.posteriors_pct[breed]:.1f}% "
                                       f"(расстояние Махаланобиса {centroid.distances[breed]:.2f})")
                 lines.append("Наука / НИИ. Вероятности по средним промерам семьи: " + ", ".join(ranked) + ".")
-                if centroid.is_outlier:
-                    lines.append("Промеры семьи сильно отличаются даже от ближайшего эталона.")
             cva = getattr(science, "cva_summary", None)
             if cva:
                 axes = []
@@ -1381,8 +1404,6 @@ class AnalysisWidget(QWidget):
                         axes.append(f"{axis} = {cva[axis]:.2f}{share}")
                 if axes:
                     lines.append("CVA: " + ", ".join(axes))
-        if self.get_caste() == CASTE_DRONE and res is not None:
-            lines.append("Баллы в таблице ниже даны для справки по шкале рабочих пчёл.")
         self.v3_science_label.setText("\n".join(lines))
         self.v3_science_label.setVisible(bool(lines))
 
@@ -1518,27 +1539,55 @@ class AnalysisWidget(QWidget):
         self._update_verdict_banner(res)
 
         # Заполняем таблицу анализа (строка 0, колонка 2 строго = число крыльев!)
-        wings_info = str(res.total)
+        wings_info = str(res.assessment_count)
+        if res.total > res.assessment_count:
+            wings_info += f" (без промеров: {res.total - res.assessment_count})"
         if res.disabled_wings_count > 0:
-            wings_info = f"{res.total} (отключено: {res.disabled_wings_count})"
+            wings_info += f" (отключено: {res.disabled_wings_count})"
         self._add_row(
             1,
             "Количество крыльев в расчёте",
             wings_info,
-            rule="Активные крылья в выборке (рек. >= 30)",
+            rule="С полными промерами (минимум 24, ориентир 30)",
             tooltip=(
-                f"Всего крыльев: {res.total_wings_all}, активных в расчёте: {res.total}, "
-                f"отключено: {res.disabled_wings_count}. Для надёжной статистики рекомендуется >= 30 крыльев."
+                f"Всего крыльев: {res.total_wings_all}, учтено: {res.assessment_count}, "
+                f"отключено: {res.disabled_wings_count}. Для оценки семьи нужно 24-30 крыльев."
             ),
         )
 
+        drone = res.drone_result
+        if not res.assessment_count:
+            self._add_row(2, "Заключение", "Нет пригодных крыльев", status_color="gray")
+        elif drone is not None:
+            self._add_drone_rows(drone)
+        else:
+            self._add_worker_rows(res, is_free_mated, effective_score_mode)
+
+        self._update_measurement_tables(res, wings)
+
+    def _add_drone_rows(self, drone):
+        standard = DRONE_BREED_STANDARDS.get(drone.target_breed)
+        rule = "Выберите породу" if not standard else f"Средний CI от {standard['min_mean_ci']:.2f}"
+        self._add_row(2, "Трутни. Средний кубитальный индекс (CI)", f"{drone.ci.mean:.3f}",
+                      rule=f"{rule}. {drone.reference_label}.")
+        self._add_row(3, "Ниже 11 класса (CI < 1.40)", drone.below_class_11_count,
+                      rule=f"{drone.below_class_11_pct:.1f}% измеренных крыльев")
+        if drone.breed_fit_pct is not None:
+            self._add_row(4, "Прошли индивидуальный порог", f"{drone.breed_fit_pct:.1f}%",
+                          rule=f"CI от {standard['min_wing_ci']:.2f}" if standard else "")
+        for title, stats in (("Дискоидальное смещение (DsA)", drone.dsa), ("Гантельный индекс (HI)", drone.hi)):
+            self._add_subrow(title, f"{stats.mean:.3f}" if stats.values else "-", rule="Для справки")
+        self._add_row(5, "Заключение об отцовской семье", drone.verdict_title,
+                      rule=" ".join(drone.recommendations), status_color="gray")
+
+    def _add_worker_rows(self, res, is_free_mated, effective_score_mode):
         self._add_row(
             2,
             "Крылья вне стандарта чистых пород",
             f"{res.not_identified} ({res.not_id_pct:.1f}%)",
             res.penalty_not_id,
             rule="-1 балл за каждые 5% (округление)",
-            status_color=_penalty_status_color(res.penalty_not_id, res.total),
+            status_color=_penalty_status_color(res.penalty_not_id, res.assessment_count),
             tooltip=(
                 "Крылья, которые по сочетанию CI, DsA и HI не попали ни в один стандарт чистых пород.\n"
                 "Правило «Порода по крыльям» v.2.5: -1 балл за каждые 5% таких крыльев (с округлением).\n"
@@ -1803,7 +1852,7 @@ class AnalysisWidget(QWidget):
             tooltip=_hyb_tooltip("гантельному индексу (HI)"),
         )
 
-        tier = _verdict_tier_info(res.total_score, res.identified)
+        tier = _verdict_tier_info(res.total_score, res.identified, res)
         max_score = getattr(res, "max_possible_score", 18)
         total_tooltip = (
             f"Итоговый балл = штраф ({res.penalty_not_id}) + порода ({res.breed_score}) + "
@@ -1836,35 +1885,27 @@ class AnalysisWidget(QWidget):
             10,
             "Заключение о пригодности семьи:",
             res.verdict_title,
-            rule="Элита 17-18 | Репр. 15-16 | Селекц. 10-14 | Себе 5-9",
+            rule=("Нужно от 24 крыльев" if res.assessment_count < MIN_ADVICE_WINGS else
+                  "Элита 17-18 | Репр. 15-16 | Селекц. 10-14 | Себе 5-9"),
             status_color=tier["status_color"],
             tooltip=res.verdict_recommendation,
         )
-        self._add_subrow(
-            elite_label,
-            "✅ пригодна" if res.total_score >= 17 else "❌ не пригодна",
-            rule="Требуется >= 17 баллов",
-            status_color="green" if res.total_score >= 17 else "red",
-        )
-        self._add_subrow(
-            "вывод племенных маток (≥15 баллов)",
-            "✅ пригодна" if res.total_score >= 15 else "❌ не пригодна",
-            rule="Требуется >= 15 баллов",
-            status_color="green" if res.total_score >= 15 else "red",
-        )
-        self._add_subrow(
-            "для селекции (≥10 баллов)",
-            "✅ пригодна" if res.total_score >= 10 else "❌ не пригодна",
-            rule="Требуется >= 10 баллов",
-            status_color="green" if res.total_score >= 10 else "red",
-        )
-        self._add_subrow(
-            "пользовательная на мёд (≥5 баллов)",
-            "✅ пригодна" if res.total_score >= 5 else "❌ не пригодна",
-            rule="Требуется >= 5 баллов",
-            status_color="green" if res.total_score >= 5 else "red",
-        )
+        if res.assessment_count >= MIN_ADVICE_WINGS:
+            for label, threshold in (
+                (elite_label, 17),
+                ("вывод племенных маток (≥15 баллов)", 15),
+                ("для селекции (≥10 баллов)", 10),
+                ("пользовательная на мёд (≥5 баллов)", 5),
+            ):
+                fits = res.total_score >= threshold
+                self._add_subrow(
+                    label, "✅ пригодна" if fits else "❌ не пригодна",
+                    rule=f"Требуется >= {threshold} баллов",
+                    status_color="green" if fits else "red",
+                )
 
+    def _update_measurement_tables(self, res, wings):
+        drone = res.drone_result
         self.analysis_table.resizeRowsToContents()
 
         # Обновляем графики (лениво, если вкладка графиков сейчас не открыта)
@@ -1930,7 +1971,9 @@ class AnalysisWidget(QWidget):
             hi_item = QTableWidgetItem(f"{a.HI:.3f}")
 
             out_info = None
-            if a.breeds:
+            if drone is not None:
+                breeds_text = "Трутень" if a.is_valid else (a.invalid_reason or "-")
+            elif a.breeds:
                 breeds_text = format_breed_ru(a.breeds, short=True)
             elif a.is_valid:
                 out_info = explain_wing_out_of_standard(
@@ -1953,6 +1996,8 @@ class AnalysisWidget(QWidget):
             if not enabled:
                 status = "⏸ Откл."
                 bg = QColor("#f1f3f5")
+            elif drone is not None and a.is_valid and a.CI > 0:
+                status, bg = "Измерен", QColor("#e7f5ff")
             elif a.is_identified:
                 status = "✅"
                 bg = QColor("#e8f5e9")
@@ -2006,8 +2051,8 @@ class AnalysisWidget(QWidget):
         if not isinstance(mating_mode, str):
             mating_mode = None
         wings = self.current_data if self.aggregate_mode else getattr(self.current_data, "wings", None)
-        if not self.current_data or not wings:
-            QMessageBox.warning(self, "PDF-Паспорт", "Нет данных для формирования PDF-Паспорта.")
+        if not self.current_data or not wings or (self.last_result and not self.last_result.assessment_count):
+            QMessageBox.warning(self, "PDF-Паспорт", "Нет пригодных крыльев. Проверьте разметку и галочки.")
             return
 
         subtitle = None
@@ -2202,6 +2247,9 @@ class AnalysisWidget(QWidget):
                     elif (outliers := re.fullmatch(r"(\d+) \((\d+\.\d+%)\)", value)):
                         value, pct = outliers.groups()
                         write_cell(ws, row + 3, 7, pct, metric=True)
+                    elif row == 0 and self.last_result is not None:
+                        value = str(self.last_result.assessment_count)
+                        write_cell(ws, row + 3, 8, str(self.last_result.disabled_wings_count), metric=True)
                     elif (active := re.fullmatch(r"(\d+) \(отключено: (\d+)\)", value)):
                         value, disabled = active.groups()
                         write_cell(ws, row + 3, 8, disabled, metric=True)

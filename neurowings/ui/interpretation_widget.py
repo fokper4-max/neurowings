@@ -46,13 +46,13 @@ from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
     ColonyAnalysisService,
-    MIN_FAMILY_WINGS,
+    MIN_ADVICE_WINGS, MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     analyze_colony,
 )
 from ..core.constants import BREEDS, BREED_NAMES_RU, format_breed_ru
 from ..core.data_models import ImageData
-from ..core.drone_analysis import analyze_drone_colony
+from ..core.drone_analysis import DRONE_BREED_STANDARDS, analyze_drone_colony
 from ..core.pdf_passport import generate_pdf_passport
 from .dialogs import install_russian_dialog_buttons
 from .sample_analysis import prepare_passport_sample
@@ -1150,19 +1150,23 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             drone = analyze_drone_colony(
                 [w for w in self._current_wings or [] if not w.template_points_pending],
                 target_breed=res.eval_breed, hamuli_counts=modes.get("hamuli_counts"),
+                auto_reference=self.target_breed != res.eval_breed,
                 extra_venation_flags=modes.get("extra_venation_flags"), image_dpi=modes.get("dpi"),
             )
             res.drone_result = drone
         ci = "нет промеров"
         if drone.valid_count:
-            relation = "ниже" if drone.mean_ci_below_170 else "достигает"
-            ci = f"{drone.ci.mean:.3f} ({relation} порога 1.70)"
+            ci = f"{drone.ci.mean:.3f}"
+            standard = DRONE_BREED_STANDARDS.get(drone.target_breed)
+            if standard:
+                ci += f" (порог {standard['min_mean_ci']:.2f} для выбранного ориентира)"
         hamuli = getattr(drone.hindwing, "mean_hamuli", None)
         hooks = "нет промеров" if hamuli is None else f"в среднем {hamuli:.1f}"
         self._base_html = (
             '<table width="100%" bgcolor="#e7f5ff" cellpadding="8"><tr><td>'
             '<h3>Режим: Трутни (отцовская семья)</h3>'
-            f'<p><b>{html.escape(drone.verdict_title)}</b></p>'
+            f'<p>{html.escape(drone.reference_label)}.</p>'
+            f'<p><b>{html.escape(drone.verdict_title)}</b> {html.escape(" ".join(drone.recommendations))}</p>'
             f'<p>Средний кубитальный индекс (CI): {ci}.<br>'
             f'Крыльев ниже 11 класса (CI &lt; 1.40): {drone.below_class_11_count} из {drone.valid_count}.<br>'
             f'Зацепки на заднем крыле: {hooks}.</p></td></tr></table>'
@@ -1196,7 +1200,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         )
 
         in_cnt = len(res.wings_in_eval_breed)
-        in_pct = 100.0 * in_cnt / res.total if res.total > 0 else 0.0
+        in_pct = 100.0 * in_cnt / res.assessment_count if res.assessment_count else 0.0
         out_wings = res.wings_out_of_eval_breed
         if out_wings:
             out_str = ", ".join(f"№{n}" for n in out_wings[:15])
@@ -1241,7 +1245,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             agg_badge_html = (
                 f'<p style="margin:0 0 8px 0; padding:5px 8px; background-color:#e7f5ff; '
                 f'border:1px solid #74c0fc; border-radius:4px; color:#1864ab; font-size:12px;">'
-                f'🔗 Объединено {_plural_scans(n_files)} ({res.total} крыльев){details_suffix}</p>'
+                f'🔗 Объединено {_plural_scans(n_files)} ({res.assessment_count} крыльев){details_suffix}</p>'
             )
 
         # Подробная встроенная офлайн-расшифровка простым языком (готовый HTML от ai_interpreter)
@@ -1309,8 +1313,8 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
 {offline_block_html}
 <h4>📋 Насколько семья попадает в стандарт породы:</h4>
 <ul>
-  <li><b>Проверено крыльев в расчёте:</b> {res.total}{disabled_note}</li>
-  <li><b>В стандарте породы ({html.escape(format_breed_ru(res.eval_breed, short=True))}):</b> {in_cnt} из {res.total} ({in_pct:.1f}%)</li>
+  <li><b>Проверено крыльев в расчёте:</b> {res.assessment_count}{disabled_note}</li>
+  <li><b>В стандарте породы ({html.escape(format_breed_ru(res.eval_breed, short=True))}):</b> {in_cnt} из {res.assessment_count} ({in_pct:.1f}%)</li>
   <li><b>Крылья с отклонением от стандарта:</b> {out_str}</li>
   <li><b>На какие породы похожи крылья пробы:</b> {breeds_breakdown_html}</li>
   <li><b>Вероятность соответствия породе (с учётом 95% облака крыльев):</b> {res.breed_match_pct:.1f}%{parts_txt} ({res.breed_score:+d} балл.{' - режим «5 б. от 90%»' if getattr(res, 'breed_score_mode', 'excel_strict') == 'threshold_90' else ''})</li>
@@ -1342,9 +1346,9 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
             if isinstance(self._current_data, list)
             else getattr(self._current_data, "wings", None)
         )
-        if not self._current_data or not wings:
+        if not self._current_data or not wings or not self._last_result or not self._last_result.assessment_count:
             QMessageBox.warning(
-                self, "PDF-Паспорт", "Нет данных для формирования PDF-Паспорта."
+                self, "PDF-Паспорт", "Нет пригодных крыльев. Проверьте разметку и галочки."
             )
             return
 
@@ -1581,7 +1585,7 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             if not res.total:
                 continue
             issues = []
-            if res.total >= MIN_FAMILY_WINGS:
+            if res.assessment_count >= MIN_FAMILY_WINGS:
                 if bool((res.bimodality or {}).get("is_bimodal")):
                     issues.append(
                         f"CI: {(res.bimodality or {}).get('summary_ru') or 'два пика распределения CI'}"
@@ -1593,13 +1597,13 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 {
                     "name": Path(path_str).name if hasattr(Path(path_str), "name") else str(path_str),
                     "breed": res.eval_breed or "-",
-                    "breed_ru": res.eval_breed_ru,
+                    "breed_ru": drone.reference_label if drone is not None else res.eval_breed_ru,
                     "score": None if drone is not None else res.total_score,
                     "max_score": getattr(res, "max_possible_score", 18),
                     "verdict": drone.verdict_title if drone is not None else res.verdict_title,
                     "verdict_level": drone.verdict_status if drone is not None else getattr(res, "verdict_level", "neutral"),
-                    "wings": drone.valid_count if drone is not None else res.total,
-                    "ci": res.ci.mean,
+                    "wings": res.assessment_count,
+                    "ci": (drone or res).ci.mean,
                     "ci_cv": res.ci.cv,
                     "dsa": res.dsa.mean,
                     "hi": res.hi.mean,
@@ -1626,23 +1630,22 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         summaries.sort(key=lambda x: (x["score"] is not None, x["score"], x["match_pct"], x["id_pct"]), reverse=True)
         evaluated = [s for s in summaries if s["wings"] >= MIN_FAMILY_WINGS]
         incomplete = [s for s in summaries if s["wings"] < MIN_FAMILY_WINGS]
-        workers = [s for s in evaluated if s["score"] is not None]
+        workers = [s for s in evaluated if s["score"] is not None and s["wings"] >= MIN_ADVICE_WINGS]
+        preliminary = [s for s in evaluated if s["wings"] < MIN_ADVICE_WINGS]
         best = [s for s in workers if s["score"] >= 12 and s["verdict_level"] != "bad"][:3]
         weak = [s for s in workers if s["score"] < 10]
         incomplete_hint = (
             "Соберите 24-30 крыльев (минимум 24 по Н. И. Кривцову)"
         )
         for sample in incomplete:
-            if not self._single_family:
+            if not sample["wings"]:
+                sample["verdict"] = "Нет пригодных крыльев. Проверьте разметку."
+            elif not self._single_family:
                 sample["verdict"] = (
                     f"Мало крыльев для оценки семьи ({sample['wings']} шт.). {incomplete_hint}."
                 )
-        for sample in evaluated:
-            if sample["wings"] < 24:
-                sample["verdict"] += (
-                    ". Проба предварительная: меньше 24 крыльев. "
-                    "Желательно добрать до 24-30 крыльев (минимум 24 по Н. И. Кривцову)."
-                )
+        for sample in preliminary:
+            sample["verdict"] += f". {incomplete_hint}."
 
         total_wings = sum(int(s.get("wings", 0)) for s in summaries)
         elite_cnt = sum(1 for s in workers if s["score"] >= 15)
@@ -1650,12 +1653,16 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         admix_cnt = len(weak)
 
         def fmt_item(s):
+            if not s["wings"]:
+                return f"<b>{html.escape(s['name'])}</b> - {html.escape(s['verdict'])}"
             if s["score"] is None:
                 return (
-                    f"<b>{html.escape(s['name'])}</b> - трутни, порода: {html.escape(s['breed_ru'])}. "
+                    f"<b>{html.escape(s['name'])}</b> - трутни. {html.escape(s['breed_ru'])}. "
                     f"<b>{html.escape(s['verdict'])}</b>. Крыльев: {s['wings']}, CI {s['ci']:.3f}."
                 )
-            probs = "; ".join(s["issues"]) if s["issues"] else "крылья ложатся ровно, без расслоения"
+            probs = "; ".join(s["issues"]) if s["issues"] else (
+                "для оценки маловато данных" if s["wings"] < MIN_ADVICE_WINGS else "без расслоения"
+            )
             return (
                 f"<b>{html.escape(s['name'])}</b> - порода: <b>{html.escape(s['breed_ru'])}</b>, "
                 f"оценка: <b>{s['score']}/{s.get('max_score', 18)}</b> ({html.escape(s['verdict'])}), "
@@ -1695,25 +1702,35 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                 f'Племенные и чистые (15-18 баллов): <b>{elite_cnt}</b> | '
                 f'Хорошие для отбора (10-14 баллов): <b>{mid_cnt}</b> | '
                 f'С примесью (меньше 10 баллов): <b>{admix_cnt}</b> | '
-                f'Неполные пробы: <b>{len(incomplete)}</b>{mode_caption}</p>'
+                f'Неполные пробы: <b>{len(incomplete) + len(preliminary)}</b>{mode_caption}</p>'
             ),
             "</td></tr></table>",
         ]
 
-        lines.append("<p><b>🏆 Лучшие семьи для вывода маток:</b></p>")
+        lines.append("<p><b>🏆 Лучшие семьи для вывода маток (от 24 крыльев):</b></p>")
         if best:
             lines.append("<ul>")
             for s in best:
                 lines.append(f"<li>{fmt_item(s)}</li>")
             lines.append("</ul>")
-        else:
+        elif workers:
             lines.append("<p>Среди оценённых семей подходящих для вывода маток пока нет.</p>")
+        else:
+            lines.append("<p>Пока нет достаточных проб рабочих пчёл.</p>")
+
+        promising = [s for s in preliminary if s["score"] is not None and s["score"] >= 12]
+        if promising:
+            lines.append("<p><b>Высокие баллы в малых пробах. Сначала доберите крылья.</b></p><ul>")
+            lines.extend(f"<li>{fmt_item(s)}</li>" for s in promising[:3])
+            lines.append("</ul>")
 
         if weak:
             lines.append(
                 "<p><b>🟠 Семья с самой сильной примесью (кандидат на замену матки):</b></p>"
             )
             lines.append(f"<p>{fmt_item(weak[-1])}</p>")
+        elif any(s["score"] is not None and s["score"] < 10 for s in preliminary):
+            lines.append("<p>По малой пробе нельзя определить, какая семья - кандидат на замену матки.</p>")
 
         if evaluated:
             lines.append("<p><b>📋 Полный рейтинг семей на пасеке:</b></p><ol>")

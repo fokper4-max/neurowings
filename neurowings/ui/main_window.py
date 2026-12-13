@@ -35,6 +35,7 @@ from ..core import (
     TORCH_AVAILABLE, TORCH_IMPORT_ERROR, TORCHVISION_MODELS_AVAILABLE,
     TORCHVISION_MODELS_IMPORT_ERROR
 )
+from ..core.point_checks import review_points
 from ..core.update_manager import (
     classify_version_relation,
     compare_versions,
@@ -73,9 +74,11 @@ from ..core.project_io import (
     neighboring_tps_path,
     project_owns_tps,
     project_path_for_write,
+    remember_scan_version,
     save_imported_measurements,
     save_merged_meta_cache,
     save_project,
+    scan_unchanged,
     tps_fingerprint,
     tps_reserved_by_sibling,
 )
@@ -534,7 +537,10 @@ class MainWindow(QMainWindow):
         self.p4_style: str = self._load_p4_style()
 
         # Модели и вычислительный профиль железа
-        self.compute_profile = HardwareProfiler.apply_profile("auto")
+        mode = prefs.get("power_mode")
+        self.compute_profile = HardwareProfiler.apply_profile(
+            mode if isinstance(mode, str) and mode in POWER_MODES else "auto"
+        )
         self.device = get_device()
         self.model_det = None
         self.model_pose = None
@@ -1245,6 +1251,8 @@ class MainWindow(QMainWindow):
         view_menu.addAction("🤖 ИИ-расшифровка (настройки)...", self._show_gpt_settings)
 
         tools_menu = menubar.addMenu("Инструменты")
+        tools_menu.addAction("Сравнить с авторазметкой...", self._compare_automatic_points)
+        tools_menu.addAction("Сохранить проверенные точки...", self._save_reviewed_points)
         tools_menu.addAction("Скутум-калибр матки...", lambda: self._open_scutum_caliper_dialog())
         tools_menu.addAction("Импорт 19 точек (TPS / IdentiFly / DrawWing)...", self._import_19pt_action)
         tools_menu.addAction("Экспорт 19 точек (IdentiFly CSV / DrawWing / TPS19)...", self._export_19pt_action)
@@ -1389,7 +1397,7 @@ class MainWindow(QMainWindow):
             tip_text = power_mode_tooltips.get(mode_key, mode_label)
             self.combo_power_mode.addItem(short_label, mode_key)
             self.combo_power_mode.setItemData(self.combo_power_mode.count() - 1, tip_text, Qt.ToolTipRole)
-        self.combo_power_mode.setCurrentIndex(0)
+        self.combo_power_mode.setCurrentIndex(max(0, self.combo_power_mode.findData(self.compute_profile.mode)))
         self.combo_power_mode.setToolTip(self.compute_profile.detailed_tooltip_ru())
         self.combo_power_mode.currentIndexChanged.connect(self._on_power_mode_changed)
         toolbar_canvas.addWidget(self.combo_power_mode)
@@ -1397,6 +1405,7 @@ class MainWindow(QMainWindow):
     def _on_power_mode_changed(self, idx: int):
         mode_key = self.combo_power_mode.itemData(idx) or "auto"
         self.compute_profile = HardwareProfiler.apply_profile(mode_key)
+        self._save_calc_prefs()
         self.combo_power_mode.setToolTip(self.compute_profile.detailed_tooltip_ru())
         self._update_hardware_status_label()
         self.statusBar().showMessage(
@@ -1638,6 +1647,7 @@ class MainWindow(QMainWindow):
             payload["mating_mode"] = self.mating_mode
             payload["caste"] = self.caste
             payload["science_mode"] = self.science_mode
+            payload["power_mode"] = self.compute_profile.mode
             self._calc_prefs_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -1702,7 +1712,21 @@ class MainWindow(QMainWindow):
     def _load_p4_style(self) -> str:
         return normalize_p4_style(self._load_calc_prefs_dict().get("p4_style"))
 
+    def _check_scan_version(self, image: ImageData) -> bool:
+        try:
+            if scan_unchanged(image):
+                return True
+        except OSError:
+            pass
+        self.statusBar().showMessage(
+            f"Скан «{image.path.name}» изменился или недоступен. Данные не записаны. Откройте скан заново.",
+            15000,
+        )
+        return False
+
     def _save_family_project(self, image: ImageData) -> None:
+        if not self._check_scan_version(image):
+            return
         standalone_tps = image.path.suffix.lower() == ".tps"
         try:
             if image.measurement_source is not None:
@@ -2279,6 +2303,31 @@ class MainWindow(QMainWindow):
         tps = neighboring_tps_path(img_path)
         return tps if tps.is_file() and not tps_reserved_by_sibling(img_path, tps) else None
 
+    def _save_reviewed_points(self):
+        from .correction_dialog import save_reviewed_points
+
+        save_reviewed_points(self)
+
+    def _compare_automatic_points(self):
+        from .point_review import PointReviewDialog, compare_points
+
+        paths = self._get_checked_file_paths() or list(self.images)
+        rows, missing = compare_points(self.images, paths)
+        if not rows:
+            QMessageBox.information(
+                self, "Сравнить с авторазметкой",
+                "Нужен проект с сохранёнными автоматическими точками. "
+                "Выберите снимки с разметкой NeuroWings. В одном файле TPS хранится только итог.",
+            )
+            return
+        dialog = PointReviewDialog(rows, missing, self)
+        try:
+            if dialog.exec_() and dialog.table.currentRow() >= 0:
+                path, index = rows[dialog.table.currentRow()][:2]
+                self._goto_source_wing(path, index)
+        finally:
+            dialog.deleteLater()
+
     def _open_files(self):
         """Открыть один или несколько файлов сканов/фото"""
         exts = " ".join(f"*{e} *{e.upper()}" for e in ALLOWED_IMAGE_EXTENSIONS)
@@ -2315,7 +2364,18 @@ class MainWindow(QMainWindow):
             p for p in self.current_folder.iterdir()
             if p.is_file() and p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
         ]
-        self._load_file_paths(sorted(images, key=lambda p: p.name.casefold()))
+        # Имя по умолчанию при экспорте вкладки «Графики». Явный выбор файла доступен.
+        scans = [p for p in images if not (
+            (p.name.casefold() == "графики.png" or p.name.casefold().endswith("_графики.png"))
+            and self._find_tps_for_image(p) is None
+        )]
+        chosen = scans or images
+        self._load_file_paths(sorted(chosen, key=lambda p: p.name.casefold()))
+        if len(chosen) < len(images) and any(str(p) in self.images for p in chosen):
+            self.statusBar().showMessage(
+                self.statusBar().currentMessage() +
+                f" Пропущено графиков: {len(images) - len(chosen)}. Их можно выбрать через «Открыть».", 15000,
+            )
 
     def _load_file_paths(self, image_paths: List[Path]):
         """Загрузить список путей к изображениям"""
@@ -2395,7 +2455,7 @@ class MainWindow(QMainWindow):
         self._last_checked_paths = tuple(self._get_checked_file_paths())
         self._merged_colony_custom_name = ""
         self._merged_colony_sources_key = ()
-        self._update_files_stats()
+        self._refresh_file_list_labels()
         self._update_batch_widget()
 
         unique_paths = accepted
@@ -2493,6 +2553,12 @@ class MainWindow(QMainWindow):
 
     def _load_tps_for_image(self, img_data: ImageData, tps_path: Optional[Path]):
         """Прочитать TPS и проверить, к какой разметке относится файл проекта."""
+        try:
+            remember_scan_version(img_data)
+        except OSError:
+            img_data.tps_load_warning = f"Скан «{img_data.path.name}» недоступен. Откройте его заново."
+            img_data.ignore_external_tps = True
+            return
         tps = tps_path or neighboring_tps_path(img_data.path)
         img_data.measurement_source = None
         img_data.is_external_tps = tps_path is not None
@@ -2509,6 +2575,15 @@ class MainWindow(QMainWindow):
         try:
             if load_project(img_data, tps, fingerprint=img_data.external_tps_fingerprint):
                 img_data.is_external_tps = False
+            elif img_data.tps_load_warning:
+                # Точки из самого TPS тоже относятся к прежнему снимку.
+                empty = ImageData(
+                    path=img_data.path, width=img_data.width, height=img_data.height, dpi=img_data.dpi,
+                    is_external_tps=tps_path is not None, ignore_external_tps=True,
+                    tps_load_warning=img_data.tps_load_warning,
+                )
+                vars(img_data).update(vars(empty))
+                return
         except (OSError, ValueError, TypeError, KeyError):
             # TPS уже прочитан. Повреждённый файл проекта не даёт права писать в TPS.
             pass
@@ -2528,7 +2603,14 @@ class MainWindow(QMainWindow):
             self.tps_source_banner.setVisible(False)
             return
 
-        if getattr(img, "ignore_external_tps", False):
+        if img.tps_load_warning and not img.wings:
+            self.tps_source_banner.setStyleSheet("#tpsSourceBanner { background-color: #fff9db; }")
+            self.lbl_tps_source_banner.setStyleSheet("color: #664d03; background: transparent;")
+            self.lbl_tps_source_banner.setText(img.tps_load_warning)
+            self.btn_reprocess_fresh.setVisible(True)
+            self.btn_reload_tps.setVisible(False)
+            self.tps_source_banner.setVisible(True)
+        elif getattr(img, "ignore_external_tps", False):
             self.tps_source_banner.setStyleSheet(
                 "#tpsSourceBanner { background-color: #e7f5ff; border-bottom: 1px solid #74c0fc; }"
                 "#tpsSourceBanner QPushButton { padding: 3px 9px; font-weight: 600; }"
@@ -2557,30 +2639,26 @@ class MainWindow(QMainWindow):
         else:
             self.tps_source_banner.setVisible(False)
 
+    def _confirm_replacing_edits(self, image: ImageData, action: str, *, interactive=True) -> bool:
+        if not image.is_modified:
+            return True
+        if not interactive:
+            return False
+        return QMessageBox.question(
+            self, action,
+            f"В «{image.path.name}» есть несохранённые правки. Заменить их новой разметкой?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
     def _reprocess_from_scratch(self):
-        """Забыть точки из .tps в памяти и выполнить чистое распознавание нейросетью, не трогая исходный .tps на диске."""
+        """До получения новых точек сохранять текущую разметку и историю правок."""
         if not self.current_image or not self.current_image.path:
             self.statusBar().showMessage("Сначала откройте скан крыльев")
             return
         if _coordinates_only(self.current_image.path):
             self.statusBar().showMessage("Для распознавания нужен скан крыльев")
             return
-        img = self.current_image
-        self._discard_edit_history({str(img.path)}, selection_only=True)
-        img.ignore_external_tps = True
-        img.wings = []
-        img.landmark_mode = 8
-        img.tps19_format = None
-        img.tps_decimal_sep = ","
-        img.analysis_results = {}
-        img.is_processed = False
-        img.is_modified = False
-        self._update_tps_source_banner()
-        self._update_display()
-        self._update_analysis_widget()
-        self._update_interpretation_widgets()
-        self._update_batch_widget()
-        self._process_images([img.path], force=True)
+        self._process_images([self.current_image.path], force=True)
 
     def _reload_from_tps(self):
         """Снова загрузить исходные точки из файла .tps рядом с текущим сканом."""
@@ -2590,8 +2668,21 @@ class MainWindow(QMainWindow):
         if tps_path is None:
             self.statusBar().showMessage("Рядом со сканом файл .tps не найден")
             return
-        self._load_tps_for_image(self.current_image, tps_path)
-        self._discard_edit_history({str(self.current_image.path)}, selection_only=True)
+        image = self.current_image
+        if not self._check_scan_version(image):
+            return
+        restored = copy.deepcopy(image)
+        self._load_tps_for_image(restored, tps_path)
+        if restored.tps_load_warning:
+            self.statusBar().showMessage(restored.tps_load_warning, 15000)
+            return
+        if not self._confirm_replacing_edits(image, "Вернуть разметку из TPS"):
+            return
+        restored.is_modified = False
+        restored.source_format = "tps"
+        restored._aek_imported = False
+        vars(image).update(vars(restored))
+        self._discard_edit_history({str(image.path)})
         self._refresh_file_list_labels()
         self._update_tps_source_banner()
         self._update_display()
@@ -2719,8 +2810,15 @@ class MainWindow(QMainWindow):
                 img_data = self.images.get(path_str)
                 if img_data is not None:
                     mark = "✓" if img_data.wings else "○"
+                    tip = img_data.path.name
+                    method = next((w.recovery_method for w in img_data.wings
+                                   if getattr(w, "recovery_method", "")), "")
+                    if method:
+                        mark = "↻"
+                        how = "отражённой копии" if method == "mirror" else "копии с полями"
+                        tip += f"\nПовторный поиск на {how}. Проверьте точки 1 и 4."
                     item.setText(f"{mark} {idx + 1}) {img_data.path.name}")
-                    item.setToolTip(img_data.path.name)
+                    item.setToolTip(tip)
         finally:
             self.file_list.blockSignals(False)
         self._update_files_stats()
@@ -3084,6 +3182,8 @@ class MainWindow(QMainWindow):
         source_image = self.current_image
         if not source_image or mode not in TRANSFORMS:
             return
+        if not self._check_scan_version(source_image):
+            return
         source = source_image.path
         if _coordinates_only(source) or not source.is_file():
             self.statusBar().showMessage("Для поворота нужен файл изображения")
@@ -3153,7 +3253,7 @@ class MainWindow(QMainWindow):
                         return
                     save_tps_from_image(updated, staged_tps, integer_pixels=False)
                     files.append((staged_tps, target_tps))
-                save_project(updated, staged_tps)
+                save_project(updated, staged_tps, image_source=staged_image)
                 files.append((staged_tps.with_suffix(".nw.json"), project_path_for_write(updated, target_tps)))
 
                 if needs_lab and not self._check_feature("landmarks_19"):
@@ -3167,6 +3267,7 @@ class MainWindow(QMainWindow):
                     if source_tps:
                         backup_once(source_tps, check_access=check_access)
                 install_orientation(files, staging, preserve_originals=not make_copy, check_access=check_access)
+                remember_scan_version(updated)
         except Tps19LicenseError as exc:
             self.statusBar().showMessage(str(exc))
             return
@@ -3827,6 +3928,7 @@ class MainWindow(QMainWindow):
                 self._draw_measurement_lines(active_points, wing.analysis, wing.bbox)
 
             problem_points = wing.analysis.problem_points if wing.analysis else []
+            review = review_points(wing)
 
             if active_points:
                 for point_idx in range(min(8, len(active_points))):
@@ -3859,6 +3961,10 @@ class MainWindow(QMainWindow):
                         is_problem=is_problem, source_type=source,
                         text_size=eff_point_font,
                     )
+                    if point_idx in review:
+                        pt_item.setToolTip(review[point_idx])
+                        pt_item.label.setText(f"{point_idx + 1}?")
+                        pt_item.label.setBrush(QColor("#b44900"))
                     if not getattr(wing, "is_enabled", True):
                         pt_item.setOpacity(0.45)
                     pt_item.setZValue(200)
@@ -4766,6 +4872,7 @@ class MainWindow(QMainWindow):
             compute_profile=self.compute_profile,
         )
         self.worker.progress.connect(self._on_progress)
+        self.worker.fresh_recognition = force
         self.worker.finished.connect(self._on_finished)
         self.worker.error.connect(self._on_error)
         self.worker.start()
@@ -4779,16 +4886,37 @@ class MainWindow(QMainWindow):
         """Завершение обработки (с быстрым чтением размеров через image_size и подсказкой при 0 крыльев)"""
         self.progress_bar.setVisible(False)
         zero_wing_files = []
+        kept = 0
+        recovered = 0
+        fresh = getattr(self.sender(), "fresh_recognition", False)
 
         for path_str, wings in results.items():
             if path_str in self.images:
                 img_data = self.images[path_str]
-                self._discard_edit_history({path_str}, selection_only=True)
+                if not wings:
+                    zero_wing_files.append(img_data.path.name)
+                    if img_data.wings or img_data.is_modified:
+                        kept += 1
+                    else:
+                        img_data.is_processed = True
+                    continue
+                if not self._confirm_replacing_edits(img_data, "Результат распознавания"):
+                    kept += 1
+                    continue
+                self._discard_edit_history({path_str})
+                img_data.ignore_external_tps = bool(fresh or img_data.is_external_tps or img_data.ignore_external_tps)
                 img_data.measurement_source = None
+                img_data.source_format = ""
+                img_data._aek_imported = False
+                if getattr(wings[0], "recovery_method", ""):
+                    recovered += 1
+                img_data.is_mirrored = bool(getattr(wings[0], "is_mirrored", False))
+                img_data.rounding_offsets = None
                 img_data.wings = sorted(wings, key=lambda w: (round(w.get_center()[1] / 400), w.get_center()[0]))
                 if not all(len(getattr(w, "points_19", ())) == 19 for w in img_data.wings):
                     img_data.landmark_mode = 8
                     img_data.tps19_format = None
+                    img_data.tps_decimal_sep = ","
                 if hasattr(img_data, "apply_p4_style_all_wings"):
                     for w in img_data.wings:
                         if hasattr(w, "apply_p4_style"):
@@ -4808,10 +4936,7 @@ class MainWindow(QMainWindow):
                         img_data.height = pixmap.height()
 
                 img_data.analyze_all_wings()
-                if img_data.wings:
-                    self._auto_save_tps(img_data)
-                else:
-                    zero_wing_files.append(img_data.path.name)
+                self._auto_save_tps(img_data)
 
         self._refresh_file_list_labels()
         self._update_tps_source_banner()
@@ -4820,7 +4945,12 @@ class MainWindow(QMainWindow):
         self._update_interpretation_widgets()
         self._update_batch_widget()
 
-        self.statusBar().showMessage(f"✅ Обработка завершена (файлов: {len(results)})")
+        message = f"✅ Обработка завершена (файлов: {len(results)})"
+        if kept:
+            message += f". Сохранена прежняя разметка у файлов: {kept}."
+        if recovered:
+            message += f" Снимков с повторным поиском (↻): {recovered}. Проверьте точки 1 и 4."
+        self.statusBar().showMessage(message)
 
         if zero_wing_files and len(results) == 1:
             QMessageBox.information(
@@ -5528,6 +5658,7 @@ class MainWindow(QMainWindow):
                     "wings": wings,
                     "files_count": len(meta["source_paths"]),
                     "target_breed": self.target_breed,
+                    "caste": meta.get("caste", self.caste),
                     **self._get_merged_family_meta(),
                 }
         try:
@@ -5691,6 +5822,8 @@ class MainWindow(QMainWindow):
         target = img_data or self.current_image
         if not target or _coordinates_only(target.path) or not target.path.exists():
             return False
+        if not self._check_scan_version(target):
+            return False
         existing = self._find_tps_for_image(target.path)
         if self._is_foreign_tps(target, existing):
             return False
@@ -5723,7 +5856,7 @@ class MainWindow(QMainWindow):
 
     def _save_tps(self, img_data) -> bool:
         """Сохранить разметку после явного выбора пользователя."""
-        if not img_data:
+        if not img_data or not self._check_scan_version(img_data):
             return False
         if getattr(img_data, "landmark_mode", 8) == 19 and _coordinates_only(img_data.path):
             self.statusBar().showMessage("Для этой пробы выберите «Инструменты» и «Экспорт 19 точек».")
@@ -6080,6 +6213,9 @@ class MainWindow(QMainWindow):
                 image.tps_load_warning = "Не удалось прочитать замеры пробы из .nw.json."
             return count
 
+        def may_replace(image):
+            return self._confirm_replacing_edits(image, "Импорт .aek", interactive=interactive)
+
         # Случай 1: исходное изображение найдено на диске
         if found_img is not None:
             existing_key = self._find_existing_image_key(found_img)
@@ -6091,12 +6227,14 @@ class MainWindow(QMainWindow):
                 target_key = added[0] if added else str(found_img)
             else:
                 target_key = existing_key
+                if not may_replace(self.images[target_key]):
+                    return False
 
             self._select_file_list_path(target_key)
             if self.current_image is None or str(self.current_image.path) != target_key or self.pixmap_item is None:
                 self._load_current_image()
 
-            img_data = self.images.get(target_key) or self.current_image
+            img_data = self.images.get(target_key)
             if img_data is None:
                 return False
 
@@ -6112,7 +6250,7 @@ class MainWindow(QMainWindow):
                 return False
 
             img_data._aek_imported = True
-            self._discard_edit_history({str(img_data.path)}, selection_only=True)
+            self._discard_edit_history({str(img_data.path)})
             img_data.is_processed = True
             img_data.is_modified = False
             self.current_image = img_data
@@ -6155,6 +6293,8 @@ class MainWindow(QMainWindow):
 
         if should_attach and self.current_image is not None:
             img_data = self.current_image
+            if not may_replace(img_data):
+                return False
             try:
                 wings_loaded = load_coordinates(img_data)
             except Exception as exc:
@@ -6167,7 +6307,7 @@ class MainWindow(QMainWindow):
                 return False
 
             img_data._aek_imported = True
-            self._discard_edit_history({str(img_data.path)}, selection_only=True)
+            self._discard_edit_history({str(img_data.path)})
             img_data.is_processed = True
             img_data.is_modified = False
 
@@ -6182,6 +6322,9 @@ class MainWindow(QMainWindow):
             return True
 
         # Случай 3: автономный импорт только координат .aek (без изображения скана)
+        existing_key = self._find_existing_image_key(aek_path)
+        if existing_key is not None and not may_replace(self.images[existing_key]):
+            return False
         img_data = ImageData(path=aek_path, width=0, height=0)
         try:
             wings_loaded = load_coordinates(img_data)
@@ -6198,6 +6341,8 @@ class MainWindow(QMainWindow):
         img_data.is_processed = True
         img_data.is_modified = False
 
+        if existing_key is not None:
+            self._discard_edit_history({existing_key})
         self._show_coordinate_sample(img_data)
         self.statusBar().showMessage(
             f"📂 Импортировано .aek ({wings_loaded} крыл., без изображения скана): {aek_path.name}"
@@ -6283,7 +6428,7 @@ class MainWindow(QMainWindow):
         self._update_analysis_widget()
         widget = self.analysis_widget
         result = widget.last_result
-        if result is None or not result.valid_count:
+        if result is None or not result.assessment_count:
             page.status_label.setText("Для записи откройте пробу с измеренными крыльями.")
             return
         if widget.aggregate_mode:
@@ -6297,20 +6442,32 @@ class MainWindow(QMainWindow):
         payload = result.to_summary_dict()
         payload.update(source_paths=[str(path) for path in paths], science_mode=self.science_mode)
         drone = getattr(result, "drone_result", None)
+        if self.caste == "drone" and drone is None:
+            page.status_label.setText("Сначала рассчитайте промеры трутней.")
+            return
         hindwing = getattr(drone, "hindwing", None)
+        measurements = drone if drone is not None else result
+        match = drone.breed_fit_pct if drone is not None else result.breed_match_pct
         if drone is not None:
             payload["drone_result"] = drone.to_summary_dict()
+            payload.update(score=0, breed_match_pct=match)
+            for key in ("ci", "dsa", "hi"):
+                stats = getattr(drone, key)
+                for field in ("mean", "std", "cv"):
+                    payload[f"{field}_{key}"] = getattr(stats, field)
         multi = getattr(result, "multivariate_result", None)
         if multi is not None:
             payload["mean_posteriors_pct"] = multi.mean_posteriors_pct
         try:
             page.db.add_morphometry_record(
                 colony_id, caste=self.caste, landmark_mode=19 if has_19 else 8,
-                sample_size=result.total, eval_breed=result.eval_breed_ru,
-                total_score=result.total_score, max_score=result.max_possible_score,
-                breed_match_pct=result.breed_match_pct, ci_mean=result.ci.mean, ci_std=result.ci.std,
-                dsa_mean=result.dsa.mean, dsa_std=result.dsa.std, hi_mean=result.hi.mean,
-                hi_std=result.hi.std, hamuli_mean=getattr(hindwing, "mean_hamuli", None),
+                sample_size=result.assessment_count, eval_breed=result.eval_breed_ru,
+                total_score=0 if drone is not None else result.total_score,
+                max_score=0 if drone is not None else result.max_possible_score,
+                breed_match_pct=match, ci_mean=measurements.ci.mean, ci_std=measurements.ci.std,
+                dsa_mean=measurements.dsa.mean, dsa_std=measurements.dsa.std,
+                hi_mean=measurements.hi.mean, hi_std=measurements.hi.std,
+                hamuli_mean=getattr(hindwing, "mean_hamuli", None),
                 extra_venation_pct=getattr(hindwing, "extra_venation_pct", None),
                 source_path="\n".join(map(str, paths)), payload_json=payload,
             )
@@ -6447,7 +6604,18 @@ class MainWindow(QMainWindow):
             records = reader(sources[-1])
             if not records:
                 raise ValueError("В файле нет крыльев.")
+            names = {r["image"] for r in records if r.get("image")}
+            if len(names) > 1 and not image.is_external_tps:
+                if QMessageBox.question(
+                    self, "Объединить снимки в одну пробу?",
+                    f"В таблице {len(names)} разных снимков. Они относятся к одной семье? "
+                    "Если семей несколько, импортируйте их отдельными таблицами.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) != QMessageBox.Yes:
+                    return
             image.landmark_mode = 19
+            if records[0].get("dpi") is not None:
+                image.dpi = records[0]["dpi"]
             if image.is_external_tps:
                 image.is_mirrored = records[0]["is_mirrored"]
                 scan = find_image_for_tps(path)
@@ -6558,6 +6726,30 @@ class MainWindow(QMainWindow):
                 f"{details}",
             )
 
+    def _choose_aek_target(self, title, default_path):
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, title, str(default_path),
+            "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
+            options=QFileDialog.DontUseNativeDialog | QFileDialog.DontConfirmOverwrite,
+        )
+        if not chosen:
+            return None
+        path = Path(chosen)
+        if path.suffix.lower() != ".aek":
+            path = path.with_suffix(".aek")
+        try:
+            fingerprint = tps_fingerprint(path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Экспорт в .aek", f"Не удалось проверить файл «{path.name}».\n{exc}")
+            return None
+        if fingerprint is not None and QMessageBox.question(
+            self, "Экспорт в .aek",
+            f"Файл уже существует. Заменить его с резервной копией .bak?\n{path}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return None
+        return path, fingerprint
+
     def _export_aek_action(self):
         """Экспорт разметки в формат .aek (программа «Порода пчел 1.0.2»)."""
         if self.single_wing_mode:
@@ -6577,18 +6769,10 @@ class MainWindow(QMainWindow):
             safe_name = self._sanitize_aek_filename(sample_name, fallback="Семья")
             default_path = Path(default_dir) / f"{safe_name}.aek"
 
-            out_str, _ = QFileDialog.getSaveFileName(
-                self,
-                "Экспорт объединённой семьи в .aek (Порода пчел)",
-                str(default_path),
-                "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
-                options=QFileDialog.DontUseNativeDialog,
-            )
-            if not out_str:
+            target = self._choose_aek_target("Экспорт объединённой семьи в .aek (Порода пчел)", default_path)
+            if target is None:
                 return
-            out_path = Path(out_str)
-            if out_path.suffix.lower() != ".aek":
-                out_path = out_path.with_suffix(".aek")
+            out_path, fingerprint = target
 
             source_paths = meta.get("source_paths") or []
             image_ref = str(source_paths[0]) if source_paths else sample_name
@@ -6599,6 +6783,7 @@ class MainWindow(QMainWindow):
                     width=int(meta.get("ref_width", 0) or 0),
                     height=int(meta.get("ref_height", 0) or 0),
                     aek_path=out_path,
+                    overwrite_sha256=fingerprint,
                 )
             except Exception as exc:
                 QMessageBox.critical(
@@ -6639,21 +6824,13 @@ class MainWindow(QMainWindow):
             return
 
         default_path = self._get_dialog_dir() / self.current_image.path.with_suffix(".aek").name
-        out_str, _ = QFileDialog.getSaveFileName(
-            self,
-            "Экспорт разметки в .aek (Порода пчел)",
-            str(default_path),
-            "Файлы разметки Порода пчел (*.aek);;Все файлы (*.*)",
-            options=QFileDialog.DontUseNativeDialog,
-        )
-        if not out_str:
+        target = self._choose_aek_target("Экспорт разметки в .aek (Порода пчел)", default_path)
+        if target is None:
             return
-        out_path = Path(out_str)
-        if out_path.suffix.lower() != ".aek":
-            out_path = out_path.with_suffix(".aek")
+        out_path, fingerprint = target
 
         try:
-            save_aek_from_image(self.current_image, out_path)
+            save_aek_from_image(self.current_image, out_path, overwrite_sha256=fingerprint)
         except Exception as exc:
             QMessageBox.critical(
                 self,

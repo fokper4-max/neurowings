@@ -182,6 +182,25 @@ def run_smoke_export(output_dir: str) -> int:
         return 1
 
 
+def _excel_measurements(data, result):
+    if result.drone_result is None:
+        for number in result.wing_numbers_valid:
+            analysis = data.wings[number - 1].analysis
+            yield [number, analysis.CI, analysis.DsA, analysis.HI]
+        return
+
+    from .core.drone_analysis import _number
+
+    # Для оценки трутня достаточно CI. Остальные промеры могут отсутствовать.
+    for number, wing in enumerate(data.wings, 1):
+        analysis = wing.analysis
+        if not wing.is_enabled or wing.template_points_pending or not analysis or not analysis.is_valid:
+            continue
+        ci = _number(analysis.CI)
+        if ci is not None and ci > 0:
+            yield [number, ci, _number(analysis.DsA), _number(analysis.HI)]
+
+
 def _write_analysis_excel(path, name, data, result, opts):
     from openpyxl import Workbook
     from .core.calculations import P4_STYLE_SHORT_LABELS
@@ -190,18 +209,29 @@ def _write_analysis_excel(path, name, data, result, opts):
     try:
         sheet = wb.active
         sheet.title = "Анализ"
-        for label, value in (
-            ("Семья", name),
-            ("Порода", result.eval_breed_ru),
-            ("Итоговый балл", result.total_score),
-            ("Максимальный балл", result.max_possible_score),
-            ("Соответствие породе", result.breed_match_pct / 100),
-            ("Измерено крыльев", result.valid_count),
-            ("Заключение", result.verdict_title),
+        drone = result.drone_result
+        sample = drone if drone is not None else result
+        reference = ("Сравнение", drone.reference_label) if drone else ("Порода", result.eval_breed_ru)
+        fields = [("Семья", name), reference]
+        if drone is not None:
+            fields.append(("Каста", "Трутни"))
+        else:
+            fields.extend([
+                ("Итоговый балл", result.total_score),
+                ("Максимальный балл", result.max_possible_score),
+                ("Соответствие породе", result.breed_match_pct / 100),
+            ])
+        fields.extend([
+            ("Измерено крыльев", result.assessment_count),
+            ("Заключение", sample.verdict_title),
             ("Точка 4", P4_STYLE_SHORT_LABELS[opts.p4_style]),
-            ("Режим семьи", "Свободноспаренная" if opts.mating_mode == "free_mated" else "Чистопородная"),
-            ("Шкала п.6", "5 баллов от 90%" if opts.score_mode == "threshold_90" else "«Порода по крыльям» v.2.5"),
-        ):
+        ])
+        if drone is None:
+            fields.extend([
+                ("Режим семьи", "Свободноспаренная" if opts.mating_mode == "free_mated" else "Чистопородная"),
+                ("Шкала п.6", "5 баллов от 90%" if opts.score_mode == "threshold_90" else "«Порода по крыльям» v.2.5"),
+            ])
+        for label, value in fields:
             sheet.append([label, value])
             cell = sheet.cell(sheet.max_row, 2)
             if isinstance(value, str):
@@ -210,18 +240,17 @@ def _write_analysis_excel(path, name, data, result, opts):
                 cell.number_format = "0.0%"
         sheet.append([])
         sheet.append(["Показатель", "Среднее", "Минимум", "Максимум"])
-        for label, stats in (("Кубитальный индекс", result.ci),
-                             ("Дискоидальное смещение, °", result.dsa),
-                             ("Гантельный индекс", result.hi)):
-            sheet.append([label, stats.mean, stats.min_val, stats.max_val])
+        for label, stats in (("Кубитальный индекс", sample.ci),
+                             ("Дискоидальное смещение, °", sample.dsa),
+                             ("Гантельный индекс", sample.hi)):
+            sheet.append([label, stats.mean, stats.min_val, stats.max_val] if stats.values else [label])
         for column, width in (("A", 33), ("B", 60), ("C", 15), ("D", 15)):
             sheet.column_dimensions[column].width = width
 
         measurements = wb.create_sheet("Крылья")
         measurements.append(["Номер крыла", "Кубитальный индекс", "Дискоидальное смещение, °", "Гантельный индекс"])
-        for number in result.wing_numbers_valid:
-            analysis = data.wings[number - 1].analysis
-            measurements.append([number, analysis.CI, analysis.DsA, analysis.HI])
+        for row in _excel_measurements(data, result):
+            measurements.append(row)
         measurements.freeze_panes = "A2"
         for column in "ABCD":
             measurements.column_dimensions[column].width = 27
@@ -270,6 +299,7 @@ def _write_recognition_result(photo, output, wings, opts):
     data = ImageData(
         output / normalized_name, wings=wings, width=rgb.shape[1], height=rgb.shape[0],
         dpi=dpi, caste=opts.caste,
+        is_mirrored=bool(wings and getattr(wings[0], "is_mirrored", False)),
     )
     for wing in wings:
         if opts.p4_style != "balanced" and wing.apply_p4_style(opts.p4_style):
@@ -283,7 +313,7 @@ def _write_recognition_result(photo, output, wings, opts):
         data, reanalyze_wings=False, breed_score_mode=opts.score_mode,
         mating_mode=opts.mating_mode, caste=opts.caste, science_mode=opts.science_cva,
     )
-    if (opts.pdf or opts.xlsx) and not result.valid_count:
+    if (opts.pdf or opts.xlsx) and not result.assessment_count:
         raise ValueError("Для отчёта нужны крылья с готовыми измерениями.")
     report_paths = {}
     passport_fields = dict(
@@ -335,6 +365,9 @@ def _write_recognition_result(photo, output, wings, opts):
 
     report = {"source": str(photo), "output": str(output), "wings": len(wings),
               "points": sum(map(len, rows)), "summary": result.to_summary_dict(), **report_paths}
+    if wings and getattr(wings[0], "recovery_method", ""):
+        report["recovery_method"] = wings[0].recovery_method
+        report["review_recommended"] = True
     entry = {"name": photo.stem, "data": data, "result": result, **passport_fields}
     return report, entry
 
@@ -490,7 +523,7 @@ def main(args=None):
                 return 1
     elif report:
         payload = {"wings": report[0]["wings"], "points": report[0]["points"], "version": APP_VERSION}
-        for key in ("pdf", "xlsx", "summary"):
+        for key in ("pdf", "xlsx", "summary", "recovery_method", "review_recommended"):
             if key in report[0]:
                 payload[key] = report[0][key]
     else:

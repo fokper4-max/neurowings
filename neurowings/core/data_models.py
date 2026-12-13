@@ -115,6 +115,7 @@ class Wing:
     points_19: List[WingPoint] = field(default_factory=list)
     tps19_block: Optional[int] = None
     y_origin: Optional[str] = None
+    recovery_method: str = ""
 
     def can_apply_p4_style(self) -> bool:
         """Проверить, была ли точка 4 (P4) поставлена автоматически (не вручную и не из эталонного .tps)."""
@@ -215,25 +216,34 @@ class Wing:
         # У таблицы без растра отражённые координаты X могут отсчитываться от нуля влево.
         signed_x = not image_width and len(self.points_19) == 19
         bottom_origin = self.y_origin == "bottom"
-        if bottom_origin and image_height:
-            # В TPS экранным строкам [0, height) соответствуют значения (0, height].
-            outside_y = any(not 0 < y <= image_height for _, y in points)
-        else:
-            outside_y = any(y < 0 or (image_height and y >= image_height) for _, y in points)
-        reason = ""
-        if self.template_points_pending:
-            reason = "Шаблон: поставьте все 8 точек на пересечения жилок"
-        elif len(points) != 8 or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
-            reason = "Не все 8 точек расставлены на крыле"
-        elif outside_y or any((x < 0 and not signed_x) or (image_width and x >= image_width)
-                              for x, _ in points):
-            reason = "Точка вышла за пределы изображения"
-        elif any(math.hypot(x - u, y - v) < 1e-6 for i, (x, y) in enumerate(points) for u, v in points[i + 1:]):
-            reason = "Совпавшие точки (проверьте разметку 8 точек)"
-        elif max(abs((x - points[0][0]) * (v - points[0][1]) - (y - points[0][1]) * (u - points[0][0])) for x, y in points[1:] for u, v in points[1:]) < 1e-6:
-            reason = "Вырожденная геометрия (точки лежат на одной прямой)"
-        elif dist(points[0], points[1]) < 1.0 or dist(points[2], points[3]) < 1.0 or dist(points[5], points[6]) < 0.5:
-            reason = "Слишком короткий отрезок жилки (точки стоят вплотную друг к другу)"
+        def check_points(points):
+            if bottom_origin and image_height:
+                # В TPS экранным строкам [0, height) соответствуют значения (0, height].
+                outside_y = any(not 0 < y <= image_height for _, y in points)
+            else:
+                outside_y = any(y < 0 or (image_height and y >= image_height) for _, y in points)
+            reason = ""
+            if self.template_points_pending:
+                reason = "Шаблон: поставьте все 8 точек на пересечения жилок"
+            elif len(points) != 8 or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
+                reason = "Не все 8 точек расставлены на крыле"
+            elif outside_y or any((x < 0 and not signed_x) or (image_width and x >= image_width)
+                                  for x, _ in points):
+                reason = "Точка вышла за пределы изображения"
+            elif any(math.hypot(x - u, y - v) < 1e-6 for i, (x, y) in enumerate(points) for u, v in points[i + 1:]):
+                reason = "Совпавшие точки (проверьте разметку 8 точек)"
+            elif max(abs((x - points[0][0]) * (v - points[0][1]) - (y - points[0][1]) * (u - points[0][0])) for x, y in points[1:] for u, v in points[1:]) < 1e-6:
+                reason = "Вырожденная геометрия (точки лежат на одной прямой)"
+            elif dist(points[0], points[1]) < 1.0 or dist(points[2], points[3]) < 1.0 or dist(points[5], points[6]) < 0.5:
+                reason = "Слишком короткий отрезок жилки (точки стоят вплотную друг к другу)"
+            return reason
+
+        reason = check_points(points)
+        if (not reason and not bottom_origin and image_height and image_height > 0
+                and round_coords and len(self.points_19) != 19):
+            # Округление может совместить точки или вывести их за край скана.
+            points = rounded_scan_points(points, image_height, rounding_offsets)
+            reason = check_points(points)
         if reason:
             self.analysis = WingAnalysis(invalid_reason=reason, problem_points=list(range(8)))
             return
@@ -241,8 +251,6 @@ class Wing:
         # Преобразование координат из экранной системы в WingsDig формат для правильных расчетов
         # В WingsDig/tpsDig2/Excel ось Y направлена вверх.
         if not bottom_origin and image_height is not None and image_height > 0:
-            if round_coords and len(self.points_19) != 19:
-                points = rounded_scan_points(points, image_height, rounding_offsets)
             points = [(float(px), float(image_height) - float(py)) for px, py in points]
         elif not bottom_origin and invert_y:
             points = [(float(px), -float(py)) for px, py in points]

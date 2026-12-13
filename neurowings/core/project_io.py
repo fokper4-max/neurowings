@@ -1,4 +1,4 @@
-"""Состояние проекта, привязанное к контрольной сумме разметки TPS."""
+"""Состояние проекта, привязанное к контрольным суммам скана и разметки TPS."""
 
 import hashlib
 import json
@@ -126,6 +126,50 @@ def tps_fingerprint(tps):
         return None
 
 
+def _scan_stamp(path):
+    if path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        return None
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None  # Проба без файла изображения.
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def remember_scan_version(image):
+    """Запомнить версию файла при открытии и после поворота в программе."""
+    image._opened_scan = _scan_stamp(image.path)
+
+
+def scan_unchanged(image):
+    original = getattr(image, "_opened_scan", None)
+    return original is None or original == _scan_stamp(image.path)
+
+
+def _scan_digest(image, source=None):
+    """Читать большой скан один раз за открытие, пока файл не менялся."""
+    path = Path(source or image.path)
+    stamp = _scan_stamp(path)
+    if stamp is None:
+        return None
+    cached = getattr(image, "_scan_digest_record", None)
+    if cached is None or cached[0] != stamp:
+        cached = (stamp, files_fingerprint([path]))
+        image._scan_digest_record = cached
+    return cached[1]
+
+
+def _scan_matches(image, data):
+    # Ранние проекты сохраняли только имя и размеры изображения.
+    if image.path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS:
+        return True
+    for axis in ("width", "height"):
+        size = getattr(image, axis)
+        if size and data.get(axis) and data[axis] != size:
+            return False
+    return "image_sha256" not in data or data["image_sha256"] == _scan_digest(image)
+
+
 def _read_project_data(path):
     if path.stat().st_size > 20 * 1024 * 1024:
         raise ValueError("Файл проекта слишком большой")
@@ -214,6 +258,12 @@ def verified_project(image, tps, *, fingerprint=None):
         if fingerprint is None and not tps_reserved_by_sibling(image.path, Path(tps)):
             fingerprint = tps_fingerprint(tps)
         if "tps_sha256" in data and data["tps_sha256"] == fingerprint:
+            if not _scan_matches(image, data):
+                image.tps_load_warning = (
+                    f"Скан «{image.path.name}» изменился. Прежние точки и замеры не загружены. "
+                    "Верните исходный скан или выполните новое распознавание."
+                )
+                return None
             return data
     return None
 
@@ -266,11 +316,14 @@ def project_owns_tps(image, tps):
                 and isinstance(data.get("wings"), list))
 
 
-def save_project(image, tps, *, external=False):
+def save_project(image, tps, *, external=False, image_source=None):
+    if image_source is None and not scan_unchanged(image):
+        raise OSError("Скан изменился на диске. Откройте его заново.")
     fingerprint = None if tps_reserved_by_sibling(image.path, Path(tps)) else tps_fingerprint(tps)
     if external and (fingerprint is None or fingerprint != image.external_tps_fingerprint):
         return False
     path, exists = _project_destination(image, tps)
+    scan_digest = _scan_digest(image, image_source)
 
     payload = {
         "schema": 1,
@@ -284,6 +337,8 @@ def save_project(image, tps, *, external=False):
         "tps_preserve_precision": image.tps_preserve_precision,
         "tps_origin": "external" if external else "neurowings",
     }
+    if scan_digest:
+        payload["image_sha256"] = scan_digest
     payload.update({name: str(getattr(image, name, "") or "") for name in FAMILY_FIELDS})
     payload.update(_sample_measurements(vars(image)))
     if external:
@@ -375,6 +430,8 @@ def load_project(image, tps, *, fingerprint=None):
             wing.p4_style_applied = str(value["p4_style_applied"])
         wing.template_points_pending = list(value.get("template_points_pending", []))
         wing.is_mirrored = bool(value.get("is_mirrored", False))
+        if value.get("recovery_method") in ("mirror", "padding"):
+            wing.recovery_method = value["recovery_method"]
         wings.append(wing)
     landmark_mode = data.get("landmark_mode")
     if landmark_mode is None:

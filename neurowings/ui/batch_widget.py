@@ -30,13 +30,16 @@ from ..core.data_models import ImageData
 from ..core.colony_analysis import (
     BREED_SCORE_MODE_EXCEL,
     BREED_SCORE_MODE_THRESHOLD_90,
-    MIN_FAMILY_WINGS,
+    MIN_ADVICE_WINGS, MIN_FAMILY_WINGS,
     normalize_breed_score_mode,
     ColonyAnalysisService,
 )
 
 
 _INCOMPLETE_SAMPLE = "Мало крыльев"
+_PRELIMINARY_SAMPLE = "Предварительно"
+_NO_DATA = "Нет данных"
+_DRONE_SAMPLE = "Трутни"
 
 SUITABILITY_CATEGORIES: Tuple[str, ...] = (
     "Элита",
@@ -44,7 +47,7 @@ SUITABILITY_CATEGORIES: Tuple[str, ...] = (
     "Селекция",
     "Себе и друзьям",
     "Не пригодна",
-    _INCOMPLETE_SAMPLE,
+    _INCOMPLETE_SAMPLE, _PRELIMINARY_SAMPLE, _NO_DATA, _DRONE_SAMPLE,
 )
 
 _SUITABILITY_COLORS_HEX: Dict[str, Tuple[str, str]] = {
@@ -55,6 +58,8 @@ _SUITABILITY_COLORS_HEX: Dict[str, Tuple[str, str]] = {
     "Себе и друзьям": ("#fff3bf", "#d97706"),
     "Не пригодна": ("#ffe3e3", "#c92a2a"),
     _INCOMPLETE_SAMPLE: ("#f1f3f5", "#495057"),
+    _PRELIMINARY_SAMPLE: ("#f1f3f5", "#495057"),
+    _NO_DATA: ("#f1f3f5", "#495057"),
 }
 
 _ALL_BREEDS_LABEL = "Все породы"
@@ -64,8 +69,10 @@ _MAX_PNG_ROWS = 60
 
 def _score_to_suitability(score: int, identified: int, total: Optional[int] = None) -> str:
     """Классифицировать пригодность семьи по 18-балльной шкале «Порода по крыльям» v.2.5 (5 категорий)."""
-    if total is not None and total < MIN_FAMILY_WINGS:
-        return _INCOMPLETE_SAMPLE
+    if total is not None and total < MIN_ADVICE_WINGS:
+        if total <= 0:
+            return _NO_DATA
+        return _INCOMPLETE_SAMPLE if total < MIN_FAMILY_WINGS else _PRELIMINARY_SAMPLE
     if int(identified) <= 0:
         return "Не пригодна"
     s = int(score)
@@ -78,6 +85,20 @@ def _score_to_suitability(score: int, identified: int, total: Optional[int] = No
     if s >= 5:
         return "Себе и друзьям"
     return "Не пригодна"
+
+
+def _set_drone_result(row, result):
+    """У трутней свой порог по CI. Не присваиваем им категорию рабочих пчёл."""
+    if result.drone_result is not None:
+        row["drone"] = True
+        row["verdict"] = result.drone_result.verdict_title
+        row["mean_ci"] = result.drone_result.ci.mean
+        if row["total"] >= MIN_ADVICE_WINGS:
+            row["suitability"] = _DRONE_SAMPLE
+
+
+def _worker_scores(rows):
+    return [r for r in rows if r.get("total") and not r.get("drone")]
 
 
 def _truncate_text(text: str, max_len: int) -> str:
@@ -437,8 +458,9 @@ class BatchResultsWidget(QWidget):
             }
 
         total_wings = sum(int(r.get("total", 0)) for r in rows)
-        match_vals = [float(r.get("breed_match_pct", 0.0)) for r in rows]
-        score_vals = [int(r.get("score", 0)) for r in rows]
+        scored = _worker_scores(rows)
+        match_vals = [float(r.get("breed_match_pct", 0.0)) for r in scored] or [0.0]
+        score_vals = [int(r.get("score", 0)) for r in scored] or [0]
 
         breed_counter: Counter = Counter()
         suit_counter: Counter = Counter()
@@ -450,7 +472,8 @@ class BatchResultsWidget(QWidget):
                     b_short = format_breed_ru(b_key, short=True)
                 else:
                     b_short = _HYBRID_BREED_LABEL
-            breed_counter[b_short] += 1
+            if r.get("total") and not r.get("drone"):
+                breed_counter[b_short] += 1
 
             suit = r.get("suitability") or _score_to_suitability(
                 int(r.get("score", 0)), int(r.get("identified", 0)), int(r.get("total", 0))
@@ -507,6 +530,8 @@ class BatchResultsWidget(QWidget):
             f"(мин {stats['score_min']} .. макс {stats['score_max']})"
         )
 
+        if not _worker_scores(self._raw_rows):
+            self.apiary_metrics_label.setText("Нет промеров рабочих пчёл для расчёта баллов.")
         sc = stats["suitability_counts"]
         self.apiary_suitability_label.setText(
             "Пригодность: "
@@ -515,14 +540,16 @@ class BatchResultsWidget(QWidget):
             f"<span style='color:#5c940d; font-weight:bold;'>Селекция: {sc['Селекция']}</span> | "
             f"<span style='color:#b35c00; font-weight:bold;'>Себе: {sc['Себе и друзьям']}</span> | "
             f"<span style='color:#c92a2a; font-weight:bold;'>Не пригодна: {sc['Не пригодна']}</span> | "
-            f"{_INCOMPLETE_SAMPLE}: {sc[_INCOMPLETE_SAMPLE]}"
+            f"{_INCOMPLETE_SAMPLE}: {sc[_INCOMPLETE_SAMPLE]} | "
+            f"{_PRELIMINARY_SAMPLE}: {sc[_PRELIMINARY_SAMPLE]} | {_NO_DATA}: {sc[_NO_DATA]} | "
+            f"{_DRONE_SAMPLE}: {sc[_DRONE_SAMPLE]}"
         )
         self.apiary_summary_frame.setVisible(True)
 
     @staticmethod
     def _row_bg_color(score: int, identified: int, total: int) -> QColor:
         suit = _score_to_suitability(score, identified, total)
-        if suit == _INCOMPLETE_SAMPLE:
+        if suit in (_INCOMPLETE_SAMPLE, _PRELIMINARY_SAMPLE, _NO_DATA):
             return QColor("#f1f3f5")
         if suit == "Элита":
             return QColor("#d3f9d8")
@@ -547,13 +574,22 @@ class BatchResultsWidget(QWidget):
             str(int(data["score"])),
         ]
 
+        if not data["total"]:
+            values[2:] = ["-"] * 6 + [_NO_DATA, "-"]
+        elif data.get("drone"):
+            values[2:4] = ["-", "-"]
+            values[8:] = [f"Трутни. {data['verdict']}", "-"]
+        elif data.get("suitability") == _PRELIMINARY_SAMPLE:
+            values[8] = f"{data['breed']} (предварительно)"
+
         if is_merged:
             bg_color = QColor("#e7f5ff")
             fg_color = QColor("#1a1a1a")
             row_font = QFont()
             row_font.setBold(True)
         else:
-            bg_color = self._row_bg_color(int(data["score"]), int(data["identified"]), int(data["total"]))
+            bg_color = (QColor("#f1f3f5") if data.get("drone") else
+                        self._row_bg_color(int(data["score"]), int(data["identified"]), int(data["total"])))
             fg_color = QColor("#1a1a1a")
             row_font = None
 
@@ -663,6 +699,7 @@ class BatchResultsWidget(QWidget):
             m_res = ColonyAnalysisService.analyze_wings(
                 m_wings,
                 target_breed=m_target_breed,
+                caste=merged_entry.get("caste", "worker"),
                 mating_mode=self.mating_mode,
                 breed_score_mode=score_mode,
             )
@@ -681,7 +718,7 @@ class BatchResultsWidget(QWidget):
                 "path": "__merged__",
                 "filename": merged_title,
                 "files_count": m_files,
-                "total": int(m_res.total),
+                "total": m_res.assessment_count,
                 "identified": int(m_res.identified),
                 "breed_match_pct": float(m_res.breed_match_pct),
                 "mean_ci": float(m_res.ci.mean),
@@ -692,13 +729,14 @@ class BatchResultsWidget(QWidget):
                 "breed_short": m_breed_short,
                 "breed_key": m_res.dominant_breed_str,
                 "score": int(m_res.total_score),
-                "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.total),
+                "suitability": _score_to_suitability(m_res.total_score, m_res.identified, m_res.assessment_count),
                 "verdict": m_res.verdict_title,
                 "queen_number": merged_entry.get("queen_number", ""),
                 "tergite_color": merged_entry.get("tergite_color", ""),
                 "comb_age": merged_entry.get("comb_age", ""),
                 "kausche_count": len(getattr(m_res, "kausche_outliers", []) or []),
             }
+            _set_drone_result(merged_data, m_res)
             self._merged_row = merged_data
             self.batch_results["__merged__"] = merged_data
 
@@ -712,7 +750,7 @@ class BatchResultsWidget(QWidget):
             )
             analysis_results = img_data.analysis_results
 
-            total = int(analysis_results.get("total", res.total))
+            total = res.assessment_count
             identified = int(analysis_results.get("identified", res.identified))
             breed_match_pct = float(analysis_results.get("breed_match_pct", res.breed_match_pct))
             mean_ci = float(analysis_results.get("mean_ci", res.ci.mean))
@@ -752,6 +790,7 @@ class BatchResultsWidget(QWidget):
                 "comb_age": getattr(img_data, "comb_age", ""),
                 "kausche_count": len(getattr(res, "kausche_outliers", []) or []),
             }
+            _set_drone_result(row_data, res)
             self._raw_rows.append(row_data)
             self.batch_results[path] = row_data
 
@@ -901,6 +940,12 @@ class BatchResultsWidget(QWidget):
                 suitability,
             ]
 
+            if not total:
+                row_vals[2:12] = [None] * 10
+            elif data.get("drone"):
+                row_vals[2:4] = [None, None]
+                row_vals[8:] = [_DRONE_SAMPLE, None, None, None, data["verdict"]]
+                suitability = _DRONE_SAMPLE
             merged_fill = PatternFill(start_color="e7f5ff", end_color="e7f5ff", fill_type="solid")
             suit_bg_hex, suit_fg_hex = _SUITABILITY_COLORS_HEX.get(suitability, ("#ffffff", "#1a1a1a"))
             suit_fill = PatternFill(
@@ -938,6 +983,7 @@ class BatchResultsWidget(QWidget):
 
         # 3 итоговые строки: Ср., Мин., Макс. строго по отдельным семьям (без дублирования __merged__)
         stats_rows = indiv_rows if indiv_rows else ([merged_row] if merged_row is not None else [])
+        stats_rows = _worker_scores(stats_rows)
         if stats_rows:
             summary_fill = PatternFill(start_color="e7f5ff", end_color="e7f5ff", fill_type="solid")
             summary_font = Font(bold=True, color="1a1a1a")
@@ -1353,6 +1399,9 @@ class BatchResultsWidget(QWidget):
                         ("Селекция (10-14)", sc["Селекция"], "#74b816"),
                         ("Себе и друзьям (5-9)", sc["Себе и друзьям"], "#f59f00"),
                         ("Не пригодна (<5)", sc["Не пригодна"], "#e03131"),
+                        ("Предварительно", sc[_PRELIMINARY_SAMPLE], "#868e96"),
+                        ("Мало или нет данных", sc[_NO_DATA] + sc[_INCOMPLETE_SAMPLE], "#adb5bd"),
+                        ("Трутни", sc[_DRONE_SAMPLE], "#868e96"),
                     ][::-1]
                     s_labels = [x[0] for x in suit_display]
                     s_counts = [x[1] for x in suit_display]
@@ -1457,62 +1506,71 @@ class BatchResultsWidget(QWidget):
                         str(score_i),
                         suit_i,
                     ])
+                    if not total_i:
+                        cell_texts[-1][3:11] = ["-"] * 8
+                    elif r.get("drone"):
+                        cell_texts[-1][3:5] = ["-", "-"]
+                        suit_i = _DRONE_SAMPLE
+                        cell_texts[-1][9:] = [_DRONE_SAMPLE, "-", _truncate_text(r["verdict"], 18)]
                     row_suits.append(suit_i)
 
                 # Итоговые строки (строго по всем отдельным семьям rows)
-                v_tot = [int(r.get("total", 0)) for r in rows]
-                v_id = [int(r.get("identified", 0)) for r in rows]
-                v_mp = [float(r.get("breed_match_pct", 0.0)) for r in rows]
-                v_ci = [float(r.get("mean_ci", 0.0)) for r in rows]
-                v_al = [float(r.get("alpatov_pct", 0.0)) for r in rows]
-                v_ds = [float(r.get("mean_dsa", 0.0)) for r in rows]
-                v_hi = [float(r.get("mean_hi", 0.0)) for r in rows]
-                v_sc = [int(r.get("score", 0)) for r in rows]
+                scored = _worker_scores(rows)
+                summary_rows_cells = []
+                if scored:
+                    v_tot = [int(r.get("total", 0)) for r in scored]
+                    v_id = [int(r.get("identified", 0)) for r in scored]
+                    v_mp = [float(r.get("breed_match_pct", 0.0)) for r in scored]
+                    v_ci = [float(r.get("mean_ci", 0.0)) for r in scored]
+                    v_al = [float(r.get("alpatov_pct", 0.0)) for r in scored]
+                    v_ds = [float(r.get("mean_dsa", 0.0)) for r in scored]
+                    v_hi = [float(r.get("mean_hi", 0.0)) for r in scored]
+                    v_sc = [int(r.get("score", 0)) for r in scored]
 
-                summary_rows_cells = [
-                    [
-                        "",
-                        "Ср.",
-                        f"{np.mean(v_tot):.1f}",
-                        f"{np.mean(v_id):.1f}",
-                        f"{np.mean(v_mp):.1f}%",
-                        f"{np.mean(v_ci):.3f}",
-                        f"{np.mean(v_al):.1f}%",
-                        f"{np.mean(v_ds):.2f}",
-                        f"{np.mean(v_hi):.3f}",
-                        "",
-                        f"{np.mean(v_sc):.1f}",
-                        "",
-                    ],
-                    [
-                        "",
-                        "Мин.",
-                        f"{int(np.min(v_tot))}",
-                        f"{int(np.min(v_id))}",
-                        f"{np.min(v_mp):.1f}%",
-                        f"{np.min(v_ci):.3f}",
-                        f"{np.min(v_al):.1f}%",
-                        f"{np.min(v_ds):.2f}",
-                        f"{np.min(v_hi):.3f}",
-                        "",
-                        f"{int(np.min(v_sc))}",
-                        "",
-                    ],
-                    [
-                        "",
-                        "Макс.",
-                        f"{int(np.max(v_tot))}",
-                        f"{int(np.max(v_id))}",
-                        f"{np.max(v_mp):.1f}%",
-                        f"{np.max(v_ci):.3f}",
-                        f"{np.max(v_al):.1f}%",
-                        f"{np.max(v_ds):.2f}",
-                        f"{np.max(v_hi):.3f}",
-                        "",
-                        f"{int(np.max(v_sc))}",
-                        "",
-                    ],
-                ]
+                    summary_rows_cells = [
+                        [
+                            "",
+                            "Ср.",
+                            f"{np.mean(v_tot):.1f}",
+                            f"{np.mean(v_id):.1f}",
+                            f"{np.mean(v_mp):.1f}%",
+                            f"{np.mean(v_ci):.3f}",
+                            f"{np.mean(v_al):.1f}%",
+                            f"{np.mean(v_ds):.2f}",
+                            f"{np.mean(v_hi):.3f}",
+                            "",
+                            f"{np.mean(v_sc):.1f}",
+                            "",
+                        ],
+                        [
+                            "",
+                            "Мин.",
+                            f"{int(np.min(v_tot))}",
+                            f"{int(np.min(v_id))}",
+                            f"{np.min(v_mp):.1f}%",
+                            f"{np.min(v_ci):.3f}",
+                            f"{np.min(v_al):.1f}%",
+                            f"{np.min(v_ds):.2f}",
+                            f"{np.min(v_hi):.3f}",
+                            "",
+                            f"{int(np.min(v_sc))}",
+                            "",
+                        ],
+                        [
+                            "",
+                            "Макс.",
+                            f"{int(np.max(v_tot))}",
+                            f"{int(np.max(v_id))}",
+                            f"{np.max(v_mp):.1f}%",
+                            f"{np.max(v_ci):.3f}",
+                            f"{np.max(v_al):.1f}%",
+                            f"{np.max(v_ds):.2f}",
+                            f"{np.max(v_hi):.3f}",
+                            "",
+                            f"{int(np.max(v_sc))}",
+                            "",
+                        ],
+                    ]
                 cell_texts.extend(summary_rows_cells)
                 row_suits.extend([None, None, None])
 

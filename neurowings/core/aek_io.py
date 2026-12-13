@@ -23,10 +23,8 @@ NeuroWings - Импорт и экспорт нативного формата AE
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .calculations import (
     calculate_dsa_excel,
@@ -39,6 +37,7 @@ from .calculations import (
 from .constants import ALLOWED_IMAGE_EXTENSIONS, BBOX_MARGIN, NUM_POINTS
 from .data_models import BBox, ImageData, Wing, WingAnalysis, WingPoint
 from .image_io import image_size
+from .project_io import _write_atomic, tps_fingerprint
 
 DEFAULT_AEK_DPI = 300
 
@@ -292,6 +291,8 @@ def save_aek_from_wings(
     width: int,
     height: int,
     aek_path: Union[Path, str],
+    *,
+    overwrite_sha256: Optional[str] = None,
 ) -> Path:
     """
     Сохранить список крыльев в нативный файл AEK формата "Порода пчел 1.0.2".
@@ -330,34 +331,33 @@ def save_aek_from_wings(
         for x, y in pts:
             lines.append(f"{_format_aek_coord(x)} {_format_aek_coord(y)}")
 
+    if len(lines) == 8:
+        raise ValueError("Нет полных крыльев для экспорта в .aek.")
     text = "\r\n".join(lines) + "\r\n"
     try:
         payload = text.encode("cp1251")
     except UnicodeEncodeError:
         payload = text.encode("utf-8")
 
-    fd, temp_path = tempfile.mkstemp(
-        prefix=path.name + ".",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-    finally:
-        if os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-
+    if overwrite_sha256 is not None:
+        if path.is_symlink() or tps_fingerprint(path) != overwrite_sha256:
+            raise OSError("Файл изменился. Выберите его заново.")
+        # Не заменяем старые резервные копии при повторном экспорте.
+        original = path.read_bytes()
+        backup = path.with_name(path.name + ".bak")
+        index = 1
+        while backup.exists() or backup.is_symlink():
+            index += 1
+            backup = path.with_name(f"{path.name}.{index}.bak")
+        _write_atomic(backup, original, create_only=True)
+        if tps_fingerprint(path) != overwrite_sha256:
+            raise OSError("Файл изменился во время экспорта. Выберите его заново.")
+    _write_atomic(path, payload, create_only=overwrite_sha256 is None)
     return path
 
 
-def save_aek_from_image(img_data: ImageData, aek_path: Union[Path, str]) -> Path:
+def save_aek_from_image(img_data: ImageData, aek_path: Union[Path, str], *,
+                        overwrite_sha256: Optional[str] = None) -> Path:
     """Сохранить разметку ImageData в файл AEK формата 'Порода пчел 1.0.2'."""
     image_path_str = str(img_data.path) if img_data.path else ""
     width = int(getattr(img_data, "width", 0) or 0)
@@ -381,4 +381,5 @@ def save_aek_from_image(img_data: ImageData, aek_path: Union[Path, str]) -> Path
         width=width,
         height=height,
         aek_path=Path(aek_path),
+        overwrite_sha256=overwrite_sha256,
     )

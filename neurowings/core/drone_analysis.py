@@ -10,8 +10,8 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .calculations import KARTASHOV_CI_BOUNDS
-from .colony_analysis import IndexStats
-from .constants import BREEDS
+from .colony_analysis import IndexStats, MIN_ADVICE_WINGS, sample_warning
+from .constants import BREEDS, BREED_SHORT_NAMES_RU
 from .data_models import wing_span_to_mm
 
 CASTE_WORKER = "worker"
@@ -189,9 +189,18 @@ class DroneColonyResult:
     verdict_status: str = "no_data"
     verdict_title: str = "Нет данных"
     recommendations: List[str] = field(default_factory=list)
+    auto_reference: bool = False
+
+    @property
+    def reference_label(self) -> str:
+        name = BREED_SHORT_NAMES_RU.get(self.target_breed)
+        if not name:
+            return "Ориентир не выбран"
+        source = "автовыбор по нормам рабочих пчёл" if self.auto_reference else "выбран вручную"
+        return f"Ориентир - {name} ({source})"
 
     def to_summary_dict(self) -> dict:
-        return asdict(self)
+        return {**asdict(self), "reference_label": self.reference_label}
 
 
 def _get(record, key, default=None):
@@ -211,7 +220,7 @@ def _stats(values):
 
 
 def analyze_drone_colony(wings, target_breed=None, hamuli_counts=None,
-                         extra_venation_flags=None, image_dpi=None) -> DroneColonyResult:
+                         extra_venation_flags=None, image_dpi=None, *, auto_reference=False) -> DroneColonyResult:
     """Принять скан или промеры. Данные задних крыльев задаются отдельной пробой.
 
     breed_fit_pct - процент трутней, прошедших индивидуальный нижний порог КИ.
@@ -246,7 +255,8 @@ def analyze_drone_colony(wings, target_breed=None, hamuli_counts=None,
         hindwing = analyze_hindwing_traits(hamuli_counts, extra_venation_flags,
                                            target_breed=target_breed)
     result = DroneColonyResult(
-        target_breed=target_breed, valid_count=n, ci=ci, dsa=_stats(indices["DsA"]),
+        target_breed=target_breed, auto_reference=auto_reference,
+        valid_count=n, ci=ci, dsa=_stats(indices["DsA"]),
         hi=_stats(indices["HI"]), ci_histogram=build_drone_ci_histogram(ci.values),
         below_class_11_count=below, below_class_11_pct=100 * below / n if n else 0.0,
         sub_unit_count=sum(value < 1 for value in ci.values),
@@ -261,8 +271,9 @@ def analyze_drone_colony(wings, target_breed=None, hamuli_counts=None,
     result.verdict_status = "conditional"
     result.verdict_title = "Условно годна - нужен контроль"
     if standard is None:
-        result.recommendations.append("Выберите породу, чтобы оценить отцовскую семью.")
-        return result
+        result.verdict_title = "Нужен ориентир сравнения"
+        result.recommendations.append("Выберите эталон на вкладке «Интерпретация».")
+        return _apply_sample_warning(result)
 
     low = sum(value < standard["min_wing_ci"] for value in ci.values)
     result.breed_fit_pct = 100 * (n - low) / n
@@ -288,4 +299,16 @@ def analyze_drone_colony(wings, target_breed=None, hamuli_counts=None,
             result.verdict_title = "Годна как отцовская семья"
     if result.size_check["status"] == "suspect":
         result.recommendations.append(result.size_check["note"])
+    return _apply_sample_warning(result)
+
+
+def _apply_sample_warning(result: DroneColonyResult) -> DroneColonyResult:
+    # Сохраняем verdict_status для проверки численных порогов по CI.
+    if result.valid_count < MIN_ADVICE_WINGS:
+        result.verdict_title, advice = sample_warning(result.valid_count)
+        result.recommendations.insert(0, advice)
+    elif result.auto_reference and result.target_breed in DRONE_BREED_STANDARDS:
+        # При автовыборе пороги относятся к гипотезе, а не к подтверждённой породе.
+        result.verdict_title = "Предварительное сравнение"
+        result.recommendations.insert(0, "Порода не подтверждена. Уточните эталон на вкладке «Интерпретация».")
     return result

@@ -509,11 +509,46 @@ def _read_coordinate_rows(content):
     return records
 
 
+def _identifly_png_record(value, path, width, height):
+    """IdentiFly пишет в PNG экранные координаты, в CSV отсчёт Y идёт снизу."""
+    fields = {}
+    for item in value.split(";"):
+        name, sep, raw = item.partition(":")
+        key = name.strip().casefold()
+        if sep and key in ("landmarks", "resolution"):
+            if key in fields:
+                raise ValueError(f"IdentiFly: повторяется поле {key}")
+            fields[key] = raw.strip()
+    if "landmarks" not in fields:
+        return None
+    tokens = fields["landmarks"].split()
+    if len(tokens) != 38:
+        raise ValueError("IdentiFly: ожидаются 19 пар координат в блоке landmarks")
+    coords = [_number(token) for token in tokens]
+    points = []
+    for x, y in zip(coords[::2], coords[1::2]):
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError("IdentiFly: точка за пределами снимка")
+        points.append((x, height - y))
+    record = _record(points, image=path.name)
+    if fields.get("resolution"):
+        # В метаданных хранится число пикселей на метр.
+        resolution = _number(fields["resolution"])
+        if resolution > 0:
+            record["dpi"] = resolution * 0.0254
+    return record
+
+
 def _load_drawwing_png(path):
     from PIL import Image
 
     with Image.open(path) as image:
         image.load()  # В PNG текстовые блоки могут идти после пикселей.
+        for key, value in image.info.items():
+            if key.casefold() == "identifly" and isinstance(value, str):
+                embedded = _identifly_png_record(value, path, image.width, image.height)
+                if embedded is not None:
+                    return [embedded], [path]
         for key, value in image.info.items():
             if not isinstance(value, str):
                 continue

@@ -45,7 +45,29 @@ class _InheritedWorkerCaste(str):
 _DEFAULT_CASTE = _InheritedWorkerCaste("worker")
 
 
-MIN_FAMILY_WINGS = 15
+MIN_FAMILY_WINGS = 15  # С этого объёма пробы сравниваем баллы в рейтинге.
+MIN_ADVICE_WINGS = 24
+TARGET_WINGS = 30
+
+
+def sample_warning(count: int) -> Tuple[str, str]:
+    """До 24 пригодных крыльев показываем промеры, но не оцениваем семью для разведения."""
+    if count == 0:
+        return "Нет пригодных крыльев", "Проверьте разметку и галочки напротив крыльев."
+    if count >= MIN_ADVICE_WINGS:
+        return "", ""
+    title = "Мало крыльев для оценки семьи" if count < MIN_FAMILY_WINGS else "Предварительно"
+    return title, (
+        f"Учтено крыльев: {count}. Для вывода о семье нужно хотя бы {MIN_ADVICE_WINGS}. "
+        f"До {TARGET_WINGS} не хватает ещё {TARGET_WINGS - count}."
+    )
+
+
+def _complete_measurements(wing: Wing) -> bool:
+    a = wing.analysis
+    return bool(a and a.is_valid and all(
+        v is not None and math.isfinite(v) for v in (a.CI, a.DsA, a.HI)
+    ) and a.CI > 0 and a.HI > 0)
 
 
 HYBRIDIZATION_LABELS = {
@@ -140,10 +162,21 @@ class ColonyAnalysisResult:
     drone_result: Optional[object] = None
     multivariate_result: Optional[object] = None
 
+    @property
+    def assessment_count(self) -> int:
+        """Полные тройки для рабочих пчёл, измеренные CI для трутней."""
+        if self.drone_result is not None:
+            return self.drone_result.valid_count
+        # Сводки прежнего формата хранили только total без списка номеров.
+        if not self.total_wings_all and not self.wing_numbers_valid:
+            return self.valid_count or self.total
+        return len(self.wing_numbers_valid)
+
     def to_summary_dict(self) -> Dict[str, object]:
         """Словарь для сохранения в ImageData.analysis_results."""
         summary = {
             "total": self.total,
+            "assessment_count": self.assessment_count,
             "total_all": self.total_wings_all,
             "disabled_count": self.disabled_wings_count,
             "identified": self.identified,
@@ -174,7 +207,19 @@ class ColonyAnalysisResult:
             "science_mode": self.science_mode,
         }
         if self.drone_result is not None:
-            summary["drone_verdict"] = self.drone_result.verdict_title
+            drone = self.drone_result
+            # Сводная таблица читает числовые поля до выбора режима отображения.
+            # Как в QR, ноль у трутней означает, что шкала рабочих пчёл не применяется.
+            summary.update(score=0, breed_score_mode=None, breed_match_pct=0.0, identified=0,
+                           drone_verdict=drone.verdict_title, verdict_title=drone.verdict_title,
+                           drone_reference=drone.reference_label,
+                           verdict_recommendation=" ".join(drone.recommendations))
+            for name, stats in (("ci", drone.ci), ("dsa", drone.dsa), ("hi", drone.hi)):
+                summary[f"mean_{name}"] = stats.mean
+                summary[f"std_{name}"] = stats.std
+                summary[f"cv_{name}"] = stats.cv
+            summary["alpatov_pct"] = (sum(ci_to_alpatov(ci) * 100 for ci in drone.ci.values)
+                                      / drone.valid_count if drone.valid_count else 0.0)
         if self.multivariate_result is not None:
             centroid = self.multivariate_result.centroid_result
             summary["mahalanobis_breed"] = centroid.best_breed if centroid is not None else None
@@ -265,6 +310,9 @@ def _build_verdict(
     mode_tag = " (режим: свободноспаренная матка)" if is_free else ""
     if total == 0:
         return ("Нет активных крыльев для расчёта", "Отметьте крылья в таблице или распознайте скан.", "neutral")
+    if total < MIN_ADVICE_WINGS:
+        title, advice = sample_warning(total)
+        return title + mode_tag, advice, "neutral"
     if identified == 0 and not (is_free and means_in_expanded_breed):
         return (
             f"Помесь / вне стандарта чистых пород{mode_tag}",
@@ -355,14 +403,19 @@ class ColonyAnalysisService:
 
         ready_wings = [wing for wing in (wings or []) if not getattr(wing, "template_points_pending", False)]
         if result.caste == "drone":
+            if result.eval_breed is None and target_breed in BREEDS:
+                result.eval_breed = target_breed
+                result.eval_breed_ru = format_breed_ru(target_breed)
             result.drone_result = analyze_drone_colony(
                 ready_wings,
                 target_breed=result.eval_breed,
+                auto_reference=target_breed not in BREEDS,
                 hamuli_counts=hamuli_counts,
                 extra_venation_flags=extra_venation_flags,
                 image_dpi=image_dpi,
             )
         if science_mode:
+            ready_wings = [w for w in ready_wings if w.analysis is None or _complete_measurements(w)]
             # Сразу после загрузки точки уже есть, а обычные индексы ещё не рассчитаны.
             has_19 = any(
                 len(getattr(wing, "points_19", ())) == 19 for wing in ready_wings
@@ -416,34 +469,41 @@ class ColonyAnalysisService:
         kausche_angles: List[float] = []
         wing_spans_mm: List[float] = []
 
-        for wing_num, w in active_entries:
-            if w.analysis:
-                span_mm = getattr(w.analysis, "wing_span_mm", None)
-                if span_mm is None:
-                    span_mm = wing_span_to_mm(getattr(w.analysis, "wing_span_px", 0.0), image_dpi)
-                if span_mm is not None and 1.5 <= span_mm <= 12.0:
-                    wing_spans_mm.append(span_mm)
-            if w.analysis and w.analysis.is_valid:
-                valid_numbers.append(wing_num)
-                angle = getattr(w.analysis, "kausche_angle", 0.0)
-                allow_zero = False
-                if angle == 0.0:
-                    measured = getattr(w.analysis, "kausche_angle_measured", None)
-                    if measured is None:
-                        measured = measure_kausche_angle(w.get_active_points()) == 0.0
-                    allow_zero = measured
-                if math.isfinite(angle) and (angle > 0.0 or allow_zero):
-                    kausche_angles.append(angle)
-                    if is_kausche_outlier(angle, allow_zero=allow_zero):
-                        res.kausche_outliers.append(wing_num)
-                if w.analysis.CI > 0:
-                    ci_values.append(float(w.analysis.CI))
-                    alpatov_values.append(ci_to_alpatov(w.analysis.CI) * 100.0)
-                dsa_values.append(float(w.analysis.DsA))
-                if w.analysis.HI > 0:
-                    hi_values.append(float(w.analysis.HI))
+        # valid_count хранит число крыльев с принятой разметкой. У импортированных
+        # промеров отдельные индексы могут отсутствовать даже при is_valid=True.
+        res.valid_count = sum(1 for _, w in active_entries if w.analysis and w.analysis.is_valid)
+        measured_entries = [(num, w) for num, w in active_entries if _complete_measurements(w)]
+        if not measured_entries:
+            res.verdict_title, res.verdict_recommendation = sample_warning(0)
+            res.dominant_breed_ru = res.eval_breed_ru = "Нет данных"
+            res.ci_hybrid = res.dsa_hybrid = res.hi_hybrid = "нет данных"
+            res.ci_integrity = res.hi_integrity = "нет данных"
+            res.bimodality = analyze_ruttner_ci_distribution([])
+            res.wing_size_warning = _wing_size_warning(res.comb_age, None)
+            return res
 
-        res.valid_count = len(valid_numbers)
+        for wing_num, w in measured_entries:
+            span_mm = getattr(w.analysis, "wing_span_mm", None)
+            if span_mm is None:
+                span_mm = wing_span_to_mm(getattr(w.analysis, "wing_span_px", 0.0), image_dpi)
+            if span_mm is not None and 1.5 <= span_mm <= 12.0:
+                wing_spans_mm.append(span_mm)
+            valid_numbers.append(wing_num)
+            angle = getattr(w.analysis, "kausche_angle", 0.0)
+            allow_zero = False
+            if angle == 0.0:
+                measured = getattr(w.analysis, "kausche_angle_measured", None)
+                if measured is None:
+                    measured = measure_kausche_angle(w.get_active_points()) == 0.0
+                allow_zero = measured
+            if math.isfinite(angle) and (angle > 0.0 or allow_zero):
+                kausche_angles.append(angle)
+                if is_kausche_outlier(angle, allow_zero=allow_zero):
+                    res.kausche_outliers.append(wing_num)
+            ci_values.append(float(w.analysis.CI))
+            alpatov_values.append(ci_to_alpatov(w.analysis.CI) * 100.0)
+            dsa_values.append(float(w.analysis.DsA))
+            hi_values.append(float(w.analysis.HI))
         res.wing_numbers_valid = valid_numbers
         if kausche_angles:
             res.kausche_mean_deg = sum(kausche_angles) / len(kausche_angles)
@@ -460,11 +520,11 @@ class ColonyAnalysisService:
         primary_breeds = get_active_primary_breeds()
         primary_set = set(primary_breeds)
         classic_identified = {
-            wing_num for wing_num, w in active_entries
+            wing_num for wing_num, w in measured_entries
             if w.analysis and w.analysis.breeds and any(b in primary_set for b in w.analysis.breeds)
         }
         all_identified = {
-            wing_num for wing_num, w in active_entries if w.analysis and w.analysis.is_identified
+            wing_num for wing_num, w in measured_entries if w.analysis and w.analysis.is_identified
         }
         if target_breed and target_breed not in ("auto",) and target_breed not in primary_set:
             identified_numbers = all_identified
@@ -472,11 +532,11 @@ class ColonyAnalysisService:
             identified_numbers = classic_identified or all_identified
         res.identified = len(identified_numbers)
         res.wings_out_of_all_breeds = [
-            wing_num for wing_num, _ in active_entries if wing_num not in identified_numbers
+            wing_num for wing_num, _ in measured_entries if wing_num not in identified_numbers
         ]
-        res.not_identified = res.total - res.identified
-        res.id_wings_pct = 100.0 * res.identified / res.total if res.total > 0 else 0.0
-        res.not_id_pct = 100.0 * res.not_identified / res.total if res.total > 0 else 0.0
+        res.not_identified = res.assessment_count - res.identified
+        res.id_wings_pct = 100.0 * res.identified / res.assessment_count
+        res.not_id_pct = 100.0 * res.not_identified / res.assessment_count
 
         res.ci = _compute_index_stats(ci_values)
         res.dsa = _compute_index_stats(dsa_values)
@@ -488,7 +548,7 @@ class ColonyAnalysisService:
 
         # Подсчёт числа крыльев по всем породам справочника
         breed_counts: Dict[str, int] = {b: 0 for b in BREEDS}
-        for _, w in active_entries:
+        for _, w in measured_entries:
             if w.analysis and w.analysis.breeds:
                 for b in w.analysis.breeds:
                     if b in breed_counts:
@@ -564,10 +624,7 @@ class ColonyAnalysisService:
             hi_lo, hi_hi = br["HI"]
             hi_exp = exp_factor * (hi_hi - hi_lo)
 
-            for wing_num, w in active_entries:
-                if not w.analysis or not w.analysis.is_valid:
-                    res.wings_out_of_eval_breed.append(wing_num)
-                    continue
+            for wing_num, w in measured_entries:
                 ci_ok = (ci_lo - ci_exp) <= w.analysis.CI <= (ci_hi + ci_exp)
                 dsa_ok = (dsa_lo - dsa_exp) <= w.analysis.DsA <= (dsa_hi + dsa_exp)
                 hi_ok = (hi_lo - hi_exp) <= w.analysis.HI <= (hi_hi + hi_exp)
@@ -583,7 +640,7 @@ class ColonyAnalysisService:
                     and (hi_lo - hi_exp) <= res.hi.mean <= (hi_hi + hi_exp)
                 )
         else:
-            for wing_num, w in active_entries:
+            for wing_num, w in measured_entries:
                 if w.analysis and w.analysis.is_identified:
                     res.wings_in_eval_breed.append(wing_num)
                 else:
@@ -591,7 +648,7 @@ class ColonyAnalysisService:
 
         # 1. Штраф за неидентифицированные крылья:
         # В Excel «Порода по крыльям» v.2.5 (лист «Анализ» строка 4): «За каждые 5% (после округления) начисляется "-1"»
-        res.penalty_not_id = -int(math.floor(res.not_id_pct / 5.0 + 0.5)) if res.total > 0 else 0
+        res.penalty_not_id = -int(math.floor(res.not_id_pct / 5.0 + 0.5))
 
         # 2. Вероятностная оценка и баллы (-5..5)
         res.breed_score_mode = score_mode
@@ -673,7 +730,7 @@ class ColonyAnalysisService:
         res.verdict_title, res.verdict_recommendation, res.verdict_level = _build_verdict(
             res.total_score,
             res.eval_breed_ru,
-            res.total,
+            res.assessment_count,
             res.identified if not (target_breed and target_breed in BREEDS) else len(res.wings_in_eval_breed),
             mating_mode=mating_mode,
             means_in_expanded_breed=means_in_expanded_breed,
@@ -727,7 +784,7 @@ class ColonyAnalysisService:
             points_y_origin="top" if getattr(image_data, "height", 0) else "bottom",
         )
         if wings and isinstance(getattr(image_data, "analysis_results", None), dict):
-            for key in ("drone_verdict", "mahalanobis_breed", "cva_cv1", "cva_cv2", "cva_breed",
+            for key in ("drone_verdict", "drone_reference", "mahalanobis_breed", "cva_cv1", "cva_cv2", "cva_breed",
                         "cva_explained_variance"):
                 image_data.analysis_results.pop(key, None)
             image_data.analysis_results.update(result.to_summary_dict())

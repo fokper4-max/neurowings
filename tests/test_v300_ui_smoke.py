@@ -209,6 +209,14 @@ class UiSmokeTests(UiSmokeCase):
         window.tab_widget.setCurrentWidget(window.global_interpretation_widget)
         self.app.processEvents()
         text = window.global_interpretation_widget.text_edit.toPlainText()
+        self.assertIn("по нормам рабочих пчёл", text)
+        self.assertNotIn("Не пригодна для случного пункта", text)
+        # Категорический вывод допустим только после явного выбора эталона.
+        combo = window.interpretation_widget.breed_combo
+        combo.setCurrentIndex(combo.findData("Mellifera"))
+        self.app.processEvents()
+        text = window.global_interpretation_widget.text_edit.toPlainText()
+        self.assertIn("вручную", text)
         self.assertIn("Не пригодна для случного пункта", text)
         self.assertNotIn("Элита", text)
         self.assertNotIn("18/18", text)
@@ -227,8 +235,11 @@ class UiSmokeTests(UiSmokeCase):
         with patch.object(window, "_process_images") as process:
             self._action(window, "Забыть .tps и распознать с нуля").trigger()
         process.assert_called_once_with([image.path], force=True)
-        self.assertEqual((image.landmark_mode, image.tps19_format, image.tps_decimal_sep), (8, None, ","))
+        self.assertEqual((image.landmark_mode, image.tps_decimal_sep), (19, "."))
+        self.assertTrue(image.tps19_format)
+        self.assertEqual(len(image.wings[0].points_19), 19)
         window._on_finished({str(image.path): [classic]})
+        self.assertEqual((image.landmark_mode, image.tps19_format, image.tps_decimal_sep), (8, None, ","))
         window.act_mode_add.trigger()
         for point in classic.points:
             window.view.scene_clicked.emit(point.x + 30, point.y)
@@ -985,7 +996,12 @@ class UiSmokeTests(UiSmokeCase):
         interpretation = window.interpretation_widget
         window.tab_widget.setCurrentWidget(interpretation)
         words = interpretation.text_edit.toPlainText()
-        for value in ("Режим: Трутни (отцовская семья)", "1.70", "< 1.40", "20.5", widget.last_result.drone_result.verdict_title):
+        from neurowings.core.drone_analysis import DRONE_BREED_STANDARDS
+        drone = widget.last_result.drone_result
+        standard = DRONE_BREED_STANDARDS.get(drone.target_breed)
+        if standard:
+            self.assertIn(f"порог {standard['min_mean_ci']:.2f}", words)
+        for value in ("Режим: Трутни (отцовская семья)", drone.reference_label, "< 1.40", "20.5", drone.verdict_title):
             self.assertIn(value, words)
         window.current_image.scutum_width_mm = 4.31
         for module, export in (("interpretation_widget", interpretation._export_pdf),

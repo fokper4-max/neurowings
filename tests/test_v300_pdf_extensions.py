@@ -116,6 +116,26 @@ class PassportV300PdfTests(unittest.TestCase):
                 self.assertEqual(verified["status"], "valid")
                 self.assertEqual(verified["payload"], payload)
 
+    @patch.dict("os.environ", {"NEUROWINGS_PASSPORT_SIGNING_KEY": ""})
+    def test_drone_qr_readable_at_different_view_scales(self):
+        import fitz
+
+        image, result = self.unfit_drone_sample()
+        target = self.root / "Проверка масштаба.pdf"
+        pdf_passport.generate_pdf_passport(image, target, analysis_result=result)
+        with fitz.open(target) as doc:
+            page = doc[0]
+            qr, = page.get_images()
+            rect, = page.get_image_rects(qr)
+            for dpi in (400, 450, 500):
+                with self.subTest(dpi=dpi):
+                    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, clip=rect + (-4, -4, 4, 4))
+                    pixels = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+                    url, _, _ = cv2.QRCodeDetector().detectAndDecode(pixels)
+                    self.assertTrue(url.startswith("https://pchelovodam.ru/verify?t="))
+                    token, = parse_qs(urlsplit(url).query)["t"]
+                    self.assertEqual(decode_passport_token(token)["fam"], image.path.stem)
+
     def test_drone_qr_fallback_and_explicit_verdict(self):
         image, result = self.unfit_drone_sample()
         payload = build_passport_payload(result, image.path.stem)

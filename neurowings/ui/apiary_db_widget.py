@@ -249,7 +249,7 @@ class ApiaryDbWidget(QWidget):
         self.history_table.setRowCount(len(history))
         for index, record in enumerate(history):
             values = [record['measured_year'], record['sample_size'], record['eval_breed'],
-                      f'{record["total_score"]}/{record["max_score"]}',
+                      'Трутни' if record['caste'] == 'drone' else f'{record["total_score"]}/{record["max_score"]}',
                       record['ci_mean'], record['dsa_mean'], record['hi_mean']]
             for col, value in enumerate(values):
                 self.history_table.setItem(index, col, QTableWidgetItem(str(value)))

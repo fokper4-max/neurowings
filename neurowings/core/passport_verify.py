@@ -64,6 +64,7 @@ def build_passport_payload(
     day = passport_date.isoformat()
     caste = caste or getattr(res, "caste", None)
     drone_result = getattr(res, "drone_result", None)
+    stats = drone_result or res
     is_drone = caste == "drone" or bool(drone_verdict) or drone_result is not None
 
     payload = {
@@ -74,10 +75,10 @@ def build_passport_payload(
         "br": res.eval_breed or "Hybrid",
         "sc": 0 if is_drone else int(res.total_score),
         "mx": 0 if is_drone else int(res.max_possible_score),
-        "n": int(res.total),
-        "ci": [round(float(res.ci.mean), 3), round(float(res.ci.std), 3)],
-        "dsa": [round(float(res.dsa.mean), 2), round(float(res.dsa.std), 2)],
-        "hi": [round(float(res.hi.mean), 3), round(float(res.hi.std), 3)],
+        "n": int(res.assessment_count),
+        "ci": [round(float(stats.ci.mean), 3), round(float(stats.ci.std), 3)],
+        "dsa": [round(float(stats.dsa.mean), 2), round(float(stats.dsa.std), 2)],
+        "hi": [round(float(stats.hi.mean), 3), round(float(stats.hi.std), 3)],
     }
     if is_drone:
         verdict_title = drone_verdict or getattr(drone_result, "verdict_title", None) or "Нет данных"
@@ -182,7 +183,7 @@ def make_qr_matrix(url: str) -> Optional[np.ndarray]:
     except ImportError:
         return None
     qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M,
-                       box_size=1, border=2)
+                       box_size=1, border=4)
     qr.add_data(url)
     qr.make(fit=True)
     return np.where(qr.get_matrix(), np.uint8(0), np.uint8(255))

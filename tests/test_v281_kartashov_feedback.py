@@ -122,6 +122,7 @@ class TestVersionedExeUpdate(IsolatedFeedbackTest):
 
         paths = (
             (r'C:\Users\RUNNER~1\dir with spaces\apply update.ps1', '-File "', True),
+            (r'C:\Users\Тест\dir with spaces\apply update.ps1', '-EncodedCommand ', False),
             (r'C:\Users\O’Connor\apply update.ps1', '-EncodedCommand ', False),
         )
         for raw_path, expected, is_file in paths:
@@ -463,8 +464,8 @@ class TestFeedbackSourceConsistency(IsolatedFeedbackTest):
         guide = (ROOT / 'installer/USER_GUIDE.md').read_text(encoding='utf-8')
         self.assertIn('24-30 передних крыльев', guide)
 
-    def test_release_281_is_current_in_all_five_files(self):
-        self.assertEqual(APP_VERSION, '2.8.1')
+    def test_release_283_is_current_in_all_five_files(self):
+        self.assertEqual(APP_VERSION, '2.8.3')
         patterns = {
             'neurowings/core/constants.py': r'^APP_VERSION\s*=\s*[\"\']([^\"\']+)[\"\']',
             'run.py': r'RUN\s*\(v([^\)]+)\)',

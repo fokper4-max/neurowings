@@ -43,6 +43,9 @@ If you need neural processing locally, copy the trained model files into
 
 ## Building EXE on the build PC
 
+Для выпуска с активацией Pro и Lab добавьте открытый ключ издателя по
+[инструкции](docs/OFFLINE_LICENSE.md). Без него сборка работает в режиме Free.
+
 Make sure the build PC has:
 
 - Python installed

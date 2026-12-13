@@ -170,6 +170,8 @@ jobs:
           python -m pip install --only-binary=:all: --target $pdfTestDeps PyMuPDF==1.27.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:PYTHONPATH = $pdfTestDeps
+          # В режиме offscreen у Qt нет системных шрифтов без явного пути.
+          $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts'
           python -c "import fitz; from matplotlib import font_manager; font_manager.findfont('DejaVu Sans'); print('PDF test dependency and matplotlib font cache ready')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X faulthandler -u -m unittest discover -s tests -p "test_*.py" -v
@@ -209,6 +211,7 @@ jobs:
       - name: Check version sync and build PyInstaller OneFile EXE
         shell: pwsh
         env:
+          NEUROWINGS_LICENSE_PUBLIC_KEY: ${{ vars.NEUROWINGS_LICENSE_PUBLIC_KEY }}
           PYTHONUTF8: '1'
           YOLO_OFFLINE: 'true'
           YOLO_AUTOINSTALL: 'false'
@@ -291,6 +294,8 @@ jobs:
           pyz_modules = set(pyz_reader.toc.keys())
 
           required_modules = [
+              "_nw_license_issuer",
+              "cryptography.hazmat.primitives.asymmetric.ed25519",
               "matplotlib.backends.backend_pdf",
               "matplotlib.backends.backend_agg",
               "matplotlib.backends._backend_pdf_ps",
