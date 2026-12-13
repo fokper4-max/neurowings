@@ -8,6 +8,10 @@ on:
         required: false
         type: boolean
         default: true
+      stage_draft:
+        description: 'Prepare a private draft for review without publishing'
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -258,7 +262,7 @@ jobs:
           "EXE_SIZE_BYTES=$sizeBytes" >> $env:GITHUB_ENV
           Write-Host "Built $targetName ($sizeBytes bytes), SHA256=$sha"
 
-          # Verify all 5 models, required data assets, and critical PYZ modules are embedded inside OneFile CArchive
+          # Verify all 6 models, required data assets, and critical PYZ modules are embedded inside OneFile CArchive
           @'
           import json
           import os
@@ -276,6 +280,12 @@ jobs:
           missing = [m for m in manifest if m not in names]
           if missing:
               raise SystemExit(f"Models missing in EXE: {missing}")
+
+          import hashlib
+          refiner = "neurowings/assets/landmarks_24.npz"
+          entries = [k for k in toc_keys if str(k).replace(chr(92), "/") == refiner]
+          if len(entries) != 1 or hashlib.sha256(reader.extract(entries[0])).digest() != hashlib.sha256(Path(refiner).read_bytes()).digest():
+              raise SystemExit("Missing or incorrect landmark model inside EXE")
 
           required_assets = [
               "DejaVuSans.ttf",
@@ -306,6 +316,7 @@ jobs:
               "openpyxl.styles",
               "certifi",
               "neurowings.core.ai_interpreter",
+              "neurowings.workers.landmark_refiner",
               "neurowings.core.aek_io",
               "neurowings.core.breed_standards",
               "neurowings.ui.breed_standards_dialog",
@@ -317,7 +328,7 @@ jobs:
               raise SystemExit(f"Required modules missing in {pyz_name}: {missing_modules}")
 
           print(
-              f"CArchive verification OK: 5 models, {len(required_assets)} assets "
+              f"CArchive verification OK: 6 models, {len(required_assets)} assets "
               f"({', '.join(required_assets)}), and {len(required_modules)} critical modules "
               f"embedded in {pyz_name} ({len(pyz_modules)} total modules)."
           )
@@ -493,8 +504,19 @@ jobs:
             release_notes.md
           retention-days: 7
 
+      - name: Stage a new release for review
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.stage_draft }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:RELEASE_TAG $env:EXE_PATH $env:SHA_PATH `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft `
+            --title "NeuroWings $env:APP_VERSION" --notes-file release_notes.md
+          if ($LASTEXITCODE -ne 0) { throw "Draft release failed" }
+
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        if: ${{ github.event_name == 'push' || (inputs.publish_release && !inputs.stage_draft) }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

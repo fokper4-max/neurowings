@@ -32,6 +32,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from ..core.image_io import image_size, read_rgb
 from .scan_recovery import scan_with_retries
 from .point_consensus import refine_points
+from .landmark_refiner import refine_crop
 from ..core.constants import (
     YOLO_TO_WINGSDIG, YOLO_DET_IMAGE_SIZE, YOLO_DET_CONFIDENCE,
     YOLO_POSE_IMAGE_SIZE, YOLO_POSE_CONFIDENCE, BBOX_MARGIN,
@@ -1770,6 +1771,9 @@ class ProcessingWorker(QThread):
                     final_points, s1_wd, s2_wd, pr1_wd, pr2_wd, raw, c_bgr_s,
                     (x1m, y1m), sc, cls._snap_vein_ray_intersection,
                 )
+
+                # Оригинал без изменения масштаба. Новая сеть сразу выдаёт порядок WingsDig.
+                final_points = refine_crop(crop_bgr, final_points, (x1m, y1m), device)
 
         return final_points, s1_wd
 

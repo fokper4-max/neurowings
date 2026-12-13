@@ -169,12 +169,13 @@ class ApiaryTests(unittest.TestCase):
                                        sample_size=30, ci_mean=2.34567, ci_std=.12345,
                                        dsa_mean=-2.345, dsa_std=.987, hi_mean=.98765, hi_std=.04567)
         path = self.path.with_suffix('.pdf')
-        for stored_id, day in [('legacy-id', measured), ('NW-20240229-AbCd1234', date.today().isoformat())]:
-            with self.subTest(stored_id=stored_id):
+        for stored_id, day in [('legacy-id', measured), ('legacy-id', '2026-12-13'),
+                               ('NW-20240229-AbCd1234', date.today().isoformat())]:
+            with self.subTest(stored_id=stored_id, day=day):
                 with self.db.connection:
                     self.db.connection.execute(
                         'UPDATE morphometry_records SET passport_id=?, measured_date=?',
-                        (stored_id, measured if stored_id == 'legacy-id' else '2025-02-30'))
+                        (stored_id, day if stored_id == 'legacy-id' else '2025-02-30'))
                 generate_breeding_passport_360_pdf(self.db, self.cid, path)
                 with fitz.open(path) as doc:
                     page = doc[1]
