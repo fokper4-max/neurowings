@@ -52,6 +52,15 @@ POSE_BATCH_SIZE = 16
 BEST_PIPELINE = ['portable', 'portable', 'mac', 'portable', 'mac', 'mac', 'mac', 'mac']
 
 
+def _refine_first_points(img_rgb, wings):
+    try:
+        from .first_point import refine_scan
+        return refine_scan(img_rgb, wings)
+    except Exception:
+        logger.warning("Пропущено локальное уточнение первой точки", exc_info=True)
+        return wings
+
+
 class ProcessingWorker(QThread):
     """Воркер для обработки изображений в фоновом потоке с адаптацией под железо"""
 
@@ -809,6 +818,9 @@ class ProcessingWorker(QThread):
                 point_sources=['bbox'] * 8,
             )
             wing.analyze(image_height=h, image_width=w)
+            if (local_refinement and has_refiners and model_stage2 is not None
+                    and model_subpixel is not None and model_stage2_portable is not None):
+                wing = _refine_first_points(img_rgb, [wing])[0]
             return wing
         except Exception as exc:
             logger.warning("Не удалось распознать крыло в рамке: %s", exc)
@@ -1110,6 +1122,12 @@ class ProcessingWorker(QThread):
                                 img, detect_frame, should_stop=lambda: self._stop,
                                 notify=lambda msg: self.progress.emit(i + 1, total, f"{msg}: {path.name}"),
                             )
+                            if self._stop:
+                                break
+                            # После повторного поиска все координаты уже на исходном скане.
+                            if (wings and self.local_refinement and self.model_stage2 is not None
+                                    and self.model_subpixel is not None and self.model_stage2_portable is not None):
+                                wings = _refine_first_points(img_rgb, wings)
                             if self._stop:
                                 break
                             results[str(path)] = wings

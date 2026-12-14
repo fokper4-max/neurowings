@@ -282,7 +282,9 @@ jobs:
               raise SystemExit(f"Models missing in EXE: {missing}")
 
           import hashlib
-          refiners = ("landmarks_24.npz", "micro14.npz", "scale12.npz", "shape.npz")
+          refiners = ("landmarks_24.npz", "micro14.npz", "scale12.npz", "shape.npz",
+                      "p1_aligned.npz", "p1_native.npz", "p1_clear.npz", "p1_firm.npz",
+                      "p1_plain.npz", "p1_wide.npz")
           for name in refiners:
               refiner = f"neurowings/assets/{name}"
               entries = [k for k in toc_keys if str(k).replace(chr(92), "/") == refiner]
@@ -322,6 +324,7 @@ jobs:
               "neurowings.core.ai_interpreter",
               "neurowings.workers.landmark_refiner",
               "neurowings.workers.local_refiner",
+              "neurowings.workers.first_point",
               "neurowings.core.aek_io",
               "neurowings.core.breed_standards",
               "neurowings.ui.breed_standards_dialog",

@@ -16,6 +16,12 @@ from .landmark_refiner import _block
 logger = logging.getLogger("NeuroWings")
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 DIGESTS = {
+    "p1_aligned.npz": "b93396ffe52811b580d3f420b0e586fc5070935ab16503a5779e9db77122be84",
+    "p1_native.npz": "da7d5a3123629f22ff8ced1d693275d28da79d55947da3609fefd4eeba7f9492",
+    "p1_clear.npz": "fffd63bcbf3918c625c5f83b57dee8b186fea3e6d44edc40215f1bb17efaa2ef",
+    "p1_firm.npz": "d0bf54c538aa7a9cc1d5bb177bb160f06920a5b55e15e61fb81d27c3e19729d2",
+    "p1_plain.npz": "ce3f7ed6b615021c38ab8c10446c320473b401662217c9fb35881cdff292f5ca",
+    "p1_wide.npz": "9af6303103e3dcbc044c54e77b903245b5e3ff669434bbb31a594eb4b68f9b9f",
     "micro14.npz": "1b81985982bd511cf32132f4fd731761ea2f3160b763deee3172ae3a6f24af8c",
     "shape.npz": "b604f5afcc8b488960988de81415b5c3edb97cab277455faab521560e484fdda",
     "scale12.npz": "2aa8541b3f2eef8a3f6135b896147d965f7f26b3b39686a912f784bd8c581331",
@@ -195,7 +201,7 @@ def _combine(points, span, native, scaled):
     agree = np.linalg.norm(native - scaled, axis=-1) * 640 / span < 3.
     small = np.linalg.norm(target - points, axis=-1) * 640 / span <= 5.
     enabled = agree & small
-    enabled[0] = False  # Для первой точки локальное уточнение не проверено.
+    enabled[0] = False  # Для первой точки используются отдельные сети.
     return np.where(enabled[:, None], points * .25 + target * .75, points)
 
 
@@ -212,8 +218,14 @@ def refine(crop, previous, chosen, direct):
     # расстановку. В локальные сети передаём восемь разных центров.
     points = _choose_shape(chosen, direct, shape) if _valid(direct, size) else chosen
     span = float(np.linalg.norm(points[1] - points[0]))
-    if not 400 <= span <= 990:
+    if 400 <= span <= 990:
+        native, scaled = _offsets(crop, points, span, micro, scale)
+        result = _combine(points, span, native, scaled)
+        if _valid(result, size):
+            points = result
+    try:
+        from .first_point import prefer_direct
+        return prefer_direct(points, direct, size, shape)
+    except Exception:
+        logger.warning("Сохранена первая точка версии 2.8.6", exc_info=True)
         return points
-    native, scaled = _offsets(crop, points, span, micro, scale)
-    result = _combine(points, span, native, scaled)
-    return result if _valid(result, size) else points

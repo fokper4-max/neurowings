@@ -1256,7 +1256,7 @@ class MainWindow(QMainWindow):
         precision.setCheckable(True)
         precision.setChecked(self.local_refinement)
         precision.setStatusTip(
-            "При следующем распознавании проверить форму крыла и уточнить точки 2-8. "
+            "При следующем распознавании проверить форму крыла и уточнить положение всех восьми точек. "
             "Снимите галочку для возврата к способу версии 2.8.5."
         )
         precision.toggled.connect(self._on_local_refinement_changed)
