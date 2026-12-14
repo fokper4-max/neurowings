@@ -9,6 +9,7 @@ import json
 import ntpath
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -887,15 +888,44 @@ def _is_directory_writable(target_dir: Path) -> bool:
     return True
 
 
+_EXE_VERSION = r"[0-9]+(?:\.[0-9]+){1,3}(?:[-._]?(?:rc|alpha|beta|dev|pre|[ab])\.?[0-9]*)?"
+_VERSIONED_EXE = re.compile(
+    rf"NeuroWings[-_ ]v?({_EXE_VERSION})(?: ?\([0-9]+\))*\.exe", re.IGNORECASE,
+)
+
+
 def resolve_updated_exe_path(current_exe: Path, new_version: str) -> Path:
-    """Choose a new filename only for a versioned NeuroWings EXE."""
+    """Сохраняем произвольные имена и не занимаем путь другого EXE."""
     current_exe = Path(current_exe)
-    clean_ver = re.sub(r"\s+", "", str(new_version or "")).lstrip("vV")
-    if clean_ver and re.fullmatch(
-        r"NeuroWings[-_ ]v?\d+(?:\.\d+){1,3}\.exe", current_exe.name, re.IGNORECASE,
-    ):
-        return current_exe.with_name(f"NeuroWings-{clean_ver}.exe")
-    return current_exe
+    match = _VERSIONED_EXE.fullmatch(current_exe.name)
+    ver = str(new_version or "").strip().lstrip("vV").strip()
+    if not match or match[1].lower() == ver.lower() or not re.fullmatch(_EXE_VERSION, ver, re.I):
+        return current_exe
+    candidate = current_exe.with_name(f"NeuroWings-{ver}.exe")
+    n = 0
+    while os.path.lexists(candidate):
+        n += 1
+        candidate = current_exe.with_name(f"NeuroWings-{ver} ({n}).exe")
+    return candidate
+
+
+def copy_versioned_exe(current_exe: Path, version: str) -> Path:
+    """Явное исправление имени старого обновлятора. Прежние ярлыки остаются рабочими."""
+    target = resolve_updated_exe_path(current_exe, version)
+    if target == current_exe:
+        raise UpdateError("Имя файла уже соответствует версии программы.")
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        shutil.copyfile(current_exe, staged)
+        if os.name == "nt":
+            # На Windows rename запрещает замену существующего назначения.
+            os.rename(staged, target)
+        else:
+            os.link(staged, target)
+        return target
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _powershell_path(path: str) -> str:
@@ -909,16 +939,18 @@ def create_windows_update_script(
     pid_to_wait: int,
     parent_pid_to_wait: int = 0,
     old_exe_to_remove: Optional[Path] = None,
+    *,
+    old_exe_to_keep: Optional[Path] = None,
 ) -> Path:
     """Create a PowerShell script that waits for Python and PyInstaller OneFile parent bootloader to exit, replaces the EXE, and restarts the app cleanly."""
     script_dir = Path(tempfile.gettempdir()) / "neurowings-updater"
     script_dir.mkdir(parents=True, exist_ok=True)
-    script_path = script_dir / "apply_update.ps1"
+    script_path = Path(tempfile.mkdtemp(dir=script_dir)) / "apply_update.ps1"
 
     pid_val = int(pid_to_wait or 0)
     parent_pid_val = int(parent_pid_to_wait or 0)
-    old_exe = str(old_exe_to_remove or "")
-    remove_old_exe = bool(old_exe) and (
+    old_exe = str(old_exe_to_keep or old_exe_to_remove or "")
+    remove_old_exe = bool(old_exe) and not old_exe_to_keep and (
         ntpath.normcase(ntpath.normpath(old_exe))
         != ntpath.normcase(ntpath.normpath(str(target_exe)))
     )
@@ -930,6 +962,7 @@ $source = {_powershell_path(str(source_exe))}
 $target = {_powershell_path(str(target_exe))}
 $oldExe = {_powershell_path(old_exe)}
 $removeOldExe = ${str(remove_old_exe).lower()}
+$keepOldExe = ${str(bool(old_exe_to_keep)).lower()}
 $targetDir = Split-Path -Parent $target
 if (-not $targetDir) {{ $targetDir = (Get-Location).Path }}
 $logFile = Join-Path $PSScriptRoot 'updater.log'
@@ -997,9 +1030,11 @@ if ($parentPidToWait -gt 0 -and $parentPidToWait -ne $pidToWait) {{
 Start-Sleep -Milliseconds 1200
 
 $backup = "$target.previous"
-if ((Test-Path -LiteralPath $target -PathType Container) -or
-    (Test-Path -LiteralPath $backup -PathType Container)) {{
-    Write-UpdaterLog "ERROR: The target or backup path points to a directory."
+if (Test-Path -LiteralPath $backup) {{
+    $backup = "$target.$([System.Guid]::NewGuid()).previous"
+}}
+if (Test-Path -LiteralPath $target -PathType Container) {{
+    Write-UpdaterLog "ERROR: The target path points to a directory."
     exit 1
 }}
 $targetExisted = Test-Path -LiteralPath $target
@@ -1040,6 +1075,17 @@ function Restore-PreviousExe {{
 
 for ($attempt = 1; $attempt -le 40; $attempt++) {{
     try {{
+        if ($keepOldExe) {{
+            # A different EXE may have appeared since confirmation. Never overwrite it.
+            if (Test-Path -LiteralPath $target) {{
+                $lastErr = "Target already exists: $target"
+                break
+            }}
+            [System.IO.File]::Copy($source, $target, $false)
+            $copyAttempted = $true
+            $replaced = $true
+            break
+        }}
         if (-not $backedUp -and $backupOrigin -and (Test-Path -LiteralPath $backupOrigin -PathType Leaf)) {{
             Copy-Item -LiteralPath $backupOrigin -Destination $backup -Force
             $backedUp = $true
@@ -1058,12 +1104,12 @@ for ($attempt = 1; $attempt -le 40; $attempt++) {{
 }}
 
 if (-not $replaced) {{
-    Write-UpdaterLog "FATAL: Could not replace $target after 40 attempts: $lastErr"
+    Write-UpdaterLog "FATAL: Could not install $target - $lastErr"
     Restore-PreviousExe
     try {{
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         [System.Windows.Forms.MessageBox]::Show(
-            "Не удалось заменить файл программы (возможно, открыта вторая копия НейроКрылья или файл удерживается антивирусом):`n$target`n`nЗакройте все окна программы и запустите скачанный файл обновления:`n$source",
+            "Не удалось установить программу. Возможно, имя уже занято или файл открыт:`n$target`n`nЗакройте все окна программы и запустите скачанный файл обновления:`n$source",
             "Обновление НейроКрылья",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -1177,7 +1223,8 @@ try {{
 }} catch {{}}
 exit 1
 """
-    script_path.write_text(script, encoding="utf-8-sig")
+    with script_path.open("x", encoding="utf-8-sig") as file:
+        file.write(script)
     return script_path
 
 

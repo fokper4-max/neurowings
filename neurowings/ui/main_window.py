@@ -19,7 +19,6 @@ import tempfile
 import threading
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Optional, List, Tuple
-from urllib.parse import urlparse
 from urllib.request import Request as UrlRequest, urlopen as url_urlopen
 from urllib.error import HTTPError as UrlHTTPError, URLError as UrlURLError
 
@@ -44,6 +43,7 @@ from ..core.update_manager import (
     launch_windows_update_script,
     load_update_prefs,
     resolve_updated_exe_path,
+    copy_versioned_exe,
     save_update_prefs,
 )
 from ..core.image_io import (
@@ -566,6 +566,7 @@ class MainWindow(QMainWindow):
         self.split_regions: List[SplitRegion] = []
         self.split_region_items: List[SplitRegionItem] = []
         self.split_worker = None
+        self._recognition_pending = False
         self._current_display_is_proxy = False
         self._split_source: Optional[Tuple[str, int, bool]] = None
         self._split_auto_process: bool = False
@@ -839,8 +840,8 @@ class MainWindow(QMainWindow):
         tps_ban_lay.addWidget(self.lbl_tps_source_banner, 1)
         self.btn_reprocess_fresh = QPushButton("🔄 Распознать с нуля (нейросеть)")
         self.btn_reprocess_fresh.setToolTip(
-            "Забыть точки из .tps в памяти и выполнить чистое распознавание нейросетью "
-            "(исходный .tps файл на диске останется нетронутым)"
+            "Распознать скан заново. До получения результата останутся прежние точки. "
+            "Фото и исходный файл .tps на диске не изменятся."
         )
         self.btn_reprocess_fresh.clicked.connect(self._reprocess_from_scratch)
         tps_ban_lay.addWidget(self.btn_reprocess_fresh)
@@ -1202,7 +1203,9 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction("💾 Сохранить TPS", self._save_current, "Ctrl+S")
         file_menu.addAction("💾 Сохранить все TPS", self._save_all)
-        file_menu.addAction("🔄 Забыть .tps и распознать с нуля", self._reprocess_from_scratch)
+        self.act_reprocess_fresh = file_menu.addAction(
+            "🔄 Забыть .tps и распознать с нуля", self._reprocess_from_scratch,
+        )
         file_menu.addSeparator()
         self.act_import_aek = file_menu.addAction(
             "📂 Импорт разметки .aek (Порода пчел)...",
@@ -1295,8 +1298,8 @@ class MainWindow(QMainWindow):
         act_next.setToolTip("Следующий файл (PageDown)")
         toolbar_top.addSeparator()
 
-        act_proc = toolbar_top.addAction("⚡ Обработать", self._process_smart)
-        act_proc.setToolTip(
+        self.act_process = toolbar_top.addAction("⚡ Обработать", self._process_smart)
+        self.act_process.setToolTip(
             "Запустить распознавание крыльев нейросетью для текущего файла "
             "(или сразу для всех файлов, отмеченных галочками ✓ в списке слева; кнопка ✓ отметит всю папку)"
         )
@@ -2641,8 +2644,9 @@ class MainWindow(QMainWindow):
                 "#tpsSourceBanner QPushButton { padding: 3px 9px; font-weight: 600; }"
             )
             self.lbl_tps_source_banner.setStyleSheet("color: #1864ab; background: transparent;")
+            note = "Новые точки пока только в окне. Для записи нажмите «Сохранить». " if img.is_modified else ""
             self.lbl_tps_source_banner.setText(
-                f"⚡ Режим чистого распознавания нейросетью (исходный «{tps_existing.name}» на диске сохранён нетронутым)."
+                f"{note}Фото и исходный файл «{tps_existing.name}» не изменены."
             )
             self.btn_reprocess_fresh.setVisible(True)
             self.btn_reload_tps.setVisible(True)
@@ -2664,14 +2668,19 @@ class MainWindow(QMainWindow):
         else:
             self.tps_source_banner.setVisible(False)
 
-    def _confirm_replacing_edits(self, image: ImageData, action: str, *, interactive=True) -> bool:
-        if not image.is_modified:
+    def _confirm_replacing_edits(self, image: ImageData, action: str, *, interactive=True,
+                                 changed_during_run=False) -> bool:
+        if not image.is_modified and not changed_during_run:
             return True
         if not interactive:
             return False
+        reason = "Разметка изменилась во время распознавания" if changed_during_run else "Есть несохранённая разметка"
+        detail = "Фото не изменится. Точки хранятся отдельно в файле .tps."
+        if image.is_external_tps or image.ignore_external_tps:
+            detail = "Заменятся только точки в окне. Фото и исходный файл .tps не изменятся."
         return QMessageBox.question(
             self, action,
-            f"В «{image.path.name}» есть несохранённые правки. Заменить их новой разметкой?",
+            f"«{image.path.name}». {reason}. Заменить её новой разметкой?\n\n{detail}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         ) == QMessageBox.Yes
 
@@ -3776,93 +3785,77 @@ class MainWindow(QMainWindow):
         if self.current_image:
             self._update_display()
 
+    def _sync_point_selection(self):
+        """Показывать фактические модели. Для разнородной разметки нет общего выбора."""
+        wings = self.current_image.wings if self.current_image else []
+        for idx, group in enumerate(self.point_model_groups):
+            sources = {w.point_sources[idx] if idx < len(w.point_sources) else None for w in wings}
+            selected = next(iter(sources)) if len(sources) == 1 else None
+            group.setExclusive(False)
+            for button in group.buttons():
+                button.setChecked(button.property("model_type") == selected)
+            group.setExclusive(True)
+
     def _on_point_model_changed(self, button):
-        """Изменение модели для точки"""
-        if not self.current_image:
-            return
-
-        point_idx = button.property('point_idx')
-        model_type = button.property('model_type')
-
-        for wing in self.current_image.wings:
-            if point_idx < len(wing.point_sources):
-                if model_type in ("yolo", "stage1", "stage2") and len(getattr(wing, "points_" + model_type)) != NUM_POINTS:
-                    self.statusBar().showMessage("У выбранной модели нет результата; сохранён текущий источник")
-                    continue
-                wing.point_sources[point_idx] = model_type
-
-        self.current_image.is_modified = True
-        self.current_image.analyze_all_wings()
-        self._auto_save_tps(self.current_image)
-        self._update_display()
-        self._update_analysis_widget()
-        self._update_interpretation_widgets()
+        if self.current_image:
+            self._change_point_sources(
+                [self.current_image], {button.property("point_idx"): button.property("model_type")},
+            )
 
     def _get_point_model_selection(self):
-        selection = []
-        for group in self.point_model_groups:
-            checked = group.checkedButton()
-            selection.append(checked.property('model_type') if checked else 'stage2')
-        return selection
+        return [group.checkedButton().property("model_type") if group.checkedButton() else None
+                for group in self.point_model_groups]
 
     def _apply_point_selection(self, scope: str):
-        selection = self._get_point_model_selection()
-        if scope == "all":
-            targets = list(self.images.values())
-        else:
-            targets = [self.current_image] if self.current_image else []
-
-        for img_data in targets:
-            if not img_data or not img_data.wings:
-                continue
-            for wing in img_data.wings:
-                for idx, model_type in enumerate(selection):
-                    if idx < len(wing.point_sources):
-                        if model_type in ("yolo", "stage1", "stage2") and len(getattr(wing, "points_" + model_type)) != NUM_POINTS:
-                            self.statusBar().showMessage("У выбранной модели нет результата; сохранён текущий источник")
-                            continue
-                        wing.point_sources[idx] = model_type
-            img_data.is_modified = True
-            img_data.analyze_all_wings()
-            self._auto_save_tps(img_data)
-
-        if self.current_image:
-            self._update_display()
-        self._update_analysis_widget()
-        self._update_batch_widget()
-        self._update_interpretation_widgets()
+        targets = self.images.values() if scope == "all" else [self.current_image]
+        self._change_point_sources(targets, dict(enumerate(self._get_point_model_selection())))
 
     def _set_all_points_model(self, model_type: str):
-        """Переключить все точки на указанную модель"""
-        if not self.current_image or not self.current_image.wings:
-            return
+        """Переключить все точки выбранного крыла или всей пробы."""
+        if self.current_image:
+            self._change_point_sources(
+                [self.current_image], dict.fromkeys(range(NUM_POINTS), model_type),
+                selected_row=self.wings_table.currentRow(),
+            )
 
-        selected_wing_idx = self.wings_table.currentRow()
-        if selected_wing_idx < 0 or selected_wing_idx >= len(self.current_image.wings):
-            wings_to_update = self.current_image.wings
-        else:
-            wings_to_update = [self.current_image.wings[selected_wing_idx]]
-
-        for wing in wings_to_update:
-            for point_idx in range(NUM_POINTS):
-                if point_idx < len(wing.point_sources):
-                    if model_type in ("yolo", "stage1", "stage2") and len(getattr(wing, "points_" + model_type)) != NUM_POINTS:
-                        self.statusBar().showMessage("У выбранной модели нет результата; сохранён текущий источник")
+    def _change_point_sources(self, images, selection, selected_row=-1):
+        changed = False
+        missing = False
+        for image in images:
+            if not image or not image.wings:
+                continue
+            wings = image.wings
+            if 0 <= selected_row < len(wings):
+                wings = [wings[selected_row]]
+            edited = False
+            for wing in wings:
+                moved = False
+                for idx, model in selection.items():
+                    if not model or idx >= len(wing.point_sources) or wing.point_sources[idx] == model:
                         continue
-                    wing.point_sources[point_idx] = model_type
-
-        for point_idx, group in enumerate(self.point_model_groups):
-            for button in group.buttons():
-                if button.property('model_type') == model_type:
-                    button.setChecked(True)
-                    break
-
-        self.current_image.is_modified = True
-        self.current_image.analyze_all_wings()
-        self._auto_save_tps(self.current_image)
-        self._update_display()
-        self._update_analysis_widget()
-        self._update_interpretation_widgets()
+                    if len(getattr(wing, "points_" + model, ())) != NUM_POINTS:
+                        missing = True
+                        continue
+                    wing.point_sources[idx] = model
+                    moved = True
+                if moved:
+                    wing.apply_p4_style(self.p4_style)
+                    edited = True
+            if edited:
+                image.is_modified = True
+                image.analyze_all_wings()
+                self._auto_save_tps(image)
+                changed = True
+        if changed:
+            if self.current_image:
+                self._update_display()
+            self._update_analysis_widget()
+            self._update_interpretation_widgets()
+            self._update_batch_widget()
+        else:
+            self._sync_point_selection()
+        if missing:
+            self.statusBar().showMessage("У выбранной модели нет результата. Сохранён текущий источник.")
 
     def _update_display(self, rebuild_table: bool = True):
         """Обновить отображение на сцене"""
@@ -4101,6 +4094,7 @@ class MainWindow(QMainWindow):
         """Обновить таблицу крыльев справа (с чекбоксом включения в расчёт и русскими названиями пород)"""
         self._updating_wings_table = True
         try:
+            self._sync_point_selection()
             if not self.current_image:
                 self.wings_table.setRowCount(0)
                 return
@@ -4608,7 +4602,7 @@ class MainWindow(QMainWindow):
             self._on_wing_reset_requested(row)
 
     def _on_wing_reset_requested(self, wing_idx: int):
-        """Сбросить точки крыла к исходным (TPS или нейросеть YOLO)"""
+        """Вернуть разметку TPS либо итоговые автоматические точки до правок."""
         if not self.current_image or not (0 <= wing_idx < len(self.current_image.wings)):
             return
         wing = self.current_image.wings[wing_idx]
@@ -4616,16 +4610,17 @@ class MainWindow(QMainWindow):
         if getattr(wing, 'points_gt', None) and len(wing.points_gt) == 8:
             wing.points = [WingPoint(p.x, p.y, False) for p in wing.points_gt]
             wing.point_sources = ['gt'] * 8
-        elif getattr(wing, 'points_yolo', None) and len(wing.points_yolo) == 8:
-            wing.points = [WingPoint(p.x, p.y, False) for p in wing.points_yolo]
-            wing.point_sources = ['yolo'] * 8
         elif getattr(wing, 'points_stage2', None) and len(wing.points_stage2) == 8:
             wing.points = [WingPoint(p.x, p.y, False) for p in wing.points_stage2]
             wing.point_sources = ['stage2'] * 8
+        elif getattr(wing, 'points_yolo', None) and len(wing.points_yolo) == 8:
+            wing.points = [WingPoint(p.x, p.y, False) for p in wing.points_yolo]
+            wing.point_sources = ['yolo'] * 8
         else:
             self.statusBar().showMessage("У этого крыла нет сохранённых исходных точек для сброса.")
             return
 
+        wing.apply_p4_style(self.p4_style)
         self._sync_wing_points_19(wing, is_manual=False)
         self.current_image.is_modified = True
         self.current_image.analyze_all_wings()
@@ -4860,9 +4855,29 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("Сначала откройте скан или папку с крыльями")
 
+    @staticmethod
+    def _recognition_state(image):
+        """Различать повторный расчёт и правки во время работы нейросети."""
+        return tuple(
+            (tuple(wing.get_active_points()), tuple(wing.point_sources), wing.is_enabled,
+             copy.copy(wing.bbox), tuple(wing.template_points_pending),
+             tuple((p.x, p.y, p.is_manual) for p in wing.points_19))
+            for wing in image.wings
+        )
+
+    def _set_recognition_busy(self, busy: bool):
+        self._recognition_pending = busy
+        for control in (self.btn_reprocess_fresh, self.btn_reload_tps, self.act_reprocess_fresh, self.act_process):
+            control.setEnabled(not busy)
+        self.btn_reprocess_fresh.setText("Распознаю..." if busy else "🔄 Распознать с нуля (нейросеть)")
+        self.progress_bar.setVisible(busy)
+        if busy:
+            self.progress_bar.setRange(0, 0)
+            self.statusBar().showMessage("Распознаю крылья. Прежние точки видны до окончания расчёта.")
+
     def _process_images(self, paths, force: bool = False):
         """Обработать изображения"""
-        if getattr(self, 'worker', None) and self.worker.isRunning():
+        if self._recognition_pending or (getattr(self, 'worker', None) and self.worker.isRunning()):
             self.statusBar().showMessage('Обработка уже выполняется')
             return
         if getattr(self, 'split_worker', None) and self.split_worker.isRunning():
@@ -4872,14 +4887,6 @@ class MainWindow(QMainWindow):
         if not paths:
             self.statusBar().showMessage("Для распознавания нужен скан крыльев")
             return
-        if not force and any(self.images[str(p)].wings for p in paths if str(p) in self.images):
-            if QMessageBox.question(
-                self,
-                'Повторная обработка',
-                'Заменить имеющиеся точки новым распознаванием?',
-                QMessageBox.Yes | QMessageBox.No
-            ) != QMessageBox.Yes:
-                return
         if not self.model_det or not self.model_pose:
             QMessageBox.critical(
                 self,
@@ -4889,8 +4896,26 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, len(paths))
+        images = [self.images[str(p)] for p in paths if str(p) in self.images]
+        if any(not self._check_scan_version(image) for image in images):
+            return
+        states = {str(image.path): self._recognition_state(image) for image in images}
+        if force:
+            for image in images:
+                # Несохранённый автоматический результат можно посчитать заново.
+                # Закрытие, возврат к TPS и ручные изменения по-прежнему защищены.
+                if (image.is_modified and states[str(image.path)] != getattr(image, "_unsaved_auto_state", None)
+                        and not self._confirm_replacing_edits(image, "Распознать с нуля")):
+                    return
+        elif any(image.wings or image.is_modified for image in images):
+            warning = " Несохранённые изменения будут потеряны." if any(i.is_modified for i in images) else ""
+            if QMessageBox.question(
+                self, "Повторная обработка",
+                f"Заменить имеющиеся точки новым распознаванием?{warning}\n\n"
+                "Фото не изменятся. Защищённые файлы .tps останутся на диске без изменений.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
 
         self.worker = ProcessingWorker(
             paths, self.model_det, self.model_pose,
@@ -4900,11 +4925,23 @@ class MainWindow(QMainWindow):
             local_refinement=self.local_refinement,
             compute_profile=self.compute_profile,
         )
-        self.worker.progress.connect(self._on_progress)
+        self.worker.progress.connect(self._on_recognition_progress)
         self.worker.fresh_recognition = force
+        self.worker.recognition_states = states
         self.worker.finished.connect(self._on_finished)
         self.worker.error.connect(self._on_error)
-        self.worker.start()
+        self._set_recognition_busy(True)
+        try:
+            self.worker.start()
+        except RuntimeError as exc:
+            self._on_error(str(exc))
+
+    def _on_recognition_progress(self, current, total, message):
+        # Сигнал приходит до чтения снимка. Текущий файл ещё не обработан.
+        if total > 1:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(max(0, current - 1))
+        self.statusBar().showMessage(f"Распознаю {current} из {total}. {message}")
 
     def _on_progress(self, current, total, message):
         self.progress_bar.setMaximum(total)
@@ -4913,11 +4950,19 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self, results):
         """Завершение обработки (с быстрым чтением размеров через image_size и подсказкой при 0 крыльев)"""
-        self.progress_bar.setVisible(False)
+        try:
+            self._apply_recognition_results(results, self.sender())
+        finally:
+            self._set_recognition_busy(False)
+
+    def _apply_recognition_results(self, results, worker):
         zero_wing_files = []
         kept = 0
         recovered = 0
-        fresh = getattr(self.sender(), "fresh_recognition", False)
+        unsaved = 0
+        changed_scans = 0
+        fresh = getattr(worker, "fresh_recognition", False)
+        states = getattr(worker, "recognition_states", {})
 
         for path_str, wings in results.items():
             if path_str in self.images:
@@ -4929,7 +4974,14 @@ class MainWindow(QMainWindow):
                     else:
                         img_data.is_processed = True
                     continue
-                if not self._confirm_replacing_edits(img_data, "Результат распознавания"):
+                if not self._check_scan_version(img_data):
+                    kept += 1
+                    changed_scans += 1
+                    continue
+                changed = path_str in states and self._recognition_state(img_data) != states[path_str]
+                if (changed or path_str not in states) and not self._confirm_replacing_edits(
+                    img_data, "Результат распознавания", changed_during_run=changed,
+                ):
                     kept += 1
                     continue
                 self._discard_edit_history({path_str})
@@ -4965,7 +5017,11 @@ class MainWindow(QMainWindow):
                         img_data.height = pixmap.height()
 
                 img_data.analyze_all_wings()
-                self._auto_save_tps(img_data)
+                img_data._unsaved_auto_state = None
+                if not self._auto_save_tps(img_data):
+                    unsaved += 1
+                    if img_data.ignore_external_tps:
+                        img_data._unsaved_auto_state = self._recognition_state(img_data)
 
         self._refresh_file_list_labels()
         self._update_tps_source_banner()
@@ -4976,7 +5032,11 @@ class MainWindow(QMainWindow):
 
         message = f"✅ Обработка завершена (файлов: {len(results)})"
         if kept:
-            message += f". Сохранена прежняя разметка у файлов: {kept}."
+            message += f". Оставлена прежняя разметка у файлов: {kept}."
+        if changed_scans:
+            message += f" Изменившиеся сканы нужно открыть заново ({changed_scans})."
+        if unsaved:
+            message += f" Новые точки пока только в окне ({unsaved}). Для записи в .tps нажмите «Сохранить»."
         if recovered:
             message += f" Снимков с повторным поиском (↻): {recovered}. Проверьте точки 1 и 4."
         self.statusBar().showMessage(message)
@@ -4997,7 +5057,8 @@ class MainWindow(QMainWindow):
             )
 
     def _on_error(self, msg):
-        self.progress_bar.setVisible(False)
+        self._set_recognition_busy(False)
+        self.statusBar().showMessage("Произошла ошибка распознавания. Проверьте результаты перед сохранением.")
         QMessageBox.critical(self, "Ошибка", msg)
 
     def _toggle_left_panel(self):
@@ -5798,8 +5859,7 @@ class MainWindow(QMainWindow):
         """Сохранить текущий TPS с защитой от неполных крыльев (NaN)"""
         if not self.current_image:
             return
-        if self._save_tps(self.current_image):
-            self.statusBar().showMessage(f"💾 Сохранено: {self.current_image.path.stem}.tps")
+        self._save_tps(self.current_image)
 
     def _save_all(self) -> bool:
         """Сохранить все TPS"""
@@ -5990,6 +6050,7 @@ class MainWindow(QMainWindow):
                 self._update_batch_widget()
             img_data.is_modified = False
             self._update_tps_source_banner()
+            self.statusBar().showMessage(f"💾 Точки сохранены в «{target.name}». Фото не изменено.")
             return True
         except Tps19LicenseError as exc:
             self.statusBar().showMessage(str(exc))
@@ -6906,11 +6967,24 @@ class MainWindow(QMainWindow):
         status_layout = QVBoxLayout(status_group)
         status_layout.setSpacing(8)
 
-        self.lbl_update_current_ver = QLabel(
-            f"<b>Текущая установленная версия:</b> v{html.escape(APP_VERSION)}"
-        )
+        current = Path(sys.executable)
+        frozen = sys.platform == "win32" and getattr(sys, "frozen", False)
+        mismatch = frozen and resolve_updated_exe_path(current, APP_VERSION) != current
+        running = f"<b>Запущена версия v{html.escape(APP_VERSION)}</b>"
+        if frozen:
+            running += f"<br>Файл {html.escape(current.name)}"
+        if mismatch:
+            running += "<br>В имени остался старый номер. Установленная версия указана выше."
+        self.lbl_update_current_ver = QLabel(running)
+        self.lbl_update_current_ver.setWordWrap(True)
         self.lbl_update_current_ver.setTextFormat(Qt.RichText)
+        if frozen:
+            self.lbl_update_current_ver.setToolTip(str(current))
         status_layout.addWidget(self.lbl_update_current_ver)
+        self.btn_copy_versioned_exe = QPushButton("Создать копию с верным номером версии")
+        self.btn_copy_versioned_exe.setVisible(bool(mismatch))
+        self.btn_copy_versioned_exe.clicked.connect(self._copy_current_exe)
+        status_layout.addWidget(self.btn_copy_versioned_exe)
 
         self.lbl_update_latest_ver = QLabel("Обновления ещё не проверялись.")
         self.lbl_update_latest_ver.setWordWrap(True)
@@ -7244,18 +7318,7 @@ class MainWindow(QMainWindow):
         else:
             asset_size = int(rel.get("asset_size") or 0)
             size_part = f" ({asset_size / 1024 / 1024:.0f} МБ)" if asset_size > 0 else ""
-            if rel_kind == "older":
-                hint_parts.append(
-                    f"Откат на v{ver}{size_part}: текущий .exe заменится, резервная копия сохранится как .previous."
-                )
-            elif rel_kind == "same":
-                hint_parts.append(
-                    f"Переустановка текущей версии v{ver}{size_part} (копия .previous сохранится)."
-                )
-            else:
-                hint_parts.append(
-                    f"Обновление до новой версии v{ver}{size_part} (копия .previous сохранится)."
-                )
+            hint_parts.append(f"Версия v{ver}{size_part}. {self._update_file_hint(ver)}")
 
         same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
         if same_bin:
@@ -7267,7 +7330,7 @@ class MainWindow(QMainWindow):
             is_legacy = False
         if is_legacy:
             hint_parts.append(
-                "Внимание: в версиях ниже v2.2.0 нет встроенного обновления из GitHub - вернуться назад нужно будет скачав новый .exe или из файла .previous."
+                "Внимание: в версиях ниже v2.2.0 нет встроенного обновления из GitHub - для возврата запустите сохранённую программу или скачайте её с GitHub."
             )
 
         if hasattr(self, "lbl_selected_version_hint"):
@@ -7318,6 +7381,37 @@ class MainWindow(QMainWindow):
             if self._update_info and self._update_info.get("update_available") and tab_idx >= 0:
                 self.tab_widget.setTabText(tab_idx, "🔄 Обновление 🔴")
 
+    def _copy_current_exe(self):
+        if not (sys.platform == "win32" and getattr(sys, "frozen", False)):
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            path = copy_versioned_exe(Path(sys.executable), APP_VERSION)
+        except (OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Копия программы", f"Не удалось создать копию.\n{exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.btn_copy_versioned_exe.setEnabled(False)
+        QMessageBox.information(
+            self, "Копия программы",
+            f"Копия готова. Для следующего запуска откройте файл\n{path}\n\n"
+            "Прежний файл и ярлык остались на месте. Для копии можно создать новый ярлык.",
+        )
+
+    @staticmethod
+    def _update_file_hint(version: str) -> str:
+        if not getattr(sys, "frozen", False):
+            return "Для установки откройте скачанный файл вручную."
+        current = Path(sys.executable)
+        target = resolve_updated_exe_path(current, version)
+        if target != current:
+            return (f"Рядом с программой появится {target.name}. "
+                    "Прежний файл сохранится. Старый ярлык откроет прежнюю версию. "
+                    "Для новой версии создайте ярлык на новый файл.")
+        return (f"Программа заменит {current.name} с резервной копией .previous. "
+                "Ярлык останется рабочим.")
+
     def _install_selected_release(self):
         """Подтвердить и запустить установку выбранной версии (откат, переустановка или обновление)."""
         if sys.platform != "win32":
@@ -7347,8 +7441,8 @@ class MainWindow(QMainWindow):
         lines = [
             f"Вы действительно хотите {action_text}?",
             "",
-            "Программа заменит текущий .exe (ярлыки и ваши данные .tps/.nw.json сохранятся), "
-            "создаст резервную копию <exe>.previous и автоматически перезапустится.",
+            self._update_file_hint(ver),
+            "После установки программа перезапустится. Ваши снимки и разметка сохранятся.",
         ]
 
         same_bin = str(rel.get("same_binary_as") or "").lstrip("vV").strip()
@@ -7364,7 +7458,7 @@ class MainWindow(QMainWindow):
             lines.append("")
             lines.append(
                 "Внимание: в версиях ниже 2.2.0 (v2.1.0, v2.0.4) ещё нет встроенного обновления из GitHub, "
-                "поэтому вернуться обратно на новую версию нужно будет скачиванием свежего .exe с GitHub (или из файла .previous)."
+                "поэтому для возврата запустите сохранённую программу или скачайте её с GitHub."
             )
 
         reply = QMessageBox.question(
@@ -7377,14 +7471,16 @@ class MainWindow(QMainWindow):
         if reply == QMessageBox.Yes:
             self._start_update_download(rel)
 
+    @staticmethod
+    def _local_version_status(remote_ver: str) -> str:
+        if compare_versions(APP_VERSION, remote_ver) > 0:
+            return f"Ваша версия v{APP_VERSION} новее опубликованной v{remote_ver}."
+        return f"У вас последняя версия v{APP_VERSION}."
+
     def _refresh_update_tab_ui(self, info: Optional[dict]):
         """Обновить содержимое вкладки «🔄 Обновление» по данным ответа сервера."""
         if not hasattr(self, "update_tab") or self.update_tab is None:
             return
-
-        self.lbl_update_current_ver.setText(
-            f"<b>Текущая установленная версия:</b> v{html.escape(APP_VERSION)}"
-        )
 
         if not info:
             return
@@ -7412,12 +7508,12 @@ class MainWindow(QMainWindow):
             self.btn_install_update.setToolTip(f"Скачать и установить обновление v{remote_ver}")
         else:
             self.lbl_update_latest_ver.setText(
-                f"<b>Последняя доступная версия на GitHub:</b> v{html.escape(remote_ver)} - "
-                f"<span style='color:#2b8a3e; font-weight:bold;'>У вас установлена самая последняя версия ✅</span>"
+                f"<b>Последняя опубликованная версия v{html.escape(remote_ver)}.</b> "
+                + self._local_version_status(remote_ver)
             )
             self.btn_install_update.setEnabled(False)
             self.btn_install_update.setText("⬇ Скачать и установить обновление")
-            self.btn_install_update.setToolTip("У вас уже установлена самая последняя версия программы")
+            self.btn_install_update.setToolTip(self._local_version_status(remote_ver))
 
         if hasattr(self, "chk_ignore_latest_update"):
             prefs = self._safe_load_update_prefs()
@@ -7505,10 +7601,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(
                     self,
                     "Обновление",
-                    f"У вас уже установлена самая последняя версия v{APP_VERSION} ✅",
+                    self._local_version_status(remote_ver),
                 )
             else:
-                self.statusBar().showMessage("Обновлений не найдено (установлена последняя версия).", 3000)
+                self.statusBar().showMessage(self._local_version_status(remote_ver), 3000)
 
     def _on_update_check_error(self, message: str, manual: bool):
         if self._closing:
@@ -7617,10 +7713,12 @@ class MainWindow(QMainWindow):
             return
 
         ver = str(info.get("version") or "").lstrip("vV").strip()
-        raw_name = Path(urlparse(download_url).path).name or Path(sys.executable).name
-        file_name = f"v{ver}_{raw_name}" if ver and ver not in raw_name else raw_name
-        download_dir = Path(tempfile.gettempdir()) / "neurowings-updates"
-        destination = download_dir / file_name
+        try:
+            download_dir = Path(tempfile.mkdtemp(prefix="neurowings-update-"))
+        except OSError as exc:
+            self._on_update_download_error(str(exc))
+            return
+        destination = download_dir / resolve_updated_exe_path(Path(sys.executable), ver).name
 
         if hasattr(self, "update_tab_progress_box"):
             self.update_tab_progress_box.setVisible(True)
@@ -7698,19 +7796,22 @@ class MainWindow(QMainWindow):
         downloaded_path = Path(path_str)
         target_version = str(info.get("version") or "")
         ver = target_version.strip().lstrip("vV").strip()
+        confirmed_target = resolve_updated_exe_path(Path(sys.executable), ver)
 
         reply = QMessageBox.question(
             self,
             "Версия скачана",
             f"Версия v{ver} успешно скачана.\n\n"
             "Программа закроется, установит обновление и запустится снова.\n"
-            "Если имя файла изменится, программа попробует удалить старый файл после запуска новой версии.\n\n"
+            f"{self._update_file_hint(ver)}\n\n"
             "Применить установку сейчас?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
         if reply == QMessageBox.Yes:
-            self._install_download(downloaded_path, target_version)
+            self._install_download(downloaded_path, confirmed_target)
+        elif hasattr(self, "lbl_update_progress_status"):
+            self.lbl_update_progress_status.setText(f"Установка отложена. Файл сохранён в {downloaded_path}")
 
     def _on_update_download_error(self, message: str):
         if self._closing:
@@ -7752,7 +7853,7 @@ class MainWindow(QMainWindow):
             for worker in (self._update_check_worker, self._update_download_worker)
         )
 
-    def _install_download(self, downloaded_path: Path, target_version: str = ""):
+    def _install_download(self, downloaded_path: Path, target_exe: Path):
         if self._closing:
             return
         if not self._confirm_close():
@@ -7760,28 +7861,13 @@ class MainWindow(QMainWindow):
 
         try:
             current_exe = Path(sys.executable)
-            target_exe = resolve_updated_exe_path(current_exe, target_version)
             current_path = os.path.normcase(os.path.normpath(current_exe))
             target_path = os.path.normcase(os.path.normpath(target_exe))
             old_exe = current_exe if target_path != current_path else None
-            try:
-                script_path = create_windows_update_script(
-                    downloaded_path,
-                    target_exe,
-                    os.getpid(),
-                    parent_pid_to_wait=os.getppid(),
-                    old_exe_to_remove=old_exe,
-                )
-            except TypeError:
-                try:
-                    script_path = create_windows_update_script(
-                        downloaded_path,
-                        target_exe,
-                        os.getpid(),
-                        parent_pid_to_wait=os.getppid(),
-                    )
-                except TypeError:
-                    script_path = create_windows_update_script(downloaded_path, target_exe, os.getpid())
+            script_path = create_windows_update_script(
+                downloaded_path, target_exe, os.getpid(),
+                parent_pid_to_wait=os.getppid(), old_exe_to_keep=old_exe,
+            )
             launch_windows_update_script(script_path, target_exe)
         except Exception as exc:
             QMessageBox.critical(
@@ -7807,8 +7893,9 @@ class MainWindow(QMainWindow):
 
         reply = QMessageBox.question(
             self,
-            "Сохранить?",
-            f"Есть {len(modified)} несохранённых файлов. Сохранить?",
+            "Сохранить разметку?",
+            f"Несохранённая разметка есть у {len(modified)} файлов. "
+            "Записать точки в .tps? Исходные фотографии не изменятся.",
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel
         )
 

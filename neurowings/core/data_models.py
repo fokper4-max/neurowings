@@ -143,19 +143,23 @@ class Wing:
         if len(active) != 8:
             return False
 
-        if self.p4_balanced_anchor is None:
-            # Если стиль ранее не менялся - текущая активная P4 и есть базовый balanced-якорь
-            self.p4_balanced_anchor = (float(active[3][0]), float(active[3][1]))
-
+        src3 = self.point_sources[3] if len(self.point_sources) > 3 else "manual"
+        raw = {"yolo": self.points_yolo, "stage1": self.points_stage1}.get(src3)
         anchor_pts = list(active)
-        anchor_pts[3] = (float(self.p4_balanced_anchor[0]), float(self.p4_balanced_anchor[1]))
+        if raw and len(raw) > 3:
+            # Исходные прогнозы остаются доступны для сравнения и возврата в баланс.
+            # Якорь финальной модели нельзя переносить на другую модель.
+            anchor_pts[3] = (raw[3].x, raw[3].y)
+        else:
+            if self.p4_balanced_anchor is None:
+                self.p4_balanced_anchor = (float(active[3][0]), float(active[3][1]))
+            anchor_pts[3] = self.p4_balanced_anchor
         shifted = apply_p4_style_to_points(anchor_pts, norm)
         nx, ny = float(shifted[3][0]), float(shifted[3][1])
 
         old_x, old_y = float(active[3][0]), float(active[3][1])
         self.points[3].x = nx
         self.points[3].y = ny
-        src3 = self.point_sources[3] if len(self.point_sources) > 3 else "manual"
         if src3 == "stage2" and len(self.points_stage2) > 3:
             self.points_stage2[3].x = nx
             self.points_stage2[3].y = ny
@@ -182,7 +186,11 @@ class Wing:
         result = []
         for i in range(min(8, len(self.points))):
             source = self.point_sources[i] if i < len(self.point_sources) else 'manual'
-            if source == 'yolo' and i < len(self.points_yolo):
+            if (i == 3 and source in ("yolo", "stage1")
+                    and self.p4_style_applied != P4_STYLE_BALANCED and self.can_apply_p4_style()):
+                # Поправка хранится отдельно от исходного YOLO / Stage1.
+                result.append((self.points[i].x, self.points[i].y))
+            elif source == 'yolo' and i < len(self.points_yolo):
                 result.append((self.points_yolo[i].x, self.points_yolo[i].y))
             elif source == 'stage1' and i < len(self.points_stage1):
                 result.append((self.points_stage1[i].x, self.points_stage1[i].y))
@@ -210,7 +218,7 @@ class Wing:
             image_width: Ширина изображения для проверки границ.
             round_coords: Округлять ли 8-точечную разметку скана до пикселей. Для 19 точек сохраняются дроби.
             invert_y: Принудительно инвертировать Y -> -Y при image_height=None (для .aek без картинки).
-            image_dpi: Число точек на дюйм для расчёта размера крыла в миллиметрах.
+            image_dpi: Число точек на дюйм для перевода отрезка между точками 1 и 2 в миллиметры.
         """
         points = self.get_active_points()
         # У таблицы без растра отражённые координаты X могут отсчитываться от нуля влево.

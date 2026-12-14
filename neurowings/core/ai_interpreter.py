@@ -1091,7 +1091,8 @@ def _make_cache_key(
     payload: dict,
 ) -> str:
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
-    raw = f"{kind}|{base_url}|{primary_model}|{fallback_model}|{canonical}"
+    # Старая подсказка могла принять расстояние между двумя жилками за длину крыла.
+    raw = f"segment12-v1|{kind}|{base_url}|{primary_model}|{fallback_model}|{canonical}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -1173,16 +1174,23 @@ def _compact_payload_for_prompt(payload: dict, kind: str) -> dict:
 def _build_user_prompt(payload: dict, kind: str) -> str:
     compact = _compact_payload_for_prompt(payload or {}, kind)
     data_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"), default=str)
+    measurement_rule = (
+        "Поле wing_span_mm_mean обозначает среднее расстояние между точками 1 и 2 в мм. "
+        "Не называй его длиной или шириной крыла. Не определяй по нему возраст сота, "
+        "условия выращивания или здоровье пчёл. Возраст сота может указать только пользователь. "
+    )
     if kind == "apiary":
         return (
+            measurement_rule +
             "Разбери сводные данные морфометрии крыльев по пасеке простым понятным "
             "русским языком строго по структуре из 5 разделов:\n"
             + data_json
         )
     return (
+        measurement_rule +
         "Разбери результаты морфометрии крыльев этой пчелосемьи простым понятным "
         "русским языком строго по структуре из 5 разделов. Если в данных есть угол Кауше, "
-        "размер крыла, возраст сота или предупреждение о качестве, объясни, что стоит перепроверить. "
+        "промеры в миллиметрах или предупреждение о качестве, объясни, что стоит перепроверить. "
         "Только при bimodality.is_bimodal=true предложи проверить состав пробы и облёт матки. Участие посторонних "
         "трутней на облетнике по одним крыльям подтвердить нельзя. Для Карники учитывай ориентир "
         "16-17 классов только при наличии данных о числе классов. Зимовку и медоносы опиши "
@@ -1598,15 +1606,13 @@ def _sample_notes_html(res: Any, comb_age: str) -> str:
                          "Уточните, могли ли чужие трутни попасть на облетник.")
         if peaks and getattr(res, "eval_breed", None) == "Carnica":
             notes.append("Для Карники ориентир по разбросу промеров составляет 16-17 классов.")
-    if diagnostics["comb_age"] == "dark":
-        notes.append("В старом тёмном соте ячейки мельче. Если крылья оказались мелкими, "
-                     "сравните их с пробой пчёл, выведенных на светлом соте.")
     span = _safe_float(diagnostics["wing_span_mm_mean"])
     if span > 0:
-        notes.append(f"Средний размер крыла {span:.2f} мм.")
+        from .measurement_text import mean_segment_text
+        notes.append(mean_segment_text(span))
     warning = diagnostics["wing_size_warning"]
     if warning:
-        notes.append(str(warning) if isinstance(warning, str) else "Проверьте размер крыла и масштаб скана.")
+        notes.append(str(warning) if isinstance(warning, str) else "Проверьте разметку и масштаб скана.")
     sections = []
     if notes:
         sections.append("<h4>Качество пробы</h4><ul>" + "".join(

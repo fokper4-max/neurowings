@@ -170,6 +170,7 @@ class ApiaryTests(unittest.TestCase):
                                        dsa_mean=-2.345, dsa_std=.987, hi_mean=.98765, hi_std=.04567)
         path = self.path.with_suffix('.pdf')
         for stored_id, day in [('legacy-id', measured), ('legacy-id', '2026-12-13'),
+                               ('legacy-id', '2026-12-14'),
                                ('NW-20240229-AbCd1234', date.today().isoformat())]:
             with self.subTest(stored_id=stored_id, day=day):
                 with self.db.connection:

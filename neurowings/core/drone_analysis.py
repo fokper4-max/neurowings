@@ -80,14 +80,14 @@ def check_drone_wing_size_mm(wing_spans_mm: List[float]) -> Dict[str, object]:
     spans = [v for raw in wing_spans_mm if (v := _number(raw)) is not None and v > 0]
     small = sum(v < 3.6 for v in spans)
     if not spans:
-        status, note = "no_dpi", "Для оценки размера нужны измерения в миллиметрах."
+        status, note = "no_dpi", "Для расстояния между точками 1 и 2 нужен масштаб скана."
     elif small:
         status, note = "suspect", (
             "Есть крылья с расстоянием между точками 1 и 2 меньше 3,6 мм. "
-            "Проверьте масштаб скана и не вышли ли мелкие трутни из пчелиных ячеек."
+            "Проверьте масштаб скана и положение обеих точек."
         )
     else:
-        status, note = "normal", "Все измеренные крылья достигли порога 3,6 мм."
+        status, note = "normal", "Расстояние между точками 1 и 2 на всех измеренных крыльях не меньше 3,6 мм."
     return {
         "status": status, "note": note, "count": len(spans), "small_count": small,
         "small_pct": 100 * small / len(spans) if spans else 0.0,

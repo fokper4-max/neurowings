@@ -32,6 +32,7 @@ from ..core.calculations import (
     P4_STYLE_CBEEWING,
     normalize_p4_style,
 )
+from ..core.measurement_text import mean_segment_text
 from ..core.data_models import ImageData
 from ..core.drone_analysis import (
     CASTE_DRONE, CASTE_WORKER, DRONE_BREED_STANDARDS, analyze_drone_colony, normalize_caste,
@@ -1417,7 +1418,7 @@ class AnalysisWidget(QWidget):
             if summary:
                 messages.append(summary)
             if res.wing_span_mm_mean is not None:
-                messages.append(f"Средний размер крыла: {res.wing_span_mm_mean:.2f} мм.")
+                messages.append(mean_segment_text(res.wing_span_mm_mean))
             if res.wing_size_warning:
                 messages.append(res.wing_size_warning)
         self.lbl_quality_alerts.setText("\n".join(messages))
@@ -1924,7 +1925,8 @@ class AnalysisWidget(QWidget):
         # Обновляем графики (лениво, если вкладка графиков сейчас не открыта)
         if self.graphs_widget:
             self.graphs_widget.schedule_update(
-                res.ci.values, res.dsa.values, res.hi.values, res.wing_numbers_valid
+                res.ci.values, res.dsa.values, res.hi.values, res.wing_numbers_valid,
+                analysis_breed=res.eval_breed,
             )
 
         # Таблица результатов по крыльям (все крылья и в обычном, и в объединённом режиме)
@@ -2287,7 +2289,7 @@ class AnalysisWidget(QWidget):
             write_cell(ws, extra_row, 2, comb_age_label)
             extra_row += 1
         if self.last_result is not None and self.last_result.wing_span_mm_mean is not None:
-            ws.cell(extra_row, 1, "Средний размер крыла, мм:").font = Font(bold=True)
+            ws.cell(extra_row, 1, "Среднее между точками 1 и 2, мм").font = Font(bold=True)
             size = ws.cell(extra_row, 2, self.last_result.wing_span_mm_mean)
             size.number_format = "0.00"
             extra_row += 1

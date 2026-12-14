@@ -199,13 +199,23 @@ def make_qr_matrix(url: str) -> Optional[np.ndarray]:
         return original
     try:
         reader = cv2.QRCodeDetector()
+        readable = None
         for mask in (None, *range(8)):
             matrix = original if mask is None else render(mask)
             if mask is not None and np.array_equal(matrix, original):
                 continue
             pixels = matrix.repeat(8, axis=0).repeat(8, axis=1)
-            if reader.detectAndDecode(pixels)[0] == url:
+            if reader.detectAndDecode(pixels)[0] != url:
+                continue
+            if readable is None:
+                readable = matrix
+            # При чтении PDF вокруг QR остаётся белое поле. Из-за округления
+            # страницы ширина поля может отличаться на пиксель с каждой стороны.
+            if all(reader.detectAndDecode(np.pad(pixels, pad, constant_values=255))[0] == url
+                   for pad in (40, 41)):
                 return matrix
+        if readable is not None:
+            return readable
     except (cv2.error, UnicodeDecodeError):
         pass
     # Отказ локального декодера не должен блокировать экспорт паспорта.

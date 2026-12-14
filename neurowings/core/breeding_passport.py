@@ -228,10 +228,14 @@ def generate_breeding_passport_360_pdf(db: ApiaryDB, colony_id: int,
             else:
                 matrix = make_qr_matrix(build_passport_verify_url(encode_passport_token(payload)))
             if matrix is not None:
-                # Для обычной матрицы 77x77 получается 6 точек печати на клетку при 600 dpi.
-                # Одинаковые квадратные клетки, как в основном PDF-паспорте.
-                side = 77 * 6 * 72 / 600
-                ax = fig.add_axes([(width - 90) / width, 22 / height, side / width, side / height])
+                # На странице отводим под код до 62 пунктов и сохраняем целые
+                # клетки при растеризации с разрешением 720 точек на дюйм.
+                cells = matrix.shape[0]
+                dots = min(8, max(1, 620 // cells))
+                side = cells * dots / 10
+                # Над кодом оставляем 6 пунктов до рамки заключения, в том числе для белого поля.
+                left, top = round(width - 30 - side, 1), round(height - 74, 1)
+                ax = fig.add_axes([left / width, 1 - (top + side) / height, side / width, side / height])
                 pixels = matrix.repeat(8, axis=0).repeat(8, axis=1)
                 ax.imshow(pixels, cmap='gray', vmin=0, vmax=255, interpolation='none')
                 ax.set_axis_off()

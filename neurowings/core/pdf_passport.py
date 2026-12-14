@@ -24,6 +24,7 @@ import matplotlib.style
 import numpy as np
 
 from . import constants
+from .measurement_text import mean_segment_text
 from .constants import (
     APP_NAME, APP_VERSION, APP_TELEGRAM_LABEL,
     BREEDS, BREED_COLORS_HEX, BREED_SHORT_NAMES_RU
@@ -1238,10 +1239,10 @@ def _quality_notes(result):
         notes.append(_plain_text(summary, 180))
     span = getattr(result, "wing_span_mm_mean", None)
     if span is not None and np.isfinite(span) and span > 0:
-        notes.append(f"Средний размер крыла: {span:.2f} мм.")
+        notes.append(mean_segment_text(span))
     warning = getattr(result, "wing_size_warning", "")
     if warning:
-        notes.append(_plain_text(warning, 140) if isinstance(warning, str) else "Проверьте размер крыльев и масштаб скана.")
+        notes.append(_plain_text(warning, 140) if isinstance(warning, str) else "Проверьте разметку и масштаб скана.")
     return notes
 
 

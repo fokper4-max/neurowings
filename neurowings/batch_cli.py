@@ -302,11 +302,8 @@ def _write_recognition_result(photo, output, wings, opts):
         is_mirrored=bool(wings and getattr(wings[0], "is_mirrored", False)),
     )
     for wing in wings:
-        if opts.p4_style != "balanced" and wing.apply_p4_style(opts.p4_style):
-            # Без модели уточнения активные координаты читаются из points_yolo.
-            if wing.point_sources[3] == "yolo" and len(wing.points_yolo) > 3:
-                wing.points_yolo[3].x = wing.points[3].x
-                wing.points_yolo[3].y = wing.points[3].y
+        if opts.p4_style != "balanced":
+            wing.apply_p4_style(opts.p4_style)
         wing.analyze(image_height=data.height, image_width=data.width, image_dpi=dpi)
     rows = [wing.get_active_points() for wing in wings]
     result = analyze_colony(

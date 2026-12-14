@@ -550,7 +550,8 @@ class ZoomableGraphicsView(QGraphicsView):
                 # Разрешаем перетаскивать точку мышкой как в режиме EDIT, так и прямо в режиме VIEW!
                 if self.edit_mode in (EditMode.EDIT, EditMode.VIEW):
                     self._dragging_point = item
-                    self._drag_start_pos = scene_pos
+                    # Клик по краю маркера выбирает точку, не меняя её координаты.
+                    self._drag_start_pos = item.pos()
                 return
 
         super().mousePressEvent(event)

@@ -118,6 +118,7 @@ class GraphsWidget(QWidget):
         super().__init__(parent)
         self.wing_data = []
         self._pending_data = None
+        self._analysis_breed = None
         self._graphs_dirty = False
         self._map_cache = {}
         self._index_cache = {}
@@ -338,6 +339,7 @@ class GraphsWidget(QWidget):
 
     def clear_graphs(self, message: str = "Нет данных"):
         self._pending_data = None
+        self._analysis_breed = None
         self._graphs_dirty = False
         self.wing_data = []
         self._invalidate_graph_cache()
@@ -347,7 +349,7 @@ class GraphsWidget(QWidget):
             graph.setText(message)
         self._sync_panel_visibility()
 
-    def schedule_update(self, ci_values, dsa_values, hi_values, wing_numbers=None, force: bool = False):
+    def schedule_update(self, ci_values, dsa_values, hi_values, wing_numbers=None, force: bool = False, *, analysis_breed=None):
         """Отложенное (ленивое) обновление графиков: рендерит сразу только если вкладка открыта или force=True."""
         # Вся строка относится к одному крылу. Нельзя удалять пропуски в столбцах по отдельности.
         ci, dsa, hi = [], [], []
@@ -362,7 +364,8 @@ class GraphsWidget(QWidget):
             if selected is not None:
                 selected.append(numbers[i] if i < len(numbers) else i + 1)
         data = ci, dsa, hi, selected
-        if data != self._pending_data:
+        if data != self._pending_data or analysis_breed != self._analysis_breed:
+            self._analysis_breed = analysis_breed
             self._pending_data = data
             self._invalidate_graph_cache()
             self._graphs_dirty = True
@@ -779,6 +782,9 @@ class GraphsWidget(QWidget):
         selected = self.combo_excel_breed.currentData() if hasattr(self, "combo_excel_breed") else "auto"
         if selected and selected != "auto" and selected in BREEDS:
             return selected
+        # В режиме «Авто» используем эталон из того же расчёта, что и пункт 6.
+        if self._analysis_breed in BREEDS:
+            return self._analysis_breed
 
         if not (ci_values and dsa_values and hi_values):
             return "Carnica"
