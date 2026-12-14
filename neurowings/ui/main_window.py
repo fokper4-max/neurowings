@@ -535,6 +535,7 @@ class MainWindow(QMainWindow):
         self.current_folder: Optional[Path] = self._load_last_folder()
         self.breed_score_mode: str = self._load_breed_score_mode()
         self.p4_style: str = self._load_p4_style()
+        self.local_refinement = prefs.get("local_refinement") is not False
 
         # Модели и вычислительный профиль железа
         mode = prefs.get("power_mode")
@@ -1251,6 +1252,15 @@ class MainWindow(QMainWindow):
         view_menu.addAction("🤖 ИИ-расшифровка (настройки)...", self._show_gpt_settings)
 
         tools_menu = menubar.addMenu("Инструменты")
+        precision = tools_menu.addAction("Дополнительное уточнение точек")
+        precision.setCheckable(True)
+        precision.setChecked(self.local_refinement)
+        precision.setStatusTip(
+            "При следующем распознавании проверить форму крыла и уточнить точки 2-8. "
+            "Снимите галочку для возврата к способу версии 2.8.5."
+        )
+        precision.toggled.connect(self._on_local_refinement_changed)
+        tools_menu.addSeparator()
         tools_menu.addAction("Сравнить пробы одной семьи...", self._compare_family_samples)
         tools_menu.addAction("Сравнить с авторазметкой...", self._compare_automatic_points)
         tools_menu.addAction("Сохранить проверенные точки...", self._save_reviewed_points)
@@ -1402,6 +1412,14 @@ class MainWindow(QMainWindow):
         self.combo_power_mode.setToolTip(self.compute_profile.detailed_tooltip_ru())
         self.combo_power_mode.currentIndexChanged.connect(self._on_power_mode_changed)
         toolbar_canvas.addWidget(self.combo_power_mode)
+
+    def _on_local_refinement_changed(self, enabled: bool):
+        self.local_refinement = enabled
+        self._save_calc_prefs()
+        mode = "с дополнительным уточнением точек" if enabled else "по способу версии 2.8.5"
+        self.statusBar().showMessage(
+            f"Следующее распознавание пройдёт {mode}. Текущие точки не изменились.", 7000
+        )
 
     def _on_power_mode_changed(self, idx: int):
         mode_key = self.combo_power_mode.itemData(idx) or "auto"
@@ -1649,6 +1667,7 @@ class MainWindow(QMainWindow):
             payload["caste"] = self.caste
             payload["science_mode"] = self.science_mode
             payload["power_mode"] = self.compute_profile.mode
+            payload["local_refinement"] = self.local_refinement
             self._calc_prefs_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -4457,6 +4476,7 @@ class MainWindow(QMainWindow):
                 model_stage2=self.model_stage2,
                 model_subpixel=self.model_subpixel,
                 model_stage2_portable=self.model_stage2_portable,
+                local_refinement=self.local_refinement,
             )
 
         if recognized_wing is not None:
@@ -4509,6 +4529,7 @@ class MainWindow(QMainWindow):
                     model_stage2=self.model_stage2,
                     model_subpixel=self.model_subpixel,
                     model_stage2_portable=self.model_stage2_portable,
+                    local_refinement=self.local_refinement,
                 )
                 if rec is not None:
                     if hasattr(rec, "apply_p4_style"):
@@ -4550,6 +4571,7 @@ class MainWindow(QMainWindow):
             model_stage2=self.model_stage2,
             model_subpixel=self.model_subpixel,
             model_stage2_portable=self.model_stage2_portable,
+            local_refinement=self.local_refinement,
         )
         if rec is not None:
             self._remember_edit()
@@ -4875,6 +4897,7 @@ class MainWindow(QMainWindow):
             self.model_stage2, self.device,
             model_subpixel=self.model_subpixel,
             model_stage2_portable=self.model_stage2_portable,
+            local_refinement=self.local_refinement,
             compute_profile=self.compute_profile,
         )
         self.worker.progress.connect(self._on_progress)

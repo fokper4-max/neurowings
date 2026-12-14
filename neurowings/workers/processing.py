@@ -70,12 +70,14 @@ class ProcessingWorker(QThread):
         model_stage2_portable=None,
         enable_refinement=True,
         compute_profile: Optional[ComputeProfile] = None,
+        local_refinement: bool = True,
     ):
         super().__init__()
         self.image_paths = [Path(p) for p in image_paths]
         self.model_det = model_det
         self.model_pose = model_pose
         self.enable_refinement = bool(enable_refinement)
+        self.local_refinement = bool(local_refinement)
         self.model_stage2 = model_stage2 if self.enable_refinement else None
         self.model_subpixel = model_subpixel if self.enable_refinement else None
         self.model_stage2_portable = model_stage2_portable if self.enable_refinement else None
@@ -681,6 +683,7 @@ class ProcessingWorker(QThread):
         model_stage2=None,
         model_subpixel=None,
         model_stage2_portable=None,
+        local_refinement: bool = True,
     ) -> Optional[Wing]:
         """
         Распознать 8 точек крыла внутри указанной пользователем рамки BBox.
@@ -785,6 +788,7 @@ class ProcessingWorker(QThread):
                         model_subpixel=model_subpixel,
                         model_stage2_portable=model_stage2_portable,
                         device=ref_device,
+                        local_refinement=local_refinement,
                     )
                 snapped_pts = [(float(round(pt[0])), float(round(pt[1]))) for pt in refined_pts]
                 snapped_s1 = [(float(round(pt[0])), float(round(pt[1]))) for pt in stage1_wd]
@@ -983,6 +987,7 @@ class ProcessingWorker(QThread):
                                 model_subpixel=self.model_subpixel,
                                 model_stage2_portable=self.model_stage2_portable,
                                 device=self.device,
+                                local_refinement=self.local_refinement,
                             )
                         )
                     else:
@@ -1695,6 +1700,7 @@ class ProcessingWorker(QThread):
         model_subpixel=None,
         model_stage2_portable=None,
         device="cpu",
+        local_refinement: bool = True,
     ) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
         """
         Базовые 8 точек по алгоритму Var D-rayP4 перед проверкой согласия моделей:
@@ -1773,7 +1779,10 @@ class ProcessingWorker(QThread):
                 )
 
                 # Оригинал без изменения масштаба. Новая сеть сразу выдаёт порядок WingsDig.
-                final_points = refine_crop(crop_bgr, final_points, (x1m, y1m), device)
+                final_points = refine_crop(
+                    crop_bgr, final_points, (x1m, y1m), device,
+                    local_refinement=local_refinement,
+                )
 
         return final_points, s1_wd
 

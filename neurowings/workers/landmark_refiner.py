@@ -157,13 +157,19 @@ def choose(previous, candidate, size):
     return combined
 
 
-def refine_crop(crop, previous, origin, device):
+def refine_crop(crop, previous, origin, device, *, local_refinement=True):
     try:
         candidate = predict(crop, device)
         if candidate is None:
             return previous
         local = np.asarray(previous, dtype=float) - origin
         chosen = choose(local, candidate, crop.shape[1::-1])
+        if local_refinement and TORCH_AVAILABLE:
+            try:
+                from . import local_refiner
+                chosen = local_refiner.refine(crop, local, chosen, candidate)
+            except Exception:
+                logger.warning("Сохранена расстановка точек версии 2.8.5", exc_info=True)
         return [tuple(p) for p in (chosen + origin).tolist()]
     except Exception:
         logger.warning("Пропущено дополнительное уточнение точек", exc_info=True)

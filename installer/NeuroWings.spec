@@ -111,6 +111,7 @@ hiddenimports = [
     'neurowings.core.ai_interpreter',
     'neurowings.core.breed_standards',
     'neurowings.ui.breed_standards_dialog',
+    'neurowings.workers.local_refiner',
     # PyTorch зависимости
     'torch.nn',
     'torch.nn.functional',

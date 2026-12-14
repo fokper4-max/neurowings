@@ -284,6 +284,44 @@ class UiSmokeTests(UiSmokeCase):
         self.assertEqual(saved["points_19"], expected)
         self.assertEqual(source.read_bytes(), original)
 
+    def test_local_refinement_for_next_run_only_and_restored_after_restart(self):
+        from neurowings.workers.processing import ProcessingWorker
+
+        window = self._window()
+        sidecar = self._open_sample(window)
+        before = hashlib.sha256(sidecar.read_bytes()).digest()
+        original = [w.get_active_points() for w in window.current_image.wings]
+        action = self._action(window, "Дополнительное уточнение точек")
+        self.assertTrue(action.isChecked())
+        menu = action.parent()
+        menu.popup(window.mapToGlobal(QPoint(20, 20)))
+        self.app.processEvents()
+        QTest.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+        self.app.processEvents()
+        self.assertFalse(window.local_refinement)
+        self.assertFalse(action.isChecked())
+        self.assertEqual([w.get_active_points() for w in window.current_image.wings], original)
+        self.assertFalse(window.current_image.is_modified)
+        window.model_det = window.model_pose = object()
+        with patch.object(ProcessingWorker, "start") as start:
+            window._process_images([window.current_image.path], force=True)
+            start.assert_called_once()
+            self.assertFalse(window.worker.local_refinement)
+            action.trigger()
+            self.assertTrue(window.local_refinement)
+            self.assertFalse(window.worker.local_refinement)
+            action.trigger()
+        self._close(window)
+        reopened = self._window()
+        self.assertEqual(reopened.current_folder, sidecar.parent)
+        back = self._action(reopened, "Дополнительное уточнение точек")
+        self.assertFalse(back.isChecked())
+        back.trigger()
+        self.assertTrue(reopened.local_refinement)
+        self._close(reopened)
+        self.assertTrue(self._action(self._window(), "Дополнительное уточнение точек").isChecked())
+        self.assertEqual(hashlib.sha256(sidecar.read_bytes()).digest(), before)
+
     def test_modes_and_folder_survive_cold_window_restart(self):
         from neurowings.core.licensing import LicenseManager
 

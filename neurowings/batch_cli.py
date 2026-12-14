@@ -375,6 +375,8 @@ def _write_recognition_result(photo, output, wings, opts):
 def main(args=None):
     parser = argparse.ArgumentParser(description="Распознавание крыльев на одном скане или в папке.")
     parser.add_argument("--recognize", type=Path, metavar="СКАН_ИЛИ_ПАПКА")
+    parser.add_argument("--legacy-landmarks", action="store_true",
+                        help="Расставлять точки способом версии 2.8.5 без дополнительного уточнения.")
     parser.add_argument("--output", type=Path, metavar="ПАПКА_РЕЗУЛЬТАТОВ")
     parser.add_argument("--power-mode", default="auto", choices=["auto", "ultra_quality", "turbo_speed", "eco"])
     parser.add_argument("--pdf", action="store_true", help="Сохранить паспорт каждой семьи и сборник для нескольких сканов.")
@@ -482,6 +484,7 @@ def main(args=None):
                 [photo], detector, pose, stage2, device,
                 model_subpixel=subpixel, model_stage2_portable=portable,
                 enable_refinement=True, compute_profile=profile,
+                local_refinement=not opts.legacy_landmarks,
             )
             result = {}
             errors = []

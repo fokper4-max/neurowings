@@ -262,7 +262,7 @@ jobs:
           "EXE_SIZE_BYTES=$sizeBytes" >> $env:GITHUB_ENV
           Write-Host "Built $targetName ($sizeBytes bytes), SHA256=$sha"
 
-          # Verify all 6 models, required data assets, and critical PYZ modules are embedded inside OneFile CArchive
+          # Проверяем модели, файлы данных и модули программы в готовом EXE.
           @'
           import json
           import os
@@ -282,10 +282,14 @@ jobs:
               raise SystemExit(f"Models missing in EXE: {missing}")
 
           import hashlib
-          refiner = "neurowings/assets/landmarks_24.npz"
-          entries = [k for k in toc_keys if str(k).replace(chr(92), "/") == refiner]
-          if len(entries) != 1 or hashlib.sha256(reader.extract(entries[0])).digest() != hashlib.sha256(Path(refiner).read_bytes()).digest():
-              raise SystemExit("Missing or incorrect landmark model inside EXE")
+          refiners = ("landmarks_24.npz", "micro14.npz", "scale12.npz", "shape.npz")
+          for name in refiners:
+              refiner = f"neurowings/assets/{name}"
+              entries = [k for k in toc_keys if str(k).replace(chr(92), "/") == refiner]
+              if len(entries) != 1:
+                  raise SystemExit(f"Ожидался один файл {refiner} в EXE, найдено {len(entries)}")
+              if hashlib.sha256(reader.extract(entries[0])).digest() != hashlib.sha256(Path(refiner).read_bytes()).digest():
+                  raise SystemExit(f"Не совпала контрольная сумма {refiner} в EXE")
 
           required_assets = [
               "DejaVuSans.ttf",
@@ -317,6 +321,7 @@ jobs:
               "certifi",
               "neurowings.core.ai_interpreter",
               "neurowings.workers.landmark_refiner",
+              "neurowings.workers.local_refiner",
               "neurowings.core.aek_io",
               "neurowings.core.breed_standards",
               "neurowings.ui.breed_standards_dialog",
@@ -328,7 +333,7 @@ jobs:
               raise SystemExit(f"Required modules missing in {pyz_name}: {missing_modules}")
 
           print(
-              f"CArchive verification OK: 6 models, {len(required_assets)} assets "
+              f"CArchive verification OK: {len(manifest) + len(refiners)} models, {len(required_assets)} assets "
               f"({', '.join(required_assets)}), and {len(required_modules)} critical modules "
               f"embedded in {pyz_name} ({len(pyz_modules)} total modules)."
           )
@@ -450,6 +455,8 @@ jobs:
 
       - name: Prepare release notes
         shell: pwsh
+        env:
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.stage_draft }}
         run: |
           $ErrorActionPreference = 'Stop'
           @'
@@ -480,10 +487,14 @@ jobs:
           if not notes_lines:
               notes_lines = [f"- Релиз НейроКрылья v{ver}."]
 
-          body = (
-              f"## НейроКрылья v{ver}\n\n"
+          intro = (
+              "Тестовая сборка. Эту версию пока нельзя получить через обновление в программе.\n\n"
+              if os.environ.get("IS_DRAFT", "").lower() == "true" else
               "Обновление доступно **напрямую изнутри программы** "
               "(при запуске через всплывающее окно «Доступно обновление» или на вкладке **«🔄 Обновление»**).\n\n"
+          )
+          body = (
+              f"## НейроКрылья v{ver}\n\n{intro}"
               f"### Что нового в v{ver}\n"
               + "\n".join(notes_lines)
               + f"\n\n### SHA256 (`{exe_name}`, {size_fmt} байт)\n"

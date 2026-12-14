@@ -464,8 +464,8 @@ class TestFeedbackSourceConsistency(IsolatedFeedbackTest):
         guide = (ROOT / 'installer/USER_GUIDE.md').read_text(encoding='utf-8')
         self.assertIn('24-30 передних крыльев', guide)
 
-    def test_release_285_is_current_in_all_five_files(self):
-        self.assertEqual(APP_VERSION, '2.8.5')
+    def test_release_286_is_current_in_all_five_files(self):
+        self.assertEqual(APP_VERSION, '2.8.6')
         patterns = {
             'neurowings/core/constants.py': r'^APP_VERSION\s*=\s*[\"\']([^\"\']+)[\"\']',
             'run.py': r'RUN\s*\(v([^\)]+)\)',
