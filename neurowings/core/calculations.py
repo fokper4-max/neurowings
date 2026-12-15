@@ -274,12 +274,15 @@ def check_wing_orientation(points: List[Point]) -> Dict[str, object]:
     t7 = _proj_t(p7)
 
     swapped_p3_p4 = t3 < t4
-    inverted_cubital = t5 > t7
+    # Равные проекции могут соответствовать разным точкам на поперечной жилке.
+    inverted_cubital = t5 > t7 or t6 < t5 - 1e-9 or t6 > t7 + 1e-9
     warnings = []
     if swapped_p3_p4:
         warnings.append("Возможно, перепутаны точки 3 и 4")
-    if inverted_cubital:
+    if t5 > t7:
         warnings.append("Точки 5, 6, 7 стоят в обратном порядке")
+    elif inverted_cubital:
+        warnings.append("Проверьте порядок точек 5, 6 и 7")
 
     return {
         "is_standard": not (swapped_p3_p4 or inverted_cubital),
@@ -385,32 +388,25 @@ def calculate_breed_probability_parts(
             stdev = 0.0
         return mean, stdev
 
-    def _interval(mean: float, stdev: float) -> tuple[float, float]:
+    def _fraction(mean: float, stdev: float, bounds: Tuple[float, float]) -> float:
         lo = mean - stdev * 1.96
         hi = mean + stdev * 1.96
-        return lo, hi
-
-    def _overlap(a_lo: float, a_hi: float, b_lo: float, b_hi: float) -> float:
-        if a_hi < b_lo or a_lo > b_hi:
-            return 0.0
-        return max(0.0, min(a_hi, b_hi) - max(a_lo, b_lo))
+        low, high = bounds
+        span = hi - lo
+        if span == 0:
+            # При усреднении 24 значений 1.73 получается 1.7299999999999998.
+            eps = 1e-9
+            return float(low - eps <= mean <= high + eps)
+        return max(0.0, min(hi, high) - max(lo, low)) / span
 
     ci_mean, ci_sd = _mean_stdev(ci_values)
     dsa_mean, dsa_sd = _mean_stdev(dsa_values)
     hi_mean, hi_sd = _mean_stdev(hi_values)
 
-    ci_lo, ci_hi = _interval(ci_mean, ci_sd)
-    dsa_lo, dsa_hi = _interval(dsa_mean, dsa_sd)
-    hi_lo, hi_hi = _interval(hi_mean, hi_sd)
-
     br = BREED_RANGES[breed_name]
-    ci_w = ci_hi - ci_lo
-    dsa_w = dsa_hi - dsa_lo
-    hi_w = hi_hi - hi_lo
-
-    p_ci = (_overlap(ci_lo, ci_hi, br['CI'][0], br['CI'][1]) / ci_w) if ci_w > 0 else float(br['CI'][0] <= ci_mean <= br['CI'][1])
-    p_dsa = (_overlap(dsa_lo, dsa_hi, br['DsA'][0], br['DsA'][1]) / dsa_w) if dsa_w > 0 else float(br['DsA'][0] <= dsa_mean <= br['DsA'][1])
-    p_hi = (_overlap(hi_lo, hi_hi, br['HI'][0], br['HI'][1]) / hi_w) if hi_w > 0 else float(br['HI'][0] <= hi_mean <= br['HI'][1])
+    p_ci = _fraction(ci_mean, ci_sd, br["CI"])
+    p_dsa = _fraction(dsa_mean, dsa_sd, br["DsA"])
+    p_hi = _fraction(hi_mean, hi_sd, br["HI"])
     total = float(p_ci * p_dsa * p_hi)
     return {
         "ci": float(p_ci),
@@ -479,6 +475,11 @@ def p4_style_delta_span(style: Optional[str]) -> float:
     return float(_P4_STYLE_DELTAS[normalize_p4_style(style)])
 
 
+def valid_p4_inputs(points: List[Point]) -> bool:
+    """Для сдвига P4 нужны ось P1-P2 и обе жилки P3-P4-P5."""
+    return len(points) == 8 and all(math.isfinite(x) and math.isfinite(y) for x, y in points[:5])
+
+
 def apply_p4_style_to_points(
     base_points: List[Point],
     style: Optional[str] = P4_STYLE_BALANCED,
@@ -489,7 +490,7 @@ def apply_p4_style_to_points(
     остальные 7 точек (и CI, и DsA) остаются полностью неизменными.
     """
     out = [(float(x), float(y)) for x, y in (base_points or [])]
-    if len(out) != 8:
+    if not valid_p4_inputs(out):
         return out
     delta = p4_style_delta_span(style)
     if abs(delta) < 1e-9:
@@ -521,7 +522,9 @@ def apply_p4_style_to_points(
     bx /= nb
     by /= nb
     shift = delta * span
-    out[3] = (float(p4x + shift * bx), float(p4y + shift * by))
+    nx, ny = p4x + shift * bx, p4y + shift * by
+    if math.isfinite(nx) and math.isfinite(ny):
+        out[3] = (nx, ny)
     return out
 
 

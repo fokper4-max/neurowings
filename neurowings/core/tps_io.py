@@ -3,7 +3,9 @@ from contextlib import suppress
 from pathlib import Path
 import ctypes
 import errno
+import hashlib
 import math, os, tempfile
+import stat
 import sys
 import numpy as np
 from .data_models import Wing, WingPoint
@@ -31,11 +33,15 @@ def inspect_tps_format(tps_path):
 
 
 def _inspect_tps_bytes(raw: bytes):
+    encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
     try:
-        text = raw.decode("utf-8-sig")
+        text = raw.decode(encoding)
     except UnicodeDecodeError:
-        text = raw.decode("cp1251", errors="ignore")
-    return _inspect_tps_lines([line.strip() for line in text.splitlines() if line.strip()])
+        encoding = "cp1251"
+        text = raw.decode(encoding, errors="ignore")
+    info = _inspect_tps_lines([line.strip() for line in text.splitlines() if line.strip()])
+    info["encoding"] = "cp1251" if raw.isascii() else encoding
+    return info
 
 
 def _inspect_tps_lines(lines):
@@ -255,7 +261,10 @@ def save_tps_from_image(
     decimal_sep=None,
     extra_footer=None,
     create_backup=False,
+    *,
+    expected_fingerprint=None,
 ):
+    path = Path(tps_path)
     if getattr(img_data, "landmark_mode", 8) == 19:
         from .landmarks19 import save_tps19
 
@@ -268,22 +277,34 @@ def save_tps_from_image(
              "tps19_block": wing.tps19_block, "id": getattr(wing, "landmark_id", None)}
             for wing in exported
         ]
+        if expected_fingerprint is not None:
+            try:
+                current_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+            except FileNotFoundError:
+                raise OSError(_TPS_CHANGED) from None
+            if current_hash != expected_fingerprint:
+                raise OSError(_TPS_CHANGED)
         save_tps19(records, tps_path, image_name=img_data.path.name, image_height=img_data.height,
                    decimal_sep=decimal_sep or img_data.tps_decimal_sep, create_backup=create_backup,
                    source_format=img_data.tps19_format, is_mirrored=img_data.is_mirrored)
         return
-    path = Path(tps_path)
     try:
         fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
     except FileNotFoundError:
+        if expected_fingerprint is not None:
+            raise OSError(_TPS_CHANGED) from None
         payload = _tps8_payload(img_data, integer_pixels, decimal_sep, extra_footer, None)
         _publish_new_tps(path, payload)
         return
 
+    temp = None
     try:
         _lock_fd(fd)
         initial = os.fstat(fd)
+        _verify_tps_identity(path, initial)
         raw = _read_tps_fd(fd)
+        if expected_fingerprint is not None and hashlib.sha256(raw).hexdigest() != expected_fingerprint:
+            raise OSError(_TPS_CHANGED)
         existing_fmt = _inspect_tps_bytes(raw)
         replaces_tps19 = existing_fmt["landmark_mode"] == 19
         if replaces_tps19:
@@ -294,24 +315,45 @@ def save_tps_from_image(
                 raise OSError("TPS и его резервная копия указывают на один файл")
 
         payload = _tps8_payload(img_data, integer_pixels, decimal_sep, extra_footer, existing_fmt)
-        _verify_tps_identity(path, initial)
-        current_raw = _read_tps_fd(fd)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                                         mode="wb", delete=False) as staged:
+            temp = Path(staged.name)
+            staged.write(payload)
+            staged.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(staged.fileno(), stat.S_IMODE(initial.st_mode))
+            os.fsync(staged.fileno())
+
+        # Проверяем отложенные ошибки записи исходного файла, не меняя его байты.
+        _write_and_sync(fd, b"")
+        # Windows не разрешает замену при открытом дескрипторе. На POSIX держим
+        # блокировку исходного файла до завершения замены.
+        if sys.platform == "win32":
+            os.close(fd)
+            fd = None
+            try:
+                current_raw = path.read_bytes()
+            except FileNotFoundError:
+                raise OSError(_TPS_CHANGED) from None
+        else:
+            current_raw = _read_tps_fd(fd)
         if current_raw != raw:
             _check_conflicting_tps(path, current_raw)
             raise OSError(_TPS_CHANGED)
         if replaces_tps19:
             require_tps19_write_access()
 
-        try:
-            _rewrite_tps_fd(fd, payload)
-        except OSError:
-            with suppress(OSError):
-                _rewrite_tps_fd(fd, raw)
-            raise
         _verify_tps_identity(path, initial)
+        os.replace(temp, path)
+        temp = None
     finally:
-        _unlock_fd(fd)
-        os.close(fd)
+        try:
+            if fd is not None:
+                _unlock_fd(fd)
+                os.close(fd)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
 
 def _lock_fd(fd):
@@ -343,7 +385,7 @@ def _check_conflicting_tps(path, raw=None):
 
 def _verify_tps_identity(path, initial):
     try:
-        current = os.stat(path)
+        current = os.lstat(path)
     except FileNotFoundError:
         current = None
     if current is None or not os.path.samestat(current, initial):
@@ -368,14 +410,12 @@ def _write_and_sync(fd, payload):
     os.fsync(fd)
 
 
-def _rewrite_tps_fd(fd, payload):
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.ftruncate(fd, 0)
-    _write_and_sync(fd, payload)
-
-
 def _rename_noreplace(src, dst):
     """Опубликовать готовый файл. Вернуть False, если операция недоступна."""
+    if sys.platform == "win32":
+        # На Windows rename отказывается заменять уже занятое имя.
+        os.rename(src, dst)
+        return True
     if sys.platform not in ("darwin", "linux"):
         return False
     try:
@@ -485,6 +525,6 @@ def _tps8_payload(img_data, integer_pixels, decimal_sep, extra_footer, existing_
         lines.append(MIRRORED_TPS_COMMENT)
     text='\r\n'.join(lines)+'\r\n'
     try:
-        return text.encode("cp1251")
+        return text.encode((existing_fmt or {}).get("encoding", "cp1251"))
     except UnicodeEncodeError:
         return text.encode("utf-8")

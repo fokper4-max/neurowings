@@ -81,8 +81,8 @@ def prefer_direct(points, direct, size, shape):
     if np.count_nonzero(_norm(direct[1:] - points[1:]) <= .08 * span) < 5:
         return points
     with np.errstate(divide="raise", invalid="raise", over="raise"):
-        score = local._shape_distances(np.array((direct, direct), dtype=float), shape)[0]
-    if np.isfinite(score) and score < shape["cutoffs"][0] and _load() is not None:
+        scores = local._shape_distances(np.array((proposed, direct), dtype=float), shape)
+    if np.isfinite(scores).all() and max(scores) < shape["cutoffs"][0] and _load() is not None:
         return proposed
     return points
 

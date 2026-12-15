@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QLabel, QPushButton, QHeaderView, QScrollArea, QFileDialog, QMessageBox,
     QApplication, QFrame, QLineEdit, QComboBox, QCheckBox, QSizePolicy, QSpinBox
 )
-from PyQt5.QtCore import Qt, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QSignalBlocker, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 
 from ..core.sample_stats import OVERLAP_NOTE, SAMPLING_NOTE, sample_match
@@ -47,6 +47,10 @@ from ..core.colony_analysis import (
 from ..core.pdf_passport import generate_pdf_passport
 from .dialogs import install_russian_dialog_buttons
 from .sample_analysis import analyze_sample, prepare_passport_sample
+
+
+_EXCEL_VALUE_ROLE = Qt.UserRole + 1
+_MISSED_INDEX_ROLE = Qt.UserRole + 2
 
 
 # Мягкая светофорная палитра для ячеек analysis_table: ключ -> (цвет фона, цвет текста)
@@ -335,6 +339,7 @@ class AnalysisWidget(QWidget):
         self.breed_score_mode = BREED_SCORE_MODE_EXCEL
         self.p4_style = P4_STYLE_BALANCED
         self.last_result = None
+        self._statistics_revision = 0
         self._current_kausche_outliers = []
         self._setup_ui()
 
@@ -732,10 +737,21 @@ class AnalysisWidget(QWidget):
 
         main_layout.addStretch()
         scroll.setWidget(scroll_content)
+        self._scroll_area = scroll
+        for combo in scroll_content.findChildren(QComboBox):
+            combo.installEventFilter(self)
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.addWidget(scroll)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Wheel and isinstance(watched, QComboBox):
+            # Прокрутка над закрытым списком должна двигать страницу, сохраняя выбор.
+            QApplication.sendEvent(self._scroll_area.viewport(), event)
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def set_graphs_widget(self, widget):
         """Установить связанный виджет графиков"""
@@ -1255,12 +1271,14 @@ class AnalysisWidget(QWidget):
                 self._refresh_sample_mode()
 
     def _on_sample_mode_changed(self, _value):
-        previous_result = self.last_result
+        # Главное окно может пересчитать пробу в обработчике сигнала.
+        # Для пустой пробы last_result останется None даже после пересчёта.
+        revision = self._statistics_revision
         if self.sender() is self.caste_combo:
             self.caste_changed.emit(self.get_caste())
         else:
             self.science_mode_changed.emit(self.is_science_mode())
-        if self.last_result is previous_result:
+        if self._statistics_revision == revision:
             self._refresh_sample_mode()
 
     def _refresh_sample_mode(self):
@@ -1447,8 +1465,9 @@ class AnalysisWidget(QWidget):
         if mode == self.breed_score_mode:
             return
         self.breed_score_mode = mode
+        revision = self._statistics_revision
         self.breed_score_mode_changed.emit(mode)
-        if self.current_data is not None:
+        if self._statistics_revision == revision and self.current_data is not None:
             self.update_statistics(
                 self.current_data,
                 target_breed=self.target_breed,
@@ -1484,6 +1503,7 @@ class AnalysisWidget(QWidget):
         breed_score_mode: Optional[str] = None,
     ):
         """Обновить статистику для изображения или списка крыльев."""
+        self._statistics_revision += 1
         if target_breed is not None:
             self.target_breed = target_breed
         if mating_mode is not None:
@@ -1885,6 +1905,7 @@ class AnalysisWidget(QWidget):
         )
         item_total_val = self.analysis_table.item(row, 2)
         if item_total_val:
+            item_total_val.setData(_EXCEL_VALUE_ROLE, res.total_score)
             item_total_val.setFont(QFont("Arial", 13, QFont.Bold))
         item_total_score = self.analysis_table.item(row, 3)
         if item_total_score:
@@ -1926,7 +1947,7 @@ class AnalysisWidget(QWidget):
         if self.graphs_widget:
             self.graphs_widget.schedule_update(
                 res.ci.values, res.dsa.values, res.hi.values, res.wing_numbers_valid,
-                analysis_breed=res.eval_breed,
+                analysis_breed=res.eval_breed or "", caste=res.caste,
             )
 
         # Таблица результатов по крыльям (все крылья и в обычном, и в объединённом режиме)
@@ -2046,6 +2067,7 @@ class AnalysisWidget(QWidget):
                 for idx_name in out_info.get("missed_indices") or []:
                     bad_cell = missed_map.get(idx_name)
                     if bad_cell is not None:
+                        bad_cell.setData(_MISSED_INDEX_ROLE, True)
                         bad_cell.setBackground(QColor("#ffc9c9"))
                         bad_cell.setForeground(QColor("#a61e1e"))
                         f_bold = bad_cell.font()
@@ -2135,25 +2157,19 @@ class AnalysisWidget(QWidget):
         if not best:
             QMessageBox.information(self, "Лучшие пчёлы", "Не удалось определить лучших пчёл (мало данных).")
             return
-        # Подсветить строки в results_table, сохраняя статусную заливку остальных строк (включая aggregate_mode)
-        gold = QColor("#fff3bf")  # золотистый фон
-        best_set = set(best)
-        for row in range(min(self.results_table.rowCount(), len(wings))):
-            wing = wings[row]
-            enabled = getattr(wing, "is_enabled", True)
-            a = wing.analysis
-            if row in best_set:
-                bg = gold
-            elif not enabled:
-                bg = QColor("#f1f3f5")
-            elif a and a.is_identified:
-                bg = QColor("#e8f5e9")
-            else:
-                bg = QColor("#ffebee")
-            for col in range(self.results_table.columnCount()):
-                item = self.results_table.item(row, col)
-                if item:
-                    item.setBackground(bg)
+        highlight_note = ""
+        if self.get_caste() != CASTE_DRONE:
+            # Остальные строки уже имеют нужный фон. При смене пробы таблица строится заново.
+            gold = QColor("#fff3bf")
+            row_count = min(self.results_table.rowCount(), len(wings))
+            for row in best:
+                if not 0 <= row < row_count or not getattr(wings[row], "is_enabled", True):
+                    continue
+                for col in range(self.results_table.columnCount()):
+                    item = self.results_table.item(row, col)
+                    if item is not None and not item.data(_MISSED_INDEX_ROLE):
+                        item.setBackground(gold)
+            highlight_note = "\n\nОни выделены золотистым цветом в таблице."
         best_wings = [wings[i] for i in best if 0 <= i < len(wings) and wings[i].analysis]
         mean_ci = float(np.mean([w.analysis.CI for w in best_wings])) if best_wings else 0.0
         mean_dsa = float(np.mean([w.analysis.DsA for w in best_wings])) if best_wings else 0.0
@@ -2167,8 +2183,7 @@ class AnalysisWidget(QWidget):
             f"Породное ядро семьи (средние по лучшим крыльям):\n"
             f"• CI: {mean_ci:.3f}\n"
             f"• DsA: {mean_dsa:+.2f}°\n"
-            f"• HI: {mean_hi:.3f}\n\n"
-            f"Они выделены золотистым цветом в таблице."
+            f"• HI: {mean_hi:.3f}{highlight_note}"
         )
 
     def _export_to_excel(self):
@@ -2268,8 +2283,8 @@ class AnalysisWidget(QWidget):
                     elif (active := re.fullmatch(r"(\d+) \(отключено: (\d+)\)", value)):
                         value, disabled = active.groups()
                         write_cell(ws, row + 3, 8, disabled, metric=True)
-                    elif (score := re.fullmatch(r"(-?\d+) из \d+", value)):
-                        value = score.group(1)
+                    elif (excel_value := item.data(_EXCEL_VALUE_ROLE)) is not None:
+                        value = str(excel_value)
                 write_cell(ws, row + 3, col + 1, value, metric=col in (0, 2, 3))
 
         extra_row = self.analysis_table.rowCount() + 4

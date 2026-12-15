@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from .landmarks19 import tps_image_names
 
 
 FAMILY_FIELDS = ("queen_number", "tergite_color", "apiary", "notes", "comb_age")
+_POINT_FIELDS = ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt", "points_19")
 _MERGED_CACHE_LIMIT = 512
 _MERGED_CACHE_LOCK = Lock()
 _MERGED_CACHE_READS: Dict[Path, Dict[str, None]] = {}
@@ -316,6 +318,24 @@ def project_owns_tps(image, tps):
                 and isinstance(data.get("wings"), list))
 
 
+def _wing_record(wing):
+    record = asdict(wing)
+    # Только старым крыльям, у которых ещё не меняли стиль, нужно своё исключение.
+    if wing.p4_raw_sources:
+        record.pop("p4_raw_sources")
+    if len(wing.points_19) != 19:
+        record.pop("points_19")
+    # Удалённая точка в памяти хранится как NaN. В строгом JSON ей соответствует null.
+    for name in _POINT_FIELDS:
+        for point in record.get(name, ()):
+            for axis in ("x", "y"):
+                if not math.isfinite(point[axis]):
+                    point[axis] = None
+    if wing.p4_balanced_anchor is not None:
+        record["p4_balanced_anchor"] = [v if math.isfinite(v) else None for v in wing.p4_balanced_anchor]
+    return record
+
+
 def save_project(image, tps, *, external=False, image_source=None):
     if image_source is None and not scan_unchanged(image):
         raise OSError("Скан изменился на диске. Откройте его заново.")
@@ -350,12 +370,8 @@ def save_project(image, tps, *, external=False, image_source=None):
         if image.landmark_mode == 19:
             payload["tps19_format"] = image.tps19_format
             payload["tps_decimal_sep"] = image.tps_decimal_sep
-        payload["wings"] = []
-        for wing in image.wings:
-            record = asdict(wing)
-            if len(wing.points_19) != 19:
-                record.pop("points_19")
-            payload["wings"].append(record)
+        payload["p4_raw_sources"] = True
+        payload["wings"] = [_wing_record(wing) for wing in image.wings]
 
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, default=float).encode("utf-8")
     try:
@@ -406,13 +422,19 @@ def load_project(image, tps, *, fingerprint=None):
         _restore_sample_metadata(image, data)
         return False
 
+    version = data.get("project_format")
+    raw_sources = data.get("p4_raw_sources") is True or (isinstance(version, int) and version >= 2)
     wings = []
     for value in data["wings"]:
         wing = Wing()
-        for name in ("points", "points_yolo", "points_stage1", "points_stage2", "points_gt", "points_19"):
+        for name in _POINT_FIELDS:
             points = value.get(name, [])
             if len(points) not in (0, 19 if name == "points_19" else 8):
                 raise ValueError("Неверное число точек в файле проекта")
+            for point in points:
+                for axis in ("x", "y"):
+                    if point[axis] is None:
+                        point[axis] = math.nan
             setattr(wing, name, [WingPoint(**point) for point in points])
         y_origin = value.get("y_origin")
         if y_origin in ("top", "bottom"):
@@ -420,12 +442,14 @@ def load_project(image, tps, *, fingerprint=None):
         elif wing.points_19 and data.get("height"):
             wing.y_origin = "top"
         wing.point_sources = value.get("point_sources", ["manual"] * 8)
+        if len(wing.point_sources) > 3 and wing.point_sources[3] in ("yolo", "stage1"):
+            wing.p4_raw_sources = value.get("p4_raw_sources", raw_sources) is True
         wing.tps19_block = value.get("tps19_block")
         wing.is_enabled = bool(value.get("is_enabled", True))
         wing.bbox = BBox(**value["bbox"]) if value.get("bbox") else None
         anchor = value.get("p4_balanced_anchor")
         if isinstance(anchor, (list, tuple)) and len(anchor) == 2:
-            wing.p4_balanced_anchor = (float(anchor[0]), float(anchor[1]))
+            wing.p4_balanced_anchor = tuple(math.nan if v is None else float(v) for v in anchor)
         if value.get("p4_style_applied"):
             wing.p4_style_applied = str(value["p4_style_applied"])
         wing.template_points_pending = list(value.get("template_points_pending", []))

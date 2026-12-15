@@ -289,11 +289,12 @@ def _write_recognition_result(photo, output, wings, opts):
     from .core.data_models import ImageData
     from .core.image_io import read_image_dpi, read_rgb
     from .core.tps_io import save_tps_from_image
+    from .core.wing_order import sort_wings_by_rows
 
     output.mkdir(parents=True, exist_ok=True)
     rgb = read_rgb(photo)
     dpi = read_image_dpi(photo)
-    wings.sort(key=lambda wing: (round(wing.get_center()[1] / 400), wing.get_center()[0]))
+    sort_wings_by_rows(wings)
     normalized_name = f"{photo.stem}-normalized.jpg"
     overlay_name = f"{photo.stem}-points.jpg"
     data = ImageData(

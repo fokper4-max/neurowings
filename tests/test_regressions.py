@@ -777,17 +777,22 @@ class Regression(unittest.TestCase):
   from neurowings.ui.main_window import MainWindow
   from neurowings.workers.processing import ProcessingWorker
 
-  # 1. Проверка геометрической доводки точек 3, 4, 5, 6, 7, 8
+  # 1. Проверка геометрической доводки точек 3, 4, 5, 6, 7, 8 (OpenCV-координаты: Y вниз, P8 ниже оси P1-P2)
   pts = [
    (1161.0, 2838.0), (1810.0, 2789.0), (1430.0, 2787.0), (1244.0, 2791.0),
    (1422.0, 2668.0), (1506.0, 2623.0), (1556.0, 2628.0), (1404.0, 2497.0),
   ]
-  cal = ProcessingWorker._apply_kartashov_vein_axis_calibration(pts)
+  pts_cv = [(x, 4000.0 - y) for x, y in pts]
+  cal = ProcessingWorker._apply_kartashov_vein_axis_calibration(pts_cv)
   self.assertEqual(len(cal), 8)
-  self.assertGreater(cal[3][0], pts[3][0])
-  self.assertGreater(cal[2][0], pts[2][0])
-  self.assertLess(cal[4][1], pts[4][1])
-  self.assertGreater(cal[6][1], pts[6][1])
+  self.assertGreater(cal[3][0], pts_cv[3][0])
+  self.assertGreater(cal[2][0], pts_cv[2][0])
+  self.assertLess(cal[4][1], pts_cv[4][1])
+  self.assertGreater(cal[6][1], pts_cv[6][1])
+  # На зеркальном по вертикали крыле (P8 выше оси P1-P2) сдвиги P5/P7 сохраняют направление относительно P8.
+  cal_flip = ProcessingWorker._apply_kartashov_vein_axis_calibration(pts)
+  self.assertGreater(cal_flip[4][1], pts[4][1])
+  self.assertLess(cal_flip[6][1], pts[6][1])
 
   # 2. Сквозная проверка целочисленного квантования (1:1 с tpsDig2 TImageEnVect) и автосохранения .tps
   with tempfile.TemporaryDirectory() as t:

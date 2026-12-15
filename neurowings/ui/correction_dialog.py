@@ -17,7 +17,10 @@ _BUSY = "Дождитесь завершения распознавания ил
 
 
 def _busy(window):
-    return any(job is not None and job.isRunning() for job in (getattr(window, "worker", None), window.split_worker))
+    return getattr(window, "_recognition_pending", False) or any(
+        job is not None and job.isRunning()
+        for job in (getattr(window, "worker", None), getattr(window, "split_worker", None))
+    )
 
 
 class _StoreThread(QThread):
@@ -112,7 +115,8 @@ class CorrectionDialog(QDialog):
         self.paths = self.selection[self.scope.currentData()]
         images = [self.parent().images[p] for p in self.paths]
         count = sum(wing.is_enabled and not wing.points_19 and not wing.template_points_pending
-                    and len(wing.points) == 8 for image in images if image.landmark_mode == 8
+                    and len(wing.points) == 8 for image in images
+                    if image.landmark_mode == 8 and image.width > 0 and image.height > 0
                     for wing in image.wings)
         self.summary.setText(
             f"Выбрано снимков: {len(images)}. Включено крыльев с 8 точками: {count}. "
@@ -175,7 +179,7 @@ def save_reviewed_points(window):
         return None
     dialog = CorrectionDialog(window, current, checked)
     try:
-        if dialog.exec_() != QDialog.Accepted or dialog.job is None:
+        if dialog.exec_() != QDialog.Accepted or dialog.job is None or getattr(window, "_closing", False):
             return None
         if dialog.job.error:
             QMessageBox.warning(window, _TITLE, "Запись отменена. " + dialog.job.error)
@@ -193,4 +197,6 @@ def save_reviewed_points(window):
         QMessageBox.information(window, _TITLE, info)
         return result
     finally:
+        if dialog.job is not None:
+            dialog.job.wait()
         dialog.deleteLater()

@@ -5,6 +5,7 @@ from io import BytesIO
 import logging
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -19,6 +20,7 @@ logger = logging.getLogger("NeuroWings")
 WEIGHTS = Path(__file__).resolve().parents[1] / "assets" / "landmarks_24.npz"
 SHA256 = "1f64b1cd76af81a894b1b800c68b459738fc267219613702aeffe058dfe9af6f"
 WIDTH, HEIGHT, STRIDE = 384, 288, 2
+MIN_TILT_DEGREES = 10.
 
 
 def _block(inputs, outputs, stride=1):
@@ -157,12 +159,41 @@ def choose(previous, candidate, size):
     return combined
 
 
+def _align_crop(crop, points):
+    """Выровнять ось P1-P2, сохранив направление и зеркальность крыла."""
+    if points.shape != (8, 2) or not np.isfinite(points).all():
+        return crop, points, None
+    dx, dy = points[1] - points[0]
+    angle = (np.degrees(np.arctan2(dy, dx)) + 90.) % 180. - 90.
+    span = np.hypot(dx, dy)
+    if abs(angle) < MIN_TILT_DEGREES or span < 30:
+        return crop, points, None
+    if (points < 0).any() or (points >= crop.shape[1::-1]).any():
+        return crop, points, None
+
+    # Поля отсчитываем от восьми точек, чтобы при большом наклоне в окно
+    # сети не попадали лишний фон и части соседнего крыла.
+    matrix = cv2.getRotationMatrix2D(tuple(points.mean(0)), float(angle), 1.)
+    rotated = points @ matrix[:, :2].T + matrix[:, 2]
+    margin = .15 * span
+    start = np.floor(rotated.min(0) - margin)
+    size = np.ceil(rotated.max(0) + margin) - start
+    matrix[:, 2] -= start
+    aligned = cv2.warpAffine(crop, matrix, tuple(size.astype(int)),
+                             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return aligned, rotated - start, cv2.invertAffineTransform(matrix)
+
+
 def refine_crop(crop, previous, origin, device, *, local_refinement=True):
+    if crop is None:
+        return previous
     try:
+        original = np.asarray(previous, dtype=float) - origin
+        size = crop.shape[1::-1]
+        crop, local, inverse = _align_crop(crop, original)
         candidate = predict(crop, device)
         if candidate is None:
             return previous
-        local = np.asarray(previous, dtype=float) - origin
         chosen = choose(local, candidate, crop.shape[1::-1])
         if local_refinement and TORCH_AVAILABLE:
             try:
@@ -170,6 +201,20 @@ def refine_crop(crop, previous, origin, device, *, local_refinement=True):
                 chosen = local_refiner.refine(crop, local, chosen, candidate)
             except Exception:
                 logger.warning("Сохранена расстановка точек версии 2.8.5", exc_info=True)
+        if inverse is not None:
+            # После интерполяции у локальных сетей появляется погрешность.
+            # Согласуем близкие оценки с каскадом на исходных пикселях.
+            span = np.linalg.norm(local[1] - local[0])
+            shift = np.linalg.norm(chosen - local, axis=1)
+            if (shift > .08 * span).any():
+                return previous
+            if local_refinement and (shift <= span * (16 / 640)).all():
+                chosen = (chosen + local) * .5
+            chosen = chosen @ inverse[:, :2].T + inverse[:, 2]
+            rounded = np.rint(chosen)
+            if (not np.isfinite(chosen).all() or (chosen < 0).any() or (rounded >= size).any()
+                    or len(np.unique(rounded, axis=0)) != 8):
+                return previous
         return [tuple(p) for p in (chosen + origin).tolist()]
     except Exception:
         logger.warning("Пропущено дополнительное уточнение точек", exc_info=True)

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -126,7 +127,8 @@ def _example(wing, number, image):
     # В проекте стиль P4 может сдвинуть и саму копию stage2. YOLO остаётся исходным.
     stage2 = [(p.x, p.y) for p in wing.points_stage2]
     anchor = wing.p4_balanced_anchor
-    if len(stage2) == 8 and anchor is not None:
+    finite_anchor = anchor is not None and all(map(math.isfinite, anchor))
+    if len(stage2) == 8 and finite_anchor:
         stage2[3] = anchor
     auto = _coordinates(stage2, image)
     source = "stage2" if auto else None
@@ -136,9 +138,10 @@ def _example(wing, number, image):
             source = "yolo"
     manual = [s == "manual" or (p.is_manual and s not in ("gt", "stage2", "stage1", "yolo"))
               for p, s in zip(wing.points, wing.point_sources)]
+    anchor_json = json.dumps(anchor, allow_nan=False) if finite_anchor else None
     return (
         number, active, json.dumps(wing.point_sources), auto, source, json.dumps(manual),
-        wing.p4_style_applied, json.dumps(anchor, allow_nan=False) if anchor is not None else None,
+        wing.p4_style_applied, anchor_json,
         int(wing.is_mirrored), wing.recovery_method, APP_VERSION,
     )
 
@@ -153,7 +156,9 @@ def _store_scan(db, image, group, caste):
     if not scan_unchanged(image) or (prior and prior[0] == image._opened_scan and prior[1] != digest):
         raise ValueError(f"Снимок «{image.path.name}» изменился. Откройте его заново.")
     with Image.open(io.BytesIO(original)) as source:
-        orientation = source.getexif().get(274, 1)
+        orientation = source.getexif().get(274)
+        if orientation in (None, 0, 1):
+            orientation = 1
         size = source.size[::-1] if orientation in (5, 6, 7, 8) else source.size
     if orientation not in range(1, 9) or size != (image.width, image.height):
         raise ValueError(f"Размер или поворот снимка «{image.path.name}» не совпадает с разметкой.")

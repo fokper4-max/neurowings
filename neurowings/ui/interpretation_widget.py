@@ -811,6 +811,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         install_russian_dialog_buttons()
         self.title_text = title
         self._rendered_sample_name = None
+        self._interpretation_revision = 0
         self._current_data = None
         self._current_wings = None
         self._last_result = None
@@ -929,18 +930,21 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         )
         layout.addWidget(self.text_edit)
 
+    def _emit_and_refresh(self, signal, value: str):
+        # Главное окно может пересчитать эту вкладку прямо при обработке сигнала.
+        revision = self._interpretation_revision
+        signal.emit(value)
+        if self._interpretation_revision == revision and self._current_data is not None:
+            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+
     def _on_breed_combo_changed(self, _index: int):
         self.target_breed = self.breed_combo.currentData() or "auto"
-        self.target_breed_changed.emit(self.target_breed)
-        if self._current_data is not None:
-            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+        self._emit_and_refresh(self.target_breed_changed, self.target_breed)
 
     def _on_mating_mode_changed(self, _index: int):
         """Переключение режима Чистопородная / Свободноспаренная."""
         self.mating_mode = self.mating_combo.currentData() or "purebred"
-        self.mating_mode_changed.emit(self.mating_mode)
-        if self._current_data is not None:
-            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+        self._emit_and_refresh(self.mating_mode_changed, self.mating_mode)
 
     def _on_score_mode_changed(self, _index: int):
         """Переключение шкалы баллов п.6 (Excel 100% vs 5 б. от 90%)."""
@@ -948,9 +952,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         if mode == self.breed_score_mode:
             return
         self.breed_score_mode = mode
-        self.breed_score_mode_changed.emit(mode)
-        if self._current_data is not None:
-            self.update_interpretation(self._current_data, aggregate_meta=self.aggregate_meta)
+        self._emit_and_refresh(self.breed_score_mode_changed, mode)
 
     def set_breed_score_mode(self, mode: str):
         norm = normalize_breed_score_mode(mode)
@@ -1066,6 +1068,7 @@ class InterpretationWidget(QWidget, _AutoAIMixin):
         breed_score_mode: Optional[str] = None,
     ):
         """Обновить интерпретацию для изображения или списка крыльев."""
+        self._interpretation_revision += 1
         if target_breed is not None:
             self.set_target_breed(target_breed)
         if breed_score_mode is not None:
@@ -1598,6 +1601,19 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             )
             if not res.total:
                 continue
+            name = Path(path_str).name
+            drone = getattr(res, "drone_result", None) if getattr(res, "caste", "worker") == "drone" else None
+            if drone is not None:
+                summaries.append({
+                    "name": name,
+                    "breed_ru": drone.reference_label,
+                    "score": None,
+                    "verdict": drone.verdict_title,
+                    "wings": res.assessment_count,
+                    "ci": drone.ci.mean,
+                    "issues": [],
+                })
+                continue
             issues = []
             if res.assessment_count >= MIN_FAMILY_WINGS:
                 if bool((res.bimodality or {}).get("is_bimodal")):
@@ -1606,18 +1622,18 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                     )
                 issues += [f"DsA: {p}" for p in self._detect_shape(res.dsa.values, min_gap=2.0)]
                 issues += [f"HI: {p}" for p in self._detect_shape(res.hi.values, min_gap=0.06)]
-            drone = getattr(res, "drone_result", None) if getattr(res, "caste", "worker") == "drone" else None
             summaries.append(
                 {
-                    "name": Path(path_str).name if hasattr(Path(path_str), "name") else str(path_str),
-                    "breed": res.eval_breed or "-",
-                    "breed_ru": drone.reference_label if drone is not None else res.eval_breed_ru,
-                    "score": None if drone is not None else res.total_score,
+                    "name": name,
+                    "breed": res.eval_breed,
+                    "breed_ru": res.eval_breed_ru if res.eval_breed else "Эталон не определён",
+                    "sample_match": sample_match(res),
+                    "score": res.total_score,
                     "max_score": getattr(res, "max_possible_score", 18),
-                    "verdict": drone.verdict_title if drone is not None else res.verdict_title,
-                    "verdict_level": drone.verdict_status if drone is not None else getattr(res, "verdict_level", "neutral"),
+                    "verdict": res.verdict_title,
+                    "verdict_level": getattr(res, "verdict_level", "neutral"),
                     "wings": res.assessment_count,
-                    "ci": (drone or res).ci.mean,
+                    "ci": res.ci.mean,
                     "ci_cv": res.ci.cv,
                     "dsa": res.dsa.mean,
                     "hi": res.hi.mean,
@@ -1640,8 +1656,11 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
         if self._ai_status_state in ("offline", "error", "loading"):
             self._ai_status_state = "auto" if self.auto_ai_enabled else "manual"
 
-        # Сортируем семьи от лучших к худшим по итоговому баллу и соответствию своей породе
-        summaries.sort(key=lambda x: (x["score"] is not None, x["score"], x["match_pct"], x["id_pct"]), reverse=True)
+        # Трутни остаются в порядке открытия после оценённых семей рабочих пчёл.
+        summaries.sort(
+            key=lambda s: () if s["score"] is None else (s["score"], s["match_pct"], s["id_pct"]),
+            reverse=True,
+        )
         evaluated = [s for s in summaries if s["wings"] >= MIN_FAMILY_WINGS]
         incomplete = [s for s in summaries if s["wings"] < MIN_FAMILY_WINGS]
         workers = [s for s in evaluated if s["score"] is not None and s["wings"] >= MIN_ADVICE_WINGS]
@@ -1677,11 +1696,17 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
             probs = "; ".join(s["issues"]) if s["issues"] else (
                 "для оценки маловато данных" if s["wings"] < MIN_ADVICE_WINGS else "без расслоения"
             )
+            reference = html.escape(s["breed_ru"])
+            if s["breed"]:
+                reference = f"эталон «<b>{reference}</b>»"
+                match = s["sample_match"]
+                if match is not None:
+                    reference += f", в его границах по трём промерам {match.matched} из {match.n} ({match.pct:.1f}%)"
             return (
-                f"<b>{html.escape(s['name'])}</b> - порода: <b>{html.escape(s['breed_ru'])}</b>, "
+                f"<b>{html.escape(s['name'])}</b> - {reference}, "
                 f"оценка: <b>{s['score']}/{s.get('max_score', 18)}</b> ({html.escape(s['verdict'])}), "
                 f"крыльев: {s.get('wings', 0)}, CI {s['ci']:.3f}, DsA {s['dsa']:+.2f}°, HI {s['hi']:.3f}, "
-                f"в стандарте {s['id_pct']:.1f}%, график: {html.escape(probs)}"
+                f"график: {html.escape(probs)}"
             )
 
         if self._single_family:
@@ -1769,8 +1794,8 @@ class GlobalInterpretationWidget(QWidget, _AutoAIMixin):
                     f"<li><b>{html.escape(s['name'])}</b> ({html.escape(s['breed_ru'])}): "
                     f"{html.escape('; '.join(s['issues']))}</li>"
                 )
-        if not evaluated:
-            lines.append("<li>Для оценки формы распределения пока мало крыльев.</li>")
+        if not any(s["score"] is not None for s in evaluated):
+            lines.append("<li>Для оценки формы распределения пока мало крыльев рабочих пчёл.</li>")
         elif not any_issues:
             lines.append(
                 "<li>В оценённых пробах нет заметного разрыва между группами крыльев.</li>"

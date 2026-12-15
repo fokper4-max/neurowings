@@ -14,7 +14,7 @@ from .calculations import (
     calculate_indices, identify_breed, get_problem_points,
     calculate_dsa_excel, dist, check_wing_orientation,
     measure_kausche_angle, is_kausche_outlier, Point,
-    P4_STYLE_BALANCED, normalize_p4_style, apply_p4_style_to_points,
+    P4_STYLE_BALANCED, normalize_p4_style, apply_p4_style_to_points, valid_p4_inputs,
 )
 
 
@@ -116,6 +116,8 @@ class Wing:
     tps19_block: Optional[int] = None
     y_origin: Optional[str] = None
     recovery_method: str = ""
+    # В старом проекте рабочая P4 хранится в points даже в режиме баланса.
+    p4_raw_sources: bool = True
 
     def can_apply_p4_style(self) -> bool:
         """Проверить, была ли точка 4 (P4) поставлена автоматически (не вручную и не из эталонного .tps)."""
@@ -146,14 +148,23 @@ class Wing:
         src3 = self.point_sources[3] if len(self.point_sources) > 3 else "manual"
         raw = {"yolo": self.points_yolo, "stage1": self.points_stage1}.get(src3)
         anchor_pts = list(active)
+        new_anchor = None
         if raw and len(raw) > 3:
             # Исходные прогнозы остаются доступны для сравнения и возврата в баланс.
             # Якорь финальной модели нельзя переносить на другую модель.
-            anchor_pts[3] = (raw[3].x, raw[3].y)
+            anchor_pts[3] = (float(raw[3].x), float(raw[3].y))
         else:
             if self.p4_balanced_anchor is None:
-                self.p4_balanced_anchor = (float(active[3][0]), float(active[3][1]))
-            anchor_pts[3] = self.p4_balanced_anchor
+                if not all(map(math.isfinite, active[3])):
+                    return False
+                new_anchor = (float(active[3][0]), float(active[3][1]))
+                anchor_pts[3] = new_anchor
+            else:
+                anchor_pts[3] = self.p4_balanced_anchor
+        if not valid_p4_inputs(anchor_pts):
+            return False
+        if new_anchor is not None:
+            self.p4_balanced_anchor = new_anchor
         shifted = apply_p4_style_to_points(anchor_pts, norm)
         nx, ny = float(shifted[3][0]), float(shifted[3][1])
 
@@ -164,6 +175,9 @@ class Wing:
             self.points_stage2[3].x = nx
             self.points_stage2[3].y = ny
         self.p4_style_applied = norm
+        self.p4_raw_sources = True
+        if not (math.isfinite(old_x) and math.isfinite(old_y)):
+            return True
         return math.hypot(nx - old_x, ny - old_y) > 1e-6
     
     def get_center(self) -> Tuple[float, float]:
@@ -187,8 +201,9 @@ class Wing:
         for i in range(min(8, len(self.points))):
             source = self.point_sources[i] if i < len(self.point_sources) else 'manual'
             if (i == 3 and source in ("yolo", "stage1")
-                    and self.p4_style_applied != P4_STYLE_BALANCED and self.can_apply_p4_style()):
-                # Поправка хранится отдельно от исходного YOLO / Stage1.
+                    and (not self.p4_raw_sources or (
+                        self.p4_style_applied != P4_STYLE_BALANCED and self.can_apply_p4_style()))):
+                # Рабочая P4 старого проекта или поправка к исходному прогнозу.
                 result.append((self.points[i].x, self.points[i].y))
             elif source == 'yolo' and i < len(self.points_yolo):
                 result.append((self.points_yolo[i].x, self.points_yolo[i].y))

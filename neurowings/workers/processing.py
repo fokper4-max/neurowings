@@ -661,9 +661,9 @@ class ProcessingWorker(QThread):
 
         return True, "ok"
 
-    @staticmethod
-    def _extract_FirstValidPose(pose_results, crop_w: int, crop_h: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        """Извлечь (kpt_xy [8, 2], conf [8]) из ответа model_pose для одного кропа."""
+    @classmethod
+    def _valid_poses(cls, pose_results, crop_w, crop_h, path=None):
+        """Восемь проверенных точек и их уверенности в координатах вырезки."""
         for pose in pose_results:
             if getattr(pose, "keypoints", None) is None:
                 continue
@@ -674,12 +674,38 @@ class ProcessingWorker(QThread):
             confs_np = confs.cpu().numpy() if confs is not None else None
             for pose_idx, kpt in enumerate(kpts):
                 c_vec = confs_np[pose_idx] if confs_np is not None else None
-                is_valid_pose, _reason = ProcessingWorker._validate_pose_keypoints(kpt, c_vec, crop_w, crop_h)
-                if not is_valid_pose:
+                valid, reason = cls._validate_pose_keypoints(kpt, c_vec, crop_w, crop_h)
+                if not valid:
+                    if path is not None:
+                        logger.warning("Пропущены точки (%s) для %s", reason, path)
                     continue
                 if c_vec is None:
                     c_vec = np.ones(8, dtype=np.float32)
-                return kpt.astype(np.float64), c_vec.astype(np.float64)
+                elif path is not None and np.min(c_vec) < .5:
+                    logger.debug("Приняты 7 из 8 уверенных точек для %s (min=%.3f, mean=%.3f)",
+                                 path, np.min(c_vec), np.mean(c_vec))
+                yield kpt, c_vec
+
+    @classmethod
+    def _extract_FirstValidPose(cls, pose_results, crop_w: int, crop_h: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Извлечь первый подходящий набор точек для одного фрагмента."""
+        first = next(cls._valid_poses(pose_results, crop_w, crop_h), None)
+        if first is None:
+            return None
+        return first[0].astype(np.float64), first[1].astype(np.float64)
+
+    @classmethod
+    def _recover_pose(cls, predictions, origin, width, height):
+        """Без основной оценки нужны две согласные разметки одного крыла."""
+        for i, (a, ca) in enumerate(predictions):
+            for b, cb in predictions[i + 1:]:
+                if np.any(np.linalg.norm(a - b, axis=1) > 9.0):
+                    continue
+                # Обе оценки уже на снимке. Уточнение ожидает точки в основной вырезке.
+                points = (a * ca[:, None] + b * cb[:, None]) / (ca + cb)[:, None] - origin
+                confidence = (ca + cb) * .5
+                if cls._validate_pose_keypoints(points, confidence, width, height)[0]:
+                    return points, confidence
         return None
 
     @classmethod
@@ -898,142 +924,112 @@ class ProcessingWorker(QThread):
 
             crop_h, crop_w = crop.shape[:2]
 
-            # Базовый кроп (scale_idx == 0)
-            base_pose_results = preds_for_box[0][4]
-            aug_entries = preds_for_box[1:]
-
-            # Собираем ансамбль TTA, если есть дополнительные масштабы
+            base_poses = []
             aug_valid_global = []
-            for _s_idx, sx1, sy1, scrop, s_pose_res in aug_entries:
+            seen = {(x1m, y1m, crop_w, crop_h)}
+            for s_idx, sx1, sy1, scrop, pose_results in preds_for_box:
+                if s_idx == 0:
+                    base_poses.extend(self._valid_poses(pose_results, crop_w, crop_h, path))
+                    continue
                 sh, sw = scrop.shape[:2]
-                ext = self._extract_FirstValidPose(s_pose_res, sw, sh)
+                # У края снимка разные поля могут дать один и тот же фрагмент.
+                key = (sx1, sy1, sw, sh)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ext = self._extract_FirstValidPose(pose_results, sw, sh)
                 if ext is not None:
                     s_kpt, s_conf = ext
-                    g_xy = np.column_stack([s_kpt[:, 0] + sx1, s_kpt[:, 1] + sy1])
-                    aug_valid_global.append((g_xy, s_conf))
+                    aug_valid_global.append((s_kpt + (sx1, sy1), s_conf))
 
-            for pose in base_pose_results:
-                if pose.keypoints is None:
+            if not base_poses:
+                recovered = self._recover_pose(aug_valid_global, (x1m, y1m), crop_w, crop_h)
+                if recovered is None:
                     continue
+                base_poses.append(recovered)
+                aug_valid_global.clear()  # Эти оценки уже вошли в среднее.
 
-                kpts = pose.keypoints.xy.cpu().numpy()
-                if len(kpts) == 0:
-                    continue
+            for kpt, base_conf_vec in base_poses:
+                # Если есть валидные TTA-предсказания, усредняем с весами уверенности
+                if aug_valid_global:
+                    yolo_points_crop = []
+                    for kp_i in range(8):
+                        bx_g = float(kpt[kp_i][0] + x1m)
+                        by_g = float(kpt[kp_i][1] + y1m)
+                        pts_x = [bx_g]
+                        pts_y = [by_g]
+                        wts = [float(base_conf_vec[kp_i]) * 1.35]
+                        for aug_xy, aug_c in aug_valid_global:
+                            ax_g = float(aug_xy[kp_i, 0])
+                            ay_g = float(aug_xy[kp_i, 1])
+                            if np.hypot(ax_g - bx_g, ay_g - by_g) <= 9.0:
+                                pts_x.append(ax_g)
+                                pts_y.append(ay_g)
+                                wts.append(float(aug_c[kp_i]))
+                        w_sum = sum(wts)
+                        ens_gx = sum(px_v * w_v for px_v, w_v in zip(pts_x, wts)) / w_sum
+                        ens_gy = sum(py_v * w_v for py_v, w_v in zip(pts_y, wts)) / w_sum
+                        yolo_points_crop.append((ens_gx - x1m, ens_gy - y1m))
+                else:
+                    yolo_points_crop = [(float(px), float(py)) for px, py in kpt]
 
-                confidences = pose.keypoints.conf
-                confidences = confidences.cpu().numpy() if confidences is not None else None
-                for pose_idx, kpt in enumerate(kpts):
-                    if len(kpt) != 8:
-                        continue
+                # Масштабно-инвариантное уточнение Var D-rayP4:
+                # Reinhard BGR нормализация для 2-pass Stage2 + SubPixel,
+                # консенсус с Portable на P1/P3/P6, калибровка «Порода по крыльям» v.2.5
+                # и привязка пересечения осей жилок на P4.
+                yolo_points = [(px + x1m, py + y1m) for px, py in yolo_points_crop]
+                yolo_wing_points = [yolo_points[YOLO_TO_WINGSDIG[i]] for i in range(8)]
 
-                    c_vec = confidences[pose_idx] if confidences is not None else None
-                    is_valid_pose, reject_reason = self._validate_pose_keypoints(
-                        kpt, c_vec, crop_w, crop_h
-                    )
-                    if not is_valid_pose:
-                        if reject_reason in ("missing/non-finite", "out-of-crop"):
-                            logger.warning("Rejected missing/out-of-crop landmarks for %s", path)
-                        else:
-                            logger.warning(
-                                "Rejected low-confidence landmarks (%s) for %s",
-                                reject_reason,
-                                path,
-                            )
-                        continue
-                    if c_vec is not None and int(np.sum(c_vec >= 0.5)) < 8:
-                        logger.debug(
-                            "Accepted 7/8 high-conf pose for %s (min_conf=%.3f, mean=%.3f)",
-                            path.name,
-                            float(np.min(c_vec)),
-                            float(np.mean(c_vec)),
+                has_refiners = (
+                    self.model_stage2 is not None
+                    or self.model_stage2_portable is not None
+                )
+                if has_refiners and crop.size > 0:
+                    final_points, mac_stage1_wing_points = (
+                        self._assemble_var_d_ray_p4_points(
+                            crop_bgr=crop,
+                            yolo_points_crop=yolo_points_crop,
+                            x1m=x1m,
+                            y1m=y1m,
+                            model_stage2=self.model_stage2,
+                            model_subpixel=self.model_subpixel,
+                            model_stage2_portable=self.model_stage2_portable,
+                            device=self.device,
+                            local_refinement=self.local_refinement,
                         )
-
-                    base_conf_vec = (
-                        c_vec
-                        if c_vec is not None
-                        else np.ones(8, dtype=np.float32)
                     )
-
-                    # Если есть валидные TTA-предсказания, усредняем с весами уверенности
-                    if aug_valid_global:
-                        yolo_points_crop = []
-                        for kp_i in range(8):
-                            bx_g = float(kpt[kp_i][0] + x1m)
-                            by_g = float(kpt[kp_i][1] + y1m)
-                            pts_x = [bx_g]
-                            pts_y = [by_g]
-                            wts = [float(base_conf_vec[kp_i]) * 1.35]
-                            for aug_xy, aug_c in aug_valid_global:
-                                ax_g = float(aug_xy[kp_i, 0])
-                                ay_g = float(aug_xy[kp_i, 1])
-                                if np.hypot(ax_g - bx_g, ay_g - by_g) <= 9.0:
-                                    pts_x.append(ax_g)
-                                    pts_y.append(ay_g)
-                                    wts.append(float(aug_c[kp_i]))
-                            w_sum = sum(wts)
-                            ens_gx = sum(px_v * w_v for px_v, w_v in zip(pts_x, wts)) / w_sum
-                            ens_gy = sum(py_v * w_v for py_v, w_v in zip(pts_y, wts)) / w_sum
-                            yolo_points_crop.append((ens_gx - x1m, ens_gy - y1m))
-                    else:
-                        yolo_points_crop = [(float(px), float(py)) for px, py in kpt]
-
-                    # Масштабно-инвариантное уточнение Var D-rayP4:
-                    # Reinhard BGR нормализация для 2-pass Stage2 + SubPixel,
-                    # консенсус с Portable на P1/P3/P6, калибровка «Порода по крыльям» v.2.5
-                    # и привязка пересечения осей жилок на P4.
-                    yolo_points = [(px + x1m, py + y1m) for px, py in yolo_points_crop]
-                    yolo_wing_points = [yolo_points[YOLO_TO_WINGSDIG[i]] for i in range(8)]
-
-                    has_refiners = (
-                        self.model_stage2 is not None
-                        or self.model_stage2_portable is not None
+                else:
+                    mac_stage1_wing_points = list(yolo_wing_points)
+                    yolo_wing_points = self._apply_kartashov_vein_axis_calibration(
+                        yolo_wing_points
                     )
-                    if has_refiners and crop.size > 0:
-                        final_points, mac_stage1_wing_points = (
-                            self._assemble_var_d_ray_p4_points(
-                                crop_bgr=crop,
-                                yolo_points_crop=yolo_points_crop,
-                                x1m=x1m,
-                                y1m=y1m,
-                                model_stage2=self.model_stage2,
-                                model_subpixel=self.model_subpixel,
-                                model_stage2_portable=self.model_stage2_portable,
-                                device=self.device,
-                                local_refinement=self.local_refinement,
-                            )
-                        )
-                    else:
-                        mac_stage1_wing_points = list(yolo_wing_points)
-                        yolo_wing_points = self._apply_kartashov_vein_axis_calibration(
-                            yolo_wing_points
-                        )
-                        final_points = list(yolo_wing_points)
+                    final_points = list(yolo_wing_points)
 
-                    # Округление до целых пикселей для 100% сквозной синхронизации с tpsDig2 и Excel «Порода по крыльям» v.2.5 в. 2.5
-                    final_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in final_points]
-                    yolo_wing_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in yolo_wing_points]
-                    mac_stage1_wing_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in mac_stage1_wing_points]
+                # Округление до целых пикселей для 100% сквозной синхронизации с tpsDig2 и Excel «Порода по крыльям» v.2.5 в. 2.5
+                final_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in final_points]
+                yolo_wing_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in yolo_wing_points]
+                mac_stage1_wing_points = [(float(round(pt[0])), float(round(pt[1]))) for pt in mac_stage1_wing_points]
 
-                    active_pts = final_points if has_refiners else yolo_wing_points
-                    active_src = 'stage2' if has_refiners else 'yolo'
-                    stage1_points = [WingPoint(x=pt[0], y=pt[1]) for pt in mac_stage1_wing_points] if self.model_stage2 else []
+                active_pts = final_points if has_refiners else yolo_wing_points
+                active_src = 'stage2' if has_refiners else 'yolo'
+                stage1_points = [WingPoint(x=pt[0], y=pt[1]) for pt in mac_stage1_wing_points] if self.model_stage2 else []
 
-                    wing = Wing(
-                        points=[WingPoint(x=pt[0], y=pt[1]) for pt in active_pts],
-                        bbox=BBox(x1, y1, x2, y2),
-                        points_yolo=[WingPoint(x=pt[0], y=pt[1]) for pt in yolo_wing_points],
-                        points_stage1=stage1_points,
-                        points_stage2=[WingPoint(x=pt[0], y=pt[1]) for pt in final_points] if has_refiners else [],
-                        point_sources=[active_src] * 8
-                    )
-                    wing.analyze(image_height=h, image_width=w)
-                    if wing.analysis.is_valid and all(
-                        np.isfinite(p.x) and np.isfinite(p.y) and 0 <= p.x < w and 0 <= p.y < h
-                        for p in wing.points
-                    ):
-                        wings.append(wing)
-                    else:
-                        logger.warning("Rejected invalid landmarks for %s", path)
+                wing = Wing(
+                    points=[WingPoint(x=pt[0], y=pt[1]) for pt in active_pts],
+                    bbox=BBox(x1, y1, x2, y2),
+                    points_yolo=[WingPoint(x=pt[0], y=pt[1]) for pt in yolo_wing_points],
+                    points_stage1=stage1_points,
+                    points_stage2=[WingPoint(x=pt[0], y=pt[1]) for pt in final_points] if has_refiners else [],
+                    point_sources=[active_src] * 8
+                )
+                wing.analyze(image_height=h, image_width=w)
+                if wing.analysis.is_valid and all(
+                    np.isfinite(p.x) and np.isfinite(p.y) and 0 <= p.x < w and 0 <= p.y < h
+                    for p in wing.points
+                ):
+                    wings.append(wing)
+                else:
+                    logger.warning("Rejected invalid landmarks for %s", path)
         return wings
 
     def run(self):
@@ -1447,7 +1443,10 @@ class ProcessingWorker(QThread):
 
         # Единичный вектор базовой оси крыла P1 -> P2 и нормаль к ней
         u12x, u12y = (p2x - p1x) / span, (p2y - p1y) / span
-        n12x, n12y = -u12y, u12x  # Нормаль вниз (поперёк крыла)
+        n12x, n12y = -u12y, u12x
+        # На зеркальном крыле поперечная ось тоже должна смотреть в сторону P8.
+        if (p8x - p1x) * n12x + (p8y - p1y) * n12y < 0:
+            n12x, n12y = -n12x, -n12y
 
         # Центрирование базовых точек P1 и P2 (Var D-rayP4)
         out[0] = (p1x - 0.0025 * span * n12x, p1y - 0.0025 * span * n12y)
@@ -1498,21 +1497,18 @@ class ProcessingWorker(QThread):
         """Точное воспроизведение обучающего кропа для stage2_best.pth и subpixel_best.pth (BGR)."""
         height, width = img_bgr.shape[:2]
         half = size // 2
-        x1 = int(max(0, cx - half))
-        y1 = int(max(0, cy - half))
-        x2 = int(min(width, cx + half))
-        y2 = int(min(height, cy + half))
-        if x2 <= x1 or y2 <= y1:
-            return np.zeros((size, size, 3), dtype=np.uint8), (float(x1 + half), float(y1 + half))
-        patch = img_bgr[y1:y2, x1:x2]
-        if patch.shape[0] < size or patch.shape[1] < size:
-            padded = np.zeros((size, size, 3), dtype=np.uint8)
-            ph, pw = patch.shape[:2]
-            padded[:ph, :pw] = patch
-            patch = padded
-        if patch.shape[:2] != (size, size):
-            patch = cv2.resize(patch, (size, size))
-        return patch, (float(x1 + half), float(y1 + half))
+        # Отсчитываем центр от полного окна до обрезки по границам снимка.
+        left, top = math.floor(cx) - half, math.floor(cy) - half
+        center = (float(left + half), float(top + half))
+        x1, y1 = max(0, left), max(0, top)
+        x2, y2 = min(width, left + size), min(height, top + size)
+        if x2 - x1 == size and y2 - y1 == size:
+            return img_bgr[y1:y2, x1:x2], center
+        patch = np.zeros((size, size, 3), dtype=img_bgr.dtype)
+        if x2 > x1 and y2 > y1:
+            pad_x, pad_y = x1 - left, y1 - top
+            patch[pad_y:pad_y + y2 - y1, pad_x:pad_x + x2 - x1] = img_bgr[y1:y2, x1:x2]
+        return patch, center
 
     @classmethod
     def _refine_wing_scale_normalized_models(

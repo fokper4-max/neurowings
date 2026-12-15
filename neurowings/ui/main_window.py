@@ -65,6 +65,9 @@ from ..core.image_split import (
 )
 from ..core.project_io import (
     FAMILY_FIELDS,
+    _MERGED_CACHE_LOCK,
+    _read_calc_prefs,
+    _write_atomic,
     files_fingerprint,
     find_image_for_tps,
     load_imported_measurements,
@@ -130,6 +133,13 @@ _DETACHED_AI_THREADS: List[object] = []
 
 def _coordinates_only(path: Path) -> bool:
     return path.suffix.lower() in (".aek", ".csv", ".dw", ".txt", ".tps")
+
+
+from ..core.wing_order import sort_wings_by_rows
+
+
+def _sort_recognized_wings(wings):
+    return sort_wings_by_rows(wings)
 
 
 def _restrict_scan_modes(image: ImageData, drone_allowed: bool, science_allowed: bool) -> None:
@@ -566,7 +576,11 @@ class MainWindow(QMainWindow):
         self.split_regions: List[SplitRegion] = []
         self.split_region_items: List[SplitRegionItem] = []
         self.split_worker = None
+        self.worker = None
         self._recognition_pending = False
+        self._applying_recognition_results = False
+        self._deferred_recognition_error = None
+        self._close_retry_scheduled = False
         self._current_display_is_proxy = False
         self._split_source: Optional[Tuple[str, int, bool]] = None
         self._split_auto_process: bool = False
@@ -1505,6 +1519,8 @@ class MainWindow(QMainWindow):
 
     def _on_space_shortcut(self):
         """Пробел: постановка точки/рамки в режимах ADD/BBOX/SPLIT, иначе запуск распознавания."""
+        if self.tab_widget.currentIndex() != 0:
+            return
         if self.edit_mode in (EditMode.ADD, EditMode.BBOX, EditMode.SPLIT):
             if hasattr(self.view, "trigger_keyboard_place"):
                 self.view.trigger_keyboard_place()
@@ -1660,23 +1676,22 @@ class MainWindow(QMainWindow):
 
     def _save_calc_prefs(self) -> None:
         try:
-            payload = self._load_calc_prefs_dict()
-            payload["breed_score_mode"] = self.breed_score_mode
-            payload["p4_style"] = getattr(self, "p4_style", P4_STYLE_BALANCED)
-            cur_folder = getattr(self, "current_folder", None)
-            if cur_folder is not None and Path(cur_folder).is_dir():
-                payload["last_folder"] = str(Path(cur_folder))
-            payload["mating_mode"] = self.mating_mode
-            payload["caste"] = self.caste
-            payload["science_mode"] = self.science_mode
-            payload["power_mode"] = self.compute_profile.mode
-            payload["local_refinement"] = self.local_refinement
-            self._calc_prefs_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+            # В этом же файле хранятся данные объединённых семей.
+            with _MERGED_CACHE_LOCK:
+                payload = _read_calc_prefs(self._calc_prefs_path)
+                payload["breed_score_mode"] = self.breed_score_mode
+                payload["p4_style"] = self.p4_style
+                if self.current_folder is not None and self.current_folder.is_dir():
+                    payload["last_folder"] = str(self.current_folder)
+                payload["mating_mode"] = self.mating_mode
+                payload["caste"] = self.caste
+                payload["science_mode"] = self.science_mode
+                payload["power_mode"] = self.compute_profile.mode
+                payload["local_refinement"] = self.local_refinement
+                data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+                _write_atomic(self._calc_prefs_path, data)
+        except (OSError, ValueError):
+            self.statusBar().showMessage("Не удалось сохранить настройки. Прежний файл оставлен без изменений.")
 
     def _load_last_folder(self) -> Optional[Path]:
         """Восстановить последнюю открытую папку между запусками программы."""
@@ -1756,6 +1771,10 @@ class MainWindow(QMainWindow):
                 if not save_imported_measurements(image):
                     self.statusBar().showMessage("Исходный файл изменился. Замеры сохранены только в этом сеансе.")
                 return
+            if image.ignore_external_tps:
+                # Новые крылья не соответствуют разметке на диске, даже после сохранения копии.
+                self.statusBar().showMessage("Изменения пока только в окне. Для записи нажмите «Сохранить TPS».")
+                return
             if _coordinates_only(image.path) and not standalone_tps:
                 return
             existing = image.path if standalone_tps else self._find_tps_for_image(image.path)
@@ -1776,24 +1795,26 @@ class MainWindow(QMainWindow):
         elif self.current_image:
             self.current_image.apiary, self.current_image.notes = apiary, notes
             self._save_family_project(self.current_image)
+        self._update_batch_widget()
+        self._update_interpretation_widgets()
 
     def _on_queen_number_changed(self, queen_num: str):
         cleaned = (queen_num or "").strip()
         if self.single_wing_mode:
             self._set_merged_family_meta(queen_number=cleaned)
-            self._update_batch_widget()
         elif self.current_image is not None:
             self.current_image.queen_number = cleaned
             self._save_family_project(self.current_image)
+        self._update_batch_widget()
 
     def _on_tergite_color_changed(self, tergite_val: str):
         cleaned = (tergite_val or "").strip()
         if self.single_wing_mode:
             self._set_merged_family_meta(tergite_color=cleaned)
-            self._update_batch_widget()
         elif self.current_image is not None:
             self.current_image.tergite_color = cleaned
             self._save_family_project(self.current_image)
+        self._update_batch_widget()
         self._update_interpretation_widgets()
 
     def _on_comb_age_changed(self, value: str):
@@ -1834,11 +1855,15 @@ class MainWindow(QMainWindow):
         total_updated = 0
         for img in self.images.values():
             if img and img.wings and hasattr(img, "apply_p4_style_all_wings"):
+                previous_auto = getattr(img, "_unsaved_auto_state", None)
+                untouched = previous_auto is not None and previous_auto == self._recognition_state(img)
                 updated = img.apply_p4_style_all_wings(norm)
                 if updated > 0:
                     total_updated += updated
                     img.is_modified = True
-                    self._auto_save_tps(img)
+                    saved = self._auto_save_tps(img)
+                    if untouched:
+                        img._unsaved_auto_state = None if saved else self._recognition_state(img)
 
         self._update_wings_table()
         self._update_display()
@@ -1927,7 +1952,7 @@ class MainWindow(QMainWindow):
         self._refresh_analysis_modes()
 
     def _refresh_analysis_modes(self):
-        if self.current_image is not None:
+        if self.current_image is not None and not self.single_wing_mode:
             self.current_image.caste = self.caste
             self.current_image.science_mode = self.science_mode
         self._save_calc_prefs()
@@ -2386,28 +2411,35 @@ class MainWindow(QMainWindow):
 
     def _load_folder(self):
         """Загрузить файлы из папки (все форматы без учёта регистра)"""
+        if getattr(self, "_closing", False):
+            return
         if not self.current_folder:
             return
         images = [
             p for p in self.current_folder.iterdir()
             if p.is_file() and p.suffix.lower() in ALLOWED_IMAGE_EXTENSIONS
         ]
-        # Имя по умолчанию при экспорте вкладки «Графики». Явный выбор файла доступен.
-        scans = [p for p in images if not (
-            (p.name.casefold() == "графики.png" or p.name.casefold().endswith("_графики.png"))
-            and self._find_tps_for_image(p) is None
-        )]
-        chosen = scans or images
+        # Графики и сводки по-прежнему можно выбрать явно через «Открыть».
+        chosen = []
+        for path in images:
+            name = path.name.casefold()
+            summary = name == "сводка_пасеки.png" or name.endswith("_сводка.png")
+            chart = name == "графики.png" or name.endswith("_графики.png")
+            if not (summary or chart) or self._find_tps_for_image(path) is not None:
+                chosen.append(path)
+        if images and not chosen:
+            self.statusBar().showMessage("В папке только графики и сводки. Их можно выбрать через «Открыть».")
+            return
         self._load_file_paths(sorted(chosen, key=lambda p: p.name.casefold()))
         if len(chosen) < len(images) and any(str(p) in self.images for p in chosen):
             self.statusBar().showMessage(
                 self.statusBar().currentMessage() +
-                f" Пропущено графиков: {len(images) - len(chosen)}. Их можно выбрать через «Открыть».", 15000,
+                f" Пропущено графиков и сводок: {len(images) - len(chosen)}. Их можно выбрать через «Открыть».", 15000,
             )
 
     def _load_file_paths(self, image_paths: List[Path]):
         """Загрузить список путей к изображениям"""
-        if getattr(self, "worker", None) and self.worker.isRunning():
+        if self._recognition_busy():
             self.statusBar().showMessage("Дождитесь завершения распознавания перед загрузкой новых файлов")
             return
         if getattr(self, "split_worker", None) and self.split_worker.isRunning():
@@ -2713,6 +2745,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_replacing_edits(image, "Вернуть разметку из TPS"):
             return
         restored.is_modified = False
+        restored._unsaved_auto_state = None
         restored.source_format = "tps"
         restored._aek_imported = False
         vars(image).update(vars(restored))
@@ -2897,7 +2930,7 @@ class MainWindow(QMainWindow):
 
     def _remove_files_from_list(self, paths_to_remove: List[str], confirm: bool = True) -> int:
         """Убрать указанные файлы из левого списка и оперативной памяти (без удаления с диска)."""
-        if getattr(self, "worker", None) and self.worker.isRunning():
+        if self._recognition_busy():
             self.statusBar().showMessage("Дождитесь завершения распознавания перед удалением файлов из списка")
             return 0
         if getattr(self, "split_worker", None) and self.split_worker.isRunning():
@@ -3096,6 +3129,20 @@ class MainWindow(QMainWindow):
         self._update_batch_widget()
         return result_paths
 
+    def _restore_sample_modes(self):
+        image = self.current_image
+        if image is None or self.single_wing_mode:
+            return
+        # У новой пробы режим ещё не выбран. При возврате к ней берём её собственные настройки.
+        if not hasattr(image, "science_mode"):
+            if image.caste == "worker":
+                image.caste = self.caste
+            image.science_mode = self.science_mode
+        self.caste = image.caste
+        self.science_mode = image.science_mode
+        self.analysis_widget.set_caste(self.caste, refresh=False)
+        self.analysis_widget.set_science_mode(self.science_mode, refresh=False)
+
     def _load_current_image(self):
         """Загрузить текущее изображение (тайловый 1:1 рендеринг для длинных и крупных сканов)."""
         item = self.file_list.currentItem()
@@ -3107,8 +3154,7 @@ class MainWindow(QMainWindow):
             return
 
         self.current_image = self.images[path]
-        self.current_image.caste = self.caste
-        self.current_image.science_mode = self.science_mode
+        self._restore_sample_modes()
         self._update_tps_source_banner()
 
         self._cancel_adding()
@@ -3210,7 +3256,7 @@ class MainWindow(QMainWindow):
 
     def _transform_current_image_orientation(self, mode: str):
         """Сохранить новую ориентацию скана и координат одним действием."""
-        if any(worker and worker.isRunning() for worker in (getattr(self, "worker", None), self.split_worker)):
+        if self._recognition_busy() or (self.split_worker is not None and self.split_worker.isRunning()):
             self.statusBar().showMessage("Дождитесь завершения фоновой обработки")
             return
         source_image = self.current_image
@@ -3539,7 +3585,7 @@ class MainWindow(QMainWindow):
         if not self.split_regions:
             self.statusBar().showMessage("Сначала выделите хотя бы одну область семьи на скане")
             return
-        if getattr(self, "worker", None) and self.worker.isRunning():
+        if self._recognition_busy():
             self.statusBar().showMessage("Дождитесь завершения распознавания изображений")
             return
         if getattr(self, "split_worker", None) and self.split_worker.isRunning():
@@ -3570,11 +3616,33 @@ class MainWindow(QMainWindow):
         self.split_worker.error.connect(self._on_split_error)
         self.split_worker.start()
 
+    def _disconnect_scan_worker(self, worker):
+        if worker is self.split_worker:
+            slots = self._on_progress, self._on_split_finished, self._on_split_error
+        else:
+            slots = self._on_recognition_progress, self._on_finished, self._on_error
+        for signal, slot in zip((worker.progress, worker.finished, worker.error), slots):
+            try:
+                signal.disconnect(slot)
+            except TypeError:
+                # Поток мог завершиться до подключения всех сигналов.
+                pass
+
+    def _finish_split_worker(self):
+        worker = self.split_worker
+        if worker is not None:
+            # finished(list) и error испускаются ещё внутри run().
+            self._disconnect_scan_worker(worker)
+            worker.wait()
+            self.split_worker = None
+        self.progress_bar.setVisible(False)
+        self._set_split_controls_enabled(True)
+
     def _on_split_finished(self, created_items):
         """Завершение фоновой нарезки скана: сохранение перенесённых TPS и добавление файлов в список."""
-        self.progress_bar.setVisible(False)
-        self.split_worker = None
-        self._set_split_controls_enabled(True)
+        if self._closing:
+            return
+        self._finish_split_worker()
         if self._split_source is not None:
             src_path_str, source_mode, source_mirrored = self._split_source
         elif self.current_image is not None:
@@ -3689,9 +3757,9 @@ class MainWindow(QMainWindow):
 
     def _on_split_error(self, msg: str):
         """Обработка ошибки нарезки скана."""
-        self.progress_bar.setVisible(False)
-        self.split_worker = None
-        self._set_split_controls_enabled(True)
+        if self._closing:
+            return
+        self._finish_split_worker()
         self._split_source = None
         self._split_auto_process = False
         QMessageBox.warning(self, "Разбивка скана (Ножницы)", f"Не удалось разрезать скан:\n{msg}")
@@ -3837,6 +3905,8 @@ class MainWindow(QMainWindow):
                         missing = True
                         continue
                     wing.point_sources[idx] = model
+                    if model in ("yolo", "stage1", "stage2") and idx < len(wing.points):
+                        wing.points[idx].is_manual = False
                     moved = True
                 if moved:
                     wing.apply_p4_style(self.p4_style)
@@ -4246,6 +4316,8 @@ class MainWindow(QMainWindow):
         """Перейти к крылу"""
         if not self.current_image or wing_idx < 0 or wing_idx >= len(self.current_image.wings):
             return
+        if _coordinates_only(self.current_image.path):
+            return
 
         self.tab_widget.setCurrentIndex(0)
         self.selected_wing_idx = wing_idx
@@ -4455,7 +4527,7 @@ class MainWindow(QMainWindow):
 
     def _on_bbox_created(self, x1, y1, x2, y2):
         """Создание рамки: если загружена model_pose, автоматически распознаёт 8 точек внутри рамки!"""
-        if not self.current_image or not self._can_add_classic_wing():
+        if self._recognition_busy() or not self.current_image or not self._can_add_classic_wing():
             return
 
         self._remember_edit()
@@ -4506,7 +4578,7 @@ class MainWindow(QMainWindow):
 
     def _on_bbox_changed(self, wing_idx, x1, y1, x2, y2):
         """Изменение размера/положения рамки"""
-        if not self.current_image:
+        if self._recognition_busy() or not self.current_image:
             return
 
         if 0 <= wing_idx < len(self.current_image.wings):
@@ -4538,6 +4610,8 @@ class MainWindow(QMainWindow):
                     wing.template_points_pending.clear()
                     wing.p4_balanced_anchor = getattr(rec, "p4_balanced_anchor", None)
                     wing.p4_style_applied = getattr(rec, "p4_style_applied", P4_STYLE_BALANCED)
+        else:
+            return
 
         self.current_image.is_modified = True
         self.current_image.analyze_all_wings()
@@ -4549,7 +4623,7 @@ class MainWindow(QMainWindow):
 
     def _on_bbox_recognize_requested(self, wing_idx: int):
         """Распознать точки внутри выбранной рамки по команде контекстного меню"""
-        if not self.current_image or not (0 <= wing_idx < len(self.current_image.wings)):
+        if self._recognition_busy() or not self.current_image or not (0 <= wing_idx < len(self.current_image.wings)):
             return
         wing = self.current_image.wings[wing_idx]
         if not wing.bbox:
@@ -4633,7 +4707,7 @@ class MainWindow(QMainWindow):
 
     def _on_point_delete(self, wing_idx, point_idx):
         """Удаление точки (включая временную точку режима ADD) или крыла"""
-        if not self.current_image:
+        if self._recognition_busy() or not self.current_image:
             return
         if wing_idx == len(self.current_image.wings) and self.adding_points:
             if point_idx < 0:
@@ -4720,6 +4794,8 @@ class MainWindow(QMainWindow):
 
     def _delete_selected_wing(self):
         """Удалить выбранное крыло (или выделенную область Ножниц в режиме SPLIT)."""
+        if self._recognition_busy():
+            return
         focus_w = QApplication.focusWidget()
         if isinstance(focus_w, (QSpinBox, QLineEdit, QTextEdit, QComboBox)):
             return
@@ -4799,6 +4875,7 @@ class MainWindow(QMainWindow):
             wing = Wing(
                 points=[WingPoint(x=pt[0], y=pt[1], is_manual=True) for pt in self.adding_points],
                 point_sources=['manual'] * 8,
+                is_mirrored=self.current_image.is_mirrored,
             )
             wing.analyze(
                 image_height=self.current_image.height if self.current_image.height > 0 else None,
@@ -4865,6 +4942,9 @@ class MainWindow(QMainWindow):
             for wing in image.wings
         )
 
+    def _recognition_busy(self) -> bool:
+        return self._recognition_pending or (self.worker is not None and self.worker.isRunning())
+
     def _set_recognition_busy(self, busy: bool):
         self._recognition_pending = busy
         for control in (self.btn_reprocess_fresh, self.btn_reload_tps, self.act_reprocess_fresh, self.act_process):
@@ -4877,7 +4957,7 @@ class MainWindow(QMainWindow):
 
     def _process_images(self, paths, force: bool = False):
         """Обработать изображения"""
-        if self._recognition_pending or (getattr(self, 'worker', None) and self.worker.isRunning()):
+        if self._recognition_busy() or self._closing:
             self.statusBar().showMessage('Обработка уже выполняется')
             return
         if getattr(self, 'split_worker', None) and self.split_worker.isRunning():
@@ -4937,6 +5017,10 @@ class MainWindow(QMainWindow):
             self._on_error(str(exc))
 
     def _on_recognition_progress(self, current, total, message):
+        if getattr(self, "_closing", False):
+            return
+        if isinstance(self.sender(), QThread) and self.sender() is not self.worker:
+            return
         # Сигнал приходит до чтения снимка. Текущий файл ещё не обработан.
         if total > 1:
             self.progress_bar.setRange(0, total)
@@ -4944,16 +5028,30 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Распознаю {current} из {total}. {message}")
 
     def _on_progress(self, current, total, message):
+        if self._closing:
+            return
         self.progress_bar.setMaximum(total)
         self.progress_bar.setValue(current)
         self.statusBar().showMessage(message)
 
     def _on_finished(self, results):
         """Завершение обработки (с быстрым чтением размеров через image_size и подсказкой при 0 крыльев)"""
+        if getattr(self, "_closing", False):
+            return
+        worker = self.sender()
+        if self._applying_recognition_results or (isinstance(worker, QThread) and worker is not self.worker):
+            return
+        self._applying_recognition_results = True
         try:
-            self._apply_recognition_results(results, self.sender())
+            self._apply_recognition_results(results, worker)
         finally:
-            self._set_recognition_busy(False)
+            self._applying_recognition_results = False
+            error = self._deferred_recognition_error
+            self._deferred_recognition_error = None
+            if error is not None:
+                self._on_error(error)
+            elif not self._closing:
+                self._set_recognition_busy(False)
 
     def _apply_recognition_results(self, results, worker):
         zero_wing_files = []
@@ -4984,8 +5082,14 @@ class MainWindow(QMainWindow):
                 ):
                     kept += 1
                     continue
+                if self._closing:
+                    return
                 self._discard_edit_history({path_str})
-                img_data.ignore_external_tps = bool(fresh or img_data.is_external_tps or img_data.ignore_external_tps)
+                existing_tps = self._find_tps_for_image(img_data.path)
+                img_data.ignore_external_tps = img_data.is_external_tps or (
+                    existing_tps is not None and (fresh or img_data.ignore_external_tps)
+                )
+                img_data.tps_load_warning = ""
                 img_data.measurement_source = None
                 img_data.source_format = ""
                 img_data._aek_imported = False
@@ -4993,7 +5097,9 @@ class MainWindow(QMainWindow):
                     recovered += 1
                 img_data.is_mirrored = bool(getattr(wings[0], "is_mirrored", False))
                 img_data.rounding_offsets = None
-                img_data.wings = sorted(wings, key=lambda w: (round(w.get_center()[1] / 400), w.get_center()[0]))
+                img_data.wings = _sort_recognized_wings(wings)
+                if img_data is self.current_image and not 0 <= self.selected_wing_idx < len(img_data.wings):
+                    self.selected_wing_idx = -1
                 if not all(len(getattr(w, "points_19", ())) == 19 for w in img_data.wings):
                     img_data.landmark_mode = 8
                     img_data.tps19_format = None
@@ -5057,9 +5163,19 @@ class MainWindow(QMainWindow):
             )
 
     def _on_error(self, msg):
-        self._set_recognition_busy(False)
-        self.statusBar().showMessage("Произошла ошибка распознавания. Проверьте результаты перед сохранением.")
-        QMessageBox.critical(self, "Ошибка", msg)
+        if getattr(self, "_closing", False):
+            return
+        if isinstance(self.sender(), QThread) and self.sender() is not self.worker:
+            return
+        if self._applying_recognition_results:
+            # Диалог подтверждения может принять error сразу вслед за finished.
+            self._deferred_recognition_error = msg
+            return
+        try:
+            self.statusBar().showMessage("Произошла ошибка распознавания. Проверьте результаты перед сохранением.")
+            QMessageBox.critical(self, "Ошибка", msg)
+        finally:
+            self._set_recognition_busy(False)
 
     def _toggle_left_panel(self):
         if not hasattr(self, "left_panel"):
@@ -5118,6 +5234,7 @@ class MainWindow(QMainWindow):
         if not self.single_wing_mode:
             self._merged_colony_custom_name = ""
             self._merged_colony_sources_key = ()
+            self._restore_sample_modes()
         self._update_analysis_widget()
         self._update_interpretation_widgets()
         self._update_batch_widget()
@@ -5945,6 +6062,9 @@ class MainWindow(QMainWindow):
 
     def _save_tps(self, img_data) -> bool:
         """Сохранить разметку после явного выбора пользователя."""
+        if self._recognition_busy():
+            self.statusBar().showMessage("Дождитесь завершения распознавания перед сохранением разметки.")
+            return False
         if not img_data or not self._check_scan_version(img_data):
             return False
         if getattr(img_data, "landmark_mode", 8) == 19 and _coordinates_only(img_data.path):
@@ -6013,6 +6133,13 @@ class MainWindow(QMainWindow):
                     ):
                         QMessageBox.warning(self, "Сохранение копии", "Укажите новое имя для копии.")
                         return False
+                    if target != Path(chosen) and os.path.lexists(target):
+                        if QMessageBox.question(
+                            self, "Сохранение копии",
+                            f"Файл «{target.name}» уже существует. Перезаписать его с резервной копией?",
+                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                        ) != QMessageBox.Yes:
+                            return False
             if self._find_tps_for_image(img_data.path) != existing or (
                 original_hash is not None and tps_fingerprint(original_path) != original_hash
             ):
@@ -6029,6 +6156,7 @@ class MainWindow(QMainWindow):
             save_tps_from_image(
                 updated, target, integer_pixels=not updated.tps_preserve_precision,
                 create_backup=create_backup,
+                expected_fingerprint=None if save_copy else original_hash,
             )
             if save_copy:
                 self._remember_dialog_dir(target.parent)
@@ -6040,6 +6168,10 @@ class MainWindow(QMainWindow):
                 img_data.wings = updated.wings
                 img_data.is_external_tps = False
                 img_data.ignore_external_tps = False
+                img_data.measurement_source = None
+                img_data._unsaved_auto_state = None
+                img_data._aek_imported = False
+                img_data.source_format = "tps"
                 img_data.tps_preserve_precision = updated.tps_preserve_precision
                 img_data.external_tps_fingerprint = None
                 img_data.tps_load_warning = ""
@@ -6297,6 +6429,9 @@ class MainWindow(QMainWindow):
 
         def load_coordinates(image):
             count = load_aek_into_image(aek_path, image)
+            image._unsaved_auto_state = None
+            if not _coordinates_only(image.path) and self._find_tps_for_image(image.path) is not None:
+                image.ignore_external_tps = True
             try:
                 load_imported_measurements(image, aek_path, fingerprint)
             except (OSError, ValueError):
@@ -6345,6 +6480,7 @@ class MainWindow(QMainWindow):
             img_data.is_modified = False
             self.current_image = img_data
 
+            self._update_tps_source_banner()
             self._refresh_file_list_labels()
             self._update_display()
             self.view.fit_in_view()
@@ -6401,6 +6537,7 @@ class MainWindow(QMainWindow):
             img_data.is_processed = True
             img_data.is_modified = False
 
+            self._update_tps_source_banner()
             self._refresh_file_list_labels()
             self._update_display()
             self._update_analysis_widget()
@@ -7943,8 +8080,14 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """Закрытие окна с безопасным таймаутом ожидания фоновых потоков"""
         if self._closing or self._skip_unsaved_prompt or self._confirm_close():
+            self._close_retry_scheduled = False
             if not self._closing:
                 self._closing = True
+                for worker in (self.worker, self.split_worker):
+                    if worker is not None:
+                        self._disconnect_scan_worker(worker)
+                        if worker.isRunning():
+                            worker.stop()
                 for worker in (self._update_check_worker, self._update_download_worker):
                     if worker is None:
                         continue
@@ -7997,17 +8140,25 @@ class MainWindow(QMainWindow):
                 if test_w is not None:
                     ai_workers.append(test_w)
 
-            split_w = getattr(self, "split_worker", None)
             ai_worker_ids = {id(w) for w in ai_workers if w is not None}
             seen_workers = set()
             for worker in (
                 *ai_workers,
-                getattr(self, "worker", None),
-                split_w,
+                self.worker,
+                self.split_worker,
                 *self.findChildren(QThread),
             ):
                 if worker and id(worker) not in seen_workers:
                     seen_workers.add(id(worker))
+                    if worker is self.worker or worker is self.split_worker:
+                        if not worker.wait(250):
+                            self.statusBar().showMessage("Останавливаю обработку сканов...")
+                            event.ignore()
+                            if not self._close_retry_scheduled:
+                                self._close_retry_scheduled = True
+                                QTimer.singleShot(100, self.close)
+                            return
+                        continue
                     is_ai_worker = (
                         id(worker) in ai_worker_ids
                         or type(worker).__name__ in ("InterpretationRequest", "_AIConnectionTestWorker")
@@ -8037,8 +8188,14 @@ class MainWindow(QMainWindow):
                                 except Exception:
                                     pass
                         else:
-                            wait_ms = 10000 if worker is split_w else 2000
-                            worker.wait(wait_ms)
+                            worker.requestInterruption()
+                            if not worker.wait(250):
+                                event.ignore()
+                                if not self._close_retry_scheduled:
+                                    self._close_retry_scheduled = True
+                                    QTimer.singleShot(100, self.close)
+                                return
+            self.worker = self.split_worker = None
             if self.apiary_db_widget is not None:
                 self.apiary_db_widget.db.close()
             event.accept()
